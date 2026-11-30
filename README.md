@@ -2,7 +2,7 @@
 
 <img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
 
-<br /><br />
+# Zing
 
 **A fast, modern Windows download manager built with Rust, Tauri v2, and SQLite.**
 
@@ -19,23 +19,17 @@
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
 [Build from Source](#building-from-source)
 
-</div>
+<br />
+
+### Download
+
+<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
 
 <br />
 
-<div align="center">
-  <img src="docs/assets/showcase-floating-tools.gif" alt="Floating Video Pill for YouTube and Always-on-Top Floating Drop Basket" width="100%" />
-  <br />
-  <sub><b>Floating Video Pill</b> for YouTube &amp; web streams &nbsp;&middot;&nbsp; <b>Floating Drop Basket</b> with live speed</sub>
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Browser extensions and <code>SHA256SUMS.txt</code> are on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
+
 </div>
-
-<br />
-
-<details>
-  <summary>Live multi-segment download inspector</summary>
-  <br />
-  <img src="docs/assets/showcase-inspector.gif" alt="Zing live 8-segment download inspector with zero-merge I/O" width="100%" />
-</details>
 
 ---
 
@@ -50,18 +44,20 @@
 - **Batch downloads and site grabber:** Download numbered link series, mirror websites offline, and keep tracked files updated.
 - **Floating Drop Basket and CLI:** Drag links onto a small floating pill or automate downloads from the command line.
 
----
+<br />
 
 <div align="center">
-
-### Download
-
-<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
+  <img src="docs/assets/showcase-floating-tools.gif" alt="Floating Video Pill for YouTube and Always-on-Top Floating Drop Basket" width="100%" />
+  <br />
+  <sub><b>Floating Video Pill</b> for YouTube &amp; web streams &nbsp;&middot;&nbsp; <b>Floating Drop Basket</b> with live speed</sub>
+</div>
 
 <br />
 
-<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Browser extensions and <code>SHA256SUMS.txt</code> are on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
+### Live Multi-Segment Download Inspector
 
+<div align="center">
+  <img src="docs/assets/showcase-inspector.gif" alt="Zing live 8-segment download inspector with zero-merge I/O" width="100%" />
 </div>
 
 ---
