@@ -69,13 +69,17 @@
   <img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" />
 </a>
 &nbsp;&nbsp;
+<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi">
+  <img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" />
+</a>
+&nbsp;&nbsp;
 <a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip">
   <img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" />
 </a>
 
 <br />
 
-<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Also available as <a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi">.msi installer</a>, browser extensions, and <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Browser extensions and <code>SHA256SUMS.txt</code> are on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
 
 </div>
 
