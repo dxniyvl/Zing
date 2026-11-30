@@ -53,3 +53,6 @@ Thumbs.db
 !.vscode/settings.json
 .idea/
 *.log
+
+apps/desktop-winui/bin/
+apps/desktop-winui/obj/
