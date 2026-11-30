@@ -1,172 +1,201 @@
+<div align="center">
+
+<img src="apps/desktop/src-tauri/icons/128x128.png" width="76" height="76" alt="Zing logo" />
+
 # Zing
 
-A fast, open-source Windows download manager built with Rust, Tauri v2, React 19, and SQLite WAL.
+**A fast, modern Windows download manager built with Rust, Tauri v2, and SQLite.**
 
 [![Latest Release][release-badge]][release-url]
-[![License: MIT][license-badge]][license-url]
 [![Platform: Windows 10/11 x64][platform-badge]][release-url]
+[![License: MIT][license-badge]][license-url]
 
-[release-badge]: https://img.shields.io/github/v/release/dxniyvl/zing?style=flat-square
-[release-url]: https://github.com/dxniyvl/zing/releases/latest
-[license-badge]: https://img.shields.io/badge/license-MIT-blue?style=flat-square
-[license-url]: LICENSE
-[platform-badge]: https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square
+[Download](#installation-windows-1011-x64) &nbsp;&middot;&nbsp;
+[Features](#highlights) &nbsp;&middot;&nbsp;
+[Media Tools](#first-run-media-tools-yt-dlp-ffmpeg-deno) &nbsp;&middot;&nbsp;
+[Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
+[Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
+[Build from Source](#building-from-source)
+
+<br />
+
+<img src="docs/assets/inspector-segments.png" alt="Zing main window with live 16-segment download inspector" width="100%" />
+
+</div>
+
+<table>
+  <tr>
+    <td width="67%" align="center" valign="middle">
+      <img src="docs/assets/youtube-floating-pill.png" alt="Shadow DOM floating video pill expanded on YouTube" width="100%" />
+      <br />
+      <sub><b>Shadow DOM Video Pill</b> for YouTube, HLS &amp; DASH streams</sub>
+    </td>
+    <td width="33%" align="center" valign="middle">
+      <img src="docs/assets/drop-basket.png" alt="Always-on-top Floating Drop Basket" width="100%" />
+      <br />
+      <sub><b>Floating Drop Basket</b> with live speed &amp; progress</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary>More screenshots: Clean main window (without inspector drawer)</summary>
+  <br />
+  <img src="docs/assets/hero-main-window.png" alt="Zing main window on Windows 11" width="100%" />
+</details>
 
 ---
 
-## Screenshots
+## Highlights
 
-![Zing main window on Windows 11](docs/assets/hero-main-window.png)
-
-| Multi-segment Download Inspector | Floating YouTube Video Pill | Floating Drop Basket |
-| :---: | :---: | :---: |
-| ![Active multi-segment inspector drawer](docs/assets/inspector-segments.png) | ![Shadow DOM floating video pill on YouTube](docs/assets/youtube-floating-pill.png) | ![Always-on-top Floating Drop Basket](docs/assets/drop-basket.png) |
-
----
-
-## Key Features
-
-- **Segmented HTTP/HTTPS/FTP Engine (`zing-core`)**: Downloads with 1 to 32 parallel connections and dynamic in-order work stealing (finished workers split the largest remaining active segment). Writes `256 KiB` slabs directly to final offsets inside NTFS sparse `.zingpart` files, so there is no end-of-download file concatenation stall and no 2x peak disk usage. Supports HTTP/HTTPS, Explicit and Implicit FTP/FTPS (`EPSV`/`PASV`/`PORT` and `REST` resume), HTTP/HTTPS/SOCKS4/SOCKS5 proxies with automatic failover and Windows system proxy auto-detection, Basic/Digest auth stored with Windows DPAPI, SHA-256/MD5 verification, and Windows Defender (`MpCmdRun.exe`) or custom antivirus scanning.
-- **Crash-Safe SQLite WAL Resume**: Stores transfer state and segment byte offsets in bundled SQLite (`WAL` mode) with periodic batched checkpoints and immediate flush on pause or exit. Validates `If-Range` / `ETag` / `Last-Modified` on resume, recovers cleanly from power loss, and verifies a 64-byte canary before swapping expired links via **Refresh Download Address**.
-- **Queues & Smart Scheduler**: Run multiple named queues (`Main Download Queue`, `Synchronization Queue`, and custom queues) with per-queue concurrency caps, retry limits, speed caps, daily/weekday start-stop windows, and post-queue actions (`Exit Zing`, `Sleep Windows`, `Hibernate`, `Shutdown Windows`) protected by a cancellable 30-second countdown banner.
-- **Batch Wildcard Expander & `.ef2` Lists**: Expand numeric (`[001..050]`, `[01..10:2]`, `[10..01]`) and alphabetic (`[a..z]`, `[A..F:2]`) URL patterns with live preview, and import or export plain `.txt` lists and IDM-compatible `.ef2` files.
-- **Remote ZIP / ZIP64 Preview**: Inspect files inside remote `.zip` and `> 4 GiB` ZIP64 archives over HTTP Range requests (`< 5%` of archive bytes fetched) and extract only the checked entries, with Zip-Slip and ZIP-bomb checks built in.
-- **Site Grabber & Periodic Sync**: Multi-threaded website crawler with 5 wizard templates (*All images from website*, *All audio/video files*, *All documents/PDFs*, *Complete website for offline viewing*, *Custom rules*), `robots.txt` + `Crawl-delay` support, domain/depth/MIME/size filters, offline HTML/CSS link rewriting, and scheduled Hourly/Daily/Weekly conditional sync using `ETag` / `If-Modified-Since` / `HEAD`.
-- **YouTube, HLS & DASH Video Grabber**: Native M3U8 (including AES-128 decryption) and DASH MPD parsers plus supervised `yt-dlp` integration for YouTube and 1,000+ sites, playlist selection, explicit DRM detection, and lossless `ffmpeg -c copy` remuxing or audio-only M4A/MP3 extraction. All media subprocesses run hidden (`CREATE_NO_WINDOW`) inside a Windows Job Object so no console windows flash and no orphan processes remain if Zing exits.
-- **Browser Extension & Shadow DOM Video Pill**: Manifest V3 extension for Chrome/Edge/Brave and WebExtension for Firefox talking over `zing-nmh.exe` (`< 5 ms` cold start). Hands off cookies (including `HttpOnly` and Firefox Containers), keeps Incognito/Private sessions strictly in RAM, and injects a Shadow DOM **Download video** floating pill near active players.
-- **IDM-Compatible CLI (`idmctl.exe` & `zing.exe`)**: Accepts classic IDM slash flags (`/d`, `/p`, `/f`, `/n`, `/q`, `/s`, `/a`) alongside modern flags (`--limit`, `--segments`, `--category`, `--proxy`, `--ftp-mode`, `--wait`) and subcommands (`list`, `pause`, `resume`, `remove`, `zip-preview`, `daemon`), handing off to the running desktop instance over a user-ACL Named Pipe or running headlessly when closed.
-- **Windows 11 Mica UI, Drop Basket & Low Resource Footprint**: Frameless Tauri v2 shell using the system WebView2 runtime (no bundled Chromium copy), native Windows 11 DWM Mica + rounded corners (with Windows 10 Acrylic/Solid fallback), Dark/Light/System theme sync, custom accent hex picker, bundled `Inter Variable` + `JetBrains Mono Variable` (`tabular-nums`), virtualized list with 60-144 Hz `scaleX` progress bars, an always-on-top **Floating Drop Basket**, and adaptive telemetry that parks its timer at `0 Hz` when idle.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Zero-Freeze Segmented Engine</b><br />
+      Up to 32 parallel HTTP/HTTPS/FTP connections with dynamic work-stealing and direct offset writes into sparse <code>.zingpart</code> files. No end-of-download merge stalls.
+    </td>
+    <td width="50%" valign="top">
+      <b>Crash-Safe Resume &amp; Link Refresh</b><br />
+      Progress checkpoints to SQLite WAL every second. Expired <code>401</code>/<code>403</code>/<code>410</code> links recover safely using a 64-byte canary integrity check.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>YouTube, HLS &amp; DASH Video Grabber</b><br />
+      Pick 4K/1080p60 video, playlists, subtitles, or M4A/MP3 audio from the floating in-page pill or <b>Add URL</b>, backed by <code>yt-dlp</code> and lossless <code>ffmpeg</code> muxing.
+    </td>
+    <td width="50%" valign="top">
+      <b>Instant Browser Integration</b><br />
+      Chrome, Edge, Brave, and Firefox extensions hand off cookies and headers over a <code>&lt; 5 ms</code> native host, keeping Incognito sessions strictly in RAM.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Remote ZIP / ZIP64 Preview</b><br />
+      Inspect files inside remote <code>.zip</code> archives over HTTP Range requests (<code>&lt; 5%</code> fetched) and extract only the entries you check.
+    </td>
+    <td width="50%" valign="top">
+      <b>Queues, Scheduler &amp; Power Actions</b><br />
+      Run custom queues on daily or weekday windows with speed caps and automatic sleep, hibernate, or shutdown (with a cancellable 30s countdown).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Batch Wildcards, .ef2 &amp; Site Grabber</b><br />
+      Expand <code>[001..050]</code> and <code>[a..z]</code> templates, import/export IDM <code>.ef2</code> lists, mirror sites offline, and run Hourly/Daily/Weekly <code>ETag</code> syncs.
+    </td>
+    <td width="50%" valign="top">
+      <b>Native Windows 11 Feel + IDM CLI</b><br />
+      System WebView2 (no bundled Chromium), Mica dark/light themes, custom accent hex, Floating Drop Basket, and full <code>idmctl</code> <code>/d /p /f /n /q /s /a</code> CLI flags.
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Installation (Windows 10/11 x64)
 
-Download the latest release from the [Releases page][release-url]. Every package includes `zing-desktop.exe`, CLI tools (`zing.exe`, `idmctl.exe`), the Native Messaging Host (`zing-nmh.exe`, `idm-native-host.exe`), and the Chrome/Firefox browser extension files.
+Grab the latest build from the **[GitHub Releases page][release-url]**. Every desktop package includes `zing-desktop.exe`, CLI tools (`zing.exe`, `idmctl.exe`), the Native Messaging Host (`zing-nmh.exe`, `idm-native-host.exe`), and the Chrome/Firefox extensions.
 
-| Download | File | Best For | Notes |
+| Package | File | Best For | Notes |
 | :--- | :--- | :--- | :--- |
-| **NSIS Setup (Recommended)** | `Zing_1.0.0_x64-setup.exe` | Most desktop users | Fast per-user installer (no admin prompt required), Start Menu shortcut, clean uninstaller. |
-| **MSI Installer** | `Zing_1.0.0_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package (`.msi`) with Add/Remove Programs integration. |
-| **Portable ZIP** | `Zing-v1.0.0-windows-x64-portable.zip` | USB drives / no-install use | Extract anywhere and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, and logs stay in `.\data\` instead of `%LOCALAPPDATA%\Zing`. |
+| **NSIS Setup** *(Recommended)* | `Zing_1.0.0_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller. |
+| **MSI Installer** | `Zing_1.0.0_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
+| **Portable ZIP** | `Zing-v1.0.0-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, and logs stay in `.\data\`. |
 
-### Windows SmartScreen & Checksum Verification
-
-Zing is an independent open-source release and is not signed with a paid Authenticode certificate yet, so Windows Defender SmartScreen may show a "Windows protected your PC" prompt on first run.
-
-1. Verify your download against `SHA256SUMS.txt` from the release page in PowerShell:
-   ```powershell
-   Get-FileHash .\Zing_1.0.0_x64-setup.exe -Algorithm SHA256
-   ```
-2. Compare the printed hash with the matching entry in `SHA256SUMS.txt`.
-3. On the SmartScreen dialog, click **More info**, then click **Run anyway**.
+> [!NOTE]
+> **Windows SmartScreen & Checksum Verification**
+> Zing is an unsigned open-source indie release, so Windows SmartScreen may show a "Windows protected your PC" prompt on first launch. Verify your file against `SHA256SUMS.txt` from the release page in PowerShell:
+> ```powershell
+> Get-FileHash .\Zing_1.0.0_x64-setup.exe -Algorithm SHA256
+> ```
+> After confirming the hash matches, click **More info** -> **Run anyway**.
 
 ---
 
-## First-Run Media Tools Setup (`yt-dlp`, LGPL `ffmpeg`, `deno`)
+## First-Run Media Tools (`yt-dlp`, `ffmpeg`, `deno`)
 
-Zing does not bundle `yt-dlp.exe`, `ffmpeg.exe`, or `deno.exe` inside its installer or portable ZIP. Instead, it installs official upstream Windows x64 binaries on demand with SHA-256 verification.
+To keep downloads small and clean, Zing does not bundle `yt-dlp.exe`, `ffmpeg.exe`, or `deno.exe`. Instead, it downloads official Windows x64 upstream binaries on demand with SHA-256 verification into `%LOCALAPPDATA%\Zing\bin\`:
 
-- **First-Launch Banner**: On first launch, if any of the three tools are missing, Zing shows a non-blocking top banner listing the missing tools with **Install Missing** and **Later** buttons. Clicking **Install Missing** downloads, verifies SHA-256 checksums, smoke-tests, and atomically installs them into `%LOCALAPPDATA%\Zing\bin\`:
-  - `%LOCALAPPDATA%\Zing\bin\yt-dlp.exe` (from `yt-dlp/yt-dlp`)
-  - `%LOCALAPPDATA%\Zing\bin\ffmpeg\ffmpeg.exe` + `ffprobe.exe` + LGPL `*.dll` (from `FFmpeg-Builds/FFmpeg-Builds` LGPL shared)
-  - `%LOCALAPPDATA%\Zing\bin\deno.exe` (from `denoland/deno`, passed via `--js-runtimes` for YouTube JS challenge solving)
-- **Managing & Updating Later**: Open **Settings -> General -> Media Tools** to check installed versions, see whether each tool comes from `Managed`, `Custom`, or `System PATH`, or click **Install Missing** / **Update All** (or per-tool **Install** / **Update**).
-- **Manual `PATH` or Custom Overrides**: Zing checks tools in this order:
-  1. **Custom Paths (Optional Overrides)** in **Settings -> General -> Media Tools** (`yt-dlp Executable Path`, `FFmpeg Executable Path`, `Deno Path`)
-  2. Managed folder (`%LOCALAPPDATA%\Zing\bin\`)
-  3. System `PATH` (for example, if you install them yourself via `winget install yt-dlp.yt-dlp Gyan.FFmpeg.Shared DenoLand.Deno`)
+- **First Launch:** If any tool is missing, Zing shows a compact banner at the top with **Install Missing** and **Later** buttons. One click downloads, verifies SHA-256 checksums, smoke-tests, and installs:
+  - `yt-dlp.exe` (YouTube and 1,000+ sites)
+  - `ffmpeg\ffmpeg.exe` + `ffprobe.exe` + LGPL `*.dll` (lossless HLS/DASH muxing and audio extraction)
+  - `deno.exe` (JavaScript runtime passed via `--js-runtimes` for YouTube challenge solving)
+- **Updates & Overrides:** Open **Settings -> General -> Media Tools** to view versions/sources (`Managed`, `Custom`, `System PATH`), click **Update All**, or set manual paths under **Custom Paths (Optional Overrides)**.
+- **Lookup Order:** Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` -> System `PATH` (e.g., `winget install yt-dlp.yt-dlp Gyan.FFmpeg.Shared DenoLand.Deno`).
 
 ---
 
-## Browser Extension & Native Messaging Setup
+## Browser Extension & Native Messaging
 
-Extension files are included inside the release assets (`Zing-Extension-v1.0.0-chrome.zip` and `Zing-Extension-v1.0.0-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
+Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.0.0-chrome.zip`, `Zing-Extension-v1.0.0-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
 
-### Step 1: Install the Extension in Your Browser
+### 1. Load the Extension
 
-#### Chrome / Edge / Brave (Manifest V3)
-1. Extract `Zing-Extension-v1.0.0-chrome.zip` to a permanent folder (or locate the `extension\chrome` folder inside your Zing install or portable folder).
-2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-3. Turn on **Developer mode** in the top corner.
-4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
-5. The manifest embeds a fixed public key so Chrome, Edge, and Brave automatically assign the canonical Extension ID `flenmfgcogbmkpkofogapodpcohdbjhf`.
+- **Chrome / Edge / Brave (Manifest V3):**
+  1. Extract `Zing-Extension-v1.0.0-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
+  2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
+  3. Click **Load unpacked** and select the folder containing `manifest.json`.
+  4. The manifest embeds a fixed public key, so Chromium browsers automatically assign the canonical ID `flenmfgcogbmkpkofogapodpcohdbjhf`.
 
-#### Firefox (Firefox 140+)
-- **Signed `.xpi` (recommended, persists across restarts):**
-  1. Open `about:addons` in Firefox.
-  2. Click the gear icon in the top right and choose **Install Add-on From File...**.
-  3. Select `Zing-Extension-v1.0.0-firefox.xpi` (or `extension\zing-extension-firefox.xpi` inside your Zing folder) and confirm the installation prompt.
-- **Unsigned testing (temporary load):**
-  1. Open `about:debugging#/runtime/this-firefox`.
-  2. Click **Load Temporary Add-on...** and select `manifest.json` inside `extension\firefox` (or `apps/extension/dist/firefox/manifest.json` when building from source).
-  3. Temporary add-ons are removed when Firefox closes.
+- **Firefox (140+):**
+  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.0.0-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
+  - **Unsigned testing (temporary):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `extension\firefox\manifest.json`.
 
-### Step 2: Register the Native Messaging Host in Zing
+### 2. Connect Native Messaging in Zing
 
 1. Open Zing and click **Settings** in the toolbar.
-2. Go to the **General** tab and scroll to **Browser Integration (Native Messaging)**.
-3. Click **Install**. Zing writes the Native Messaging manifest files and per-user `HKCU` registry keys (`com.zing.nmh`) for Chrome, Edge, Brave, and Firefox pointing to `zing-nmh.exe`. Green checkmarks appear next to each browser once registered.
-4. Click the Zing icon in your browser toolbar. The status indicator dot should turn **green** and display `Connected · v1.0.0` (or `Connected · N active`), matching your desktop theme and accent color.
+2. Go to **General -> Browser Integration (Native Messaging)** and click **Install**.
+3. Zing writes the manifests and per-user `HKCU` registry entries (`com.zing.nmh`) for Chrome, Edge, Brave, and Firefox and shows green checkmarks for each browser.
+4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.0.0` (or `Connected · N active`), synced to your desktop theme and accent color.
 
-#### If the Extension Shows "Desktop offline (install host)"
-- Confirm Zing is running (or that `zing-nmh.exe` exists next to `zing-desktop.exe` or in `bin\zing-nmh.exe`).
-- On Chrome/Edge/Brave, open `chrome://extensions` and check the 32-character Extension ID shown under **Zing Download Manager**. If it does not match `flenmfgcogbmkpkofogapodpcohdbjhf` (for example, if you repacked the extension without the manifest `"key"`), copy your ID, paste it into **Chromium Extension IDs (optional, comma-separated)** under **Settings -> General -> Browser Integration (Native Messaging)**, click **Install** again, and reload the extension.
+<details>
+  <summary>Troubleshooting: Extension shows "Desktop offline (install host)"</summary>
+  <br />
+  <ul>
+    <li>Make sure Zing is running and <code>zing-nmh.exe</code> is present next to <code>zing-desktop.exe</code> or in <code>bin\zing-nmh.exe</code>.</li>
+    <li>On Chrome/Edge/Brave, check the 32-character Extension ID on <code>chrome://extensions</code>. If it differs from <code>flenmfgcogbmkpkofogapodpcohdbjhf</code>, paste your ID into <b>Chromium Extension IDs (optional, comma-separated)</b> under <b>Settings -&gt; General -&gt; Browser Integration (Native Messaging)</b>, click <b>Install</b> again, and reload the extension.</li>
+  </ul>
+</details>
 
 ---
 
 ## How to Use
 
-### Catching Browser Downloads & Video Streams
-- **Automatic Interception**: Click any matching download link in your browser and Zing intercepts it with full cookies and headers. In the extension popup, toggle **Capture Downloads**, **Capture on this site**, or **Floating Video Pill**, customize **Intercepted Extensions** (click **Save**), or change **Hold to Bypass** (`Alt Key`, `Ctrl + Alt`, `Shift Key`, or `Disabled`) to let the browser handle a single download natively.
-- **Context Menu & Page Link Scanner**: Right-click any link or page to use **Download with Zing** or **Download all links with Zing**, or open the extension popup and click **Scan Page Links** -> **Download Selected**.
-- **YouTube, HLS & DASH Videos**: Open a video page and click the floating **Download video** pill near the player to pick a quality (`4K`, `1440p`, `1080p60`, `720p`, etc.) or **Audio Only (M4A)** / **Audio Only (MP3)**. You can also paste any video, manifest (`.m3u8` / `.mpd`), or playlist URL directly into **Add URL** (`Ctrl+N`) in Zing to pick **Format / Container**, **Video Quality**, **Audio Track**, **Embed Subtitles**, or specific playlist items.
-- **Expired Links (`401`/`403`/`410`)**: Right-click the failed download, click **Refresh Download Address**, and choose **Arm Browser Refresh** (or paste a fresh link and click **Update & Resume**). Zing checks a 64-byte canary against your partial file before resuming.
+| Feature | How to Access |
+| :--- | :--- |
+| **Browser Capture & Video Pill** | Click any download link to hand it off automatically (use the popup to toggle **Capture Downloads**, **Capture on this site**, **Floating Video Pill**, **Intercepted Extensions**, **Hold to Bypass**, or **Scan Page Links**). On video pages, click the in-page **Download video** pill to pick a quality or **Audio Only (M4A / MP3)**. Right-click menus: **Download with Zing** and **Download all links with Zing**. |
+| **Add URL & Playlists** | Click **Add URL** (`Ctrl+N`) and paste any direct file, `.m3u8`/`.mpd`, or YouTube video/playlist URL to pick **Format / Container**, **Video Quality**, **Audio Track**, **Embed Subtitles**, or playlist items, then click **Start Download** or **Download Later**. |
+| **Refresh Expired Links** | Right-click a `401`/`403`/`410` download -> **Refresh Download Address** -> **Arm Browser Refresh** (or paste a fresh URL and click **Update & Resume**). |
+| **Floating Drop Basket** | Toggle from the titlebar **Toggle Floating Drop Basket** icon, **Settings -> General -> Show Floating Drop Basket**, or the System Tray. Drag URLs, `.txt`, or `.ef2` files onto it; double-click to open Zing; right-click for **Open Zing**, **Paste URL**, **Pause All**, or **Hide Basket**. |
+| **Queues & Scheduler** | Click **Scheduler** (or `+` next to **Queues** in the sidebar) to set **Max Concurrent**, **Max Retries**, **Queue Speed Cap (KB/s)**, **Enable Scheduled Window** (**Daily Start** / **Daily Stop** / **Active Days**), and **On Queue Complete** actions. |
+| **Batch Wildcards & `.ef2`** | Click **Batch** to expand patterns like `img_[001..050].jpg`, `[01..10:2]`, or `[a..z]` via **Expand Preview**, or use **Import .txt / .ef2** and **Export .ef2**. |
+| **Remote ZIP Preview** | Paste a `.zip` URL into **Add URL** and click **Preview ZIP Contents**, or right-click a ZIP download -> **ZIP Preview** -> **Extract Selected**. |
+| **Site Grabber & Periodic Sync** | Click **Grabber** to run the 4-step **Site Grabber Wizard** (5 templates including offline HTML/CSS link rewriting). Use **Periodic URL Sync** (or right-click any download -> **Track for Periodic Sync**) for Hourly/Daily/Weekly `ETag` checks. |
+| **Inspector & Shortcuts** | Double-click a row or press `Space` to open the **Segments**, **Speed Limiter**, **Completion Actions**, and **Headers & Log** tabs. Shortcuts: `Ctrl+N` Add, `Ctrl+F` Search, `Ctrl+A` Select All, `Space` Inspect, `Delete` Remove, `Escape` Close. |
 
-### Floating Drop Basket
-- Toggle the always-on-top **Floating Drop Basket** from the titlebar Picture-in-Picture button (**Toggle Floating Drop Basket**), **Settings -> General -> Show Floating Drop Basket**, or the System Tray menu (**Floating Drop Basket**).
-- Drag links, selected URLs, `.txt`, or `.ef2` files directly onto the pill. Double-click the pill to bring up the main window, or right-click it for **Open Zing**, **Paste URL**, **Pause All**, and **Hide Basket**.
+### Command-Line Interface (`idmctl.exe` & `zing.exe`)
 
-### Queues & Smart Scheduler
-- Click **Scheduler** in the toolbar (or `+` next to **Queues** in the sidebar) to open **Queues & Smart Scheduler**.
-- Configure **Max Concurrent**, **Max Retries**, **Queue Speed Cap (KB/s)**, **Enable Scheduled Window** (**Daily Start**, **Daily Stop**, **Active Days**), and **On Queue Complete** (`Do Nothing`, `Exit Zing`, `Sleep Windows`, `Hibernate`, `Shutdown Windows`).
-
-### Batch Wildcard Downloads & `.ef2`
-- Click **Batch** in the toolbar to open **Batch Wildcard Builder & Import/Export**.
-- Enter a template such as `https://example.com/img_[001..050].jpg`, `https://example.com/part_[01..10:2].zip`, or `https://example.com/set_[a..z].png`, click **Expand Preview**, pick a target queue, and click **Add N Downloads**.
-- Use **Import .txt / .ef2** and **Export .ef2** to move lists between IDM and Zing.
-
-### Remote ZIP Preview
-- Paste a `.zip` URL into **Add URL** (`Ctrl+N`) and click **Preview ZIP Contents**, or right-click an existing ZIP entry in the list and select **ZIP Preview**.
-- Filter entries, check the files you want, and click **Extract Selected** to download only those entries via HTTP Range requests.
-
-### Site Grabber & Periodic Sync
-- Click **Grabber** in the toolbar (or select **Grabber Projects** in the sidebar) to launch the 4-step **Site Grabber Wizard** (*Target & Template*, *Scope & Politeness*, *File Filters*, *Periodic Sync*).
-- Use the **Periodic URL Sync** tab (or right-click any download -> **Track for Periodic Sync**) to check individual URLs Hourly, Daily, or Weekly using conditional `ETag` and `If-Modified-Since` requests.
-
-### Inspector Drawer & Keyboard Shortcuts
-- Double-click a download or press `Space` (or right-click -> **Properties / Inspector**) to inspect live segments (**Segments**), adjust per-download speed and live 1-32 **Max Segment Workers** (**Speed Limiter**), change queue completion actions (**Completion Actions**), or check redacted request headers and retries (**Headers & Log**).
-- Shortcuts: `Ctrl+N` (Add URL), `Ctrl+F` (Search), `Ctrl+A` (Select All), `Space` (Toggle Inspector), `Delete` (Remove selected), `Escape` (Close modal/drawer).
-
-### CLI (`idmctl.exe` & `zing.exe`)
-Both `idmctl.exe` and `zing.exe` live in the `bin\` folder of your Zing install or portable directory and support identical arguments:
+Both binaries live in `bin\` and support IDM slash flags plus modern options and subcommands:
 
 ```powershell
 # Classic IDM slash flags (case-insensitive)
 idmctl /d "https://example.com/archive.zip" /p "D:\Downloads" /f "archive.zip" /n /s
 
-# Modern flags: speed limit, segment count, category, proxy, and wait
+# Modern flags: 16 segments, 10 MB/s cap, wait for completion
 idmctl --url "https://example.com/ubuntu.iso" --path "D:\ISOs" --segments 16 --limit 10M --category programs --wait
 
-# Inspect a remote ZIP/ZIP64 archive from the terminal
+# Remote ZIP preview & queue management
 idmctl zip-preview "https://example.com/release-bundle.zip"
-
-# Manage existing downloads or run headless daemon
 idmctl list
 idmctl pause <DOWNLOAD_UUID>
 idmctl resume <DOWNLOAD_UUID>
 idmctl remove <DOWNLOAD_UUID> --delete-file
-idmctl daemon
 ```
+
+<details>
+  <summary>Full CLI Flags &amp; Subcommands Reference</summary>
+  <br />
 
 | Flag / Subcommand | Description |
 | :--- | :--- |
@@ -179,68 +208,53 @@ idmctl daemon
 | `/a`, `--add-only` | Add to queue without starting immediately |
 | `--limit <RATE>` | Speed cap (`512K`, `2M`, `1.5MB`, `off`) |
 | `-c`, `--segments <1-32>` | Parallel segment count |
-| `--category <CAT>` | Category (`compressed`, `documents`, `music`, `programs`, `video`, `general`) |
-| `--proxy <PROXY>` | Proxy (`http://...`, `https://...`, `socks4://...`, `socks5://...`, `system`, `none`) |
-| `--ftp-mode <MODE>` | FTP data mode (`passive` or `active`, default `passive`) |
-| `--wait`, `--timeout <SECS>` | Wait for completion (with optional timeout in seconds) |
+| `--category <CAT>` | `compressed`, `documents`, `music`, `programs`, `video`, `general` |
+| `--proxy <PROXY>` | `http://`, `https://`, `socks4://`, `socks5://`, `system`, `none` |
+| `--ftp-mode <MODE>` | `passive` (default) or `active` |
+| `--wait`, `--timeout <SECS>` | Wait for completion (optional timeout in seconds) |
 | `--pipe <NAME>`, `--db <PATH>` | Override Named Pipe name or headless SQLite database path |
 | `list`, `pause`, `resume`, `remove [--delete-file]`, `zip-preview`, `daemon` | Management and utility subcommands |
 
+</details>
+
 ---
 
-## Building from Source & Running Tests
+## Building from Source
 
-### Prerequisites
-- **Windows 10 (build 19041+) or Windows 11** with WebView2 Runtime
-- **Rust `1.88+`** (Edition 2024) with the Windows MSVC toolchain (`rustup`)
-- **Node.js `22+`** and **pnpm `10+`** (or `npm`)
-
-### Setup & Development
+**Prerequisites:** Windows 10 (19041+) or Windows 11 with WebView2 Runtime, Rust `1.88+` (MSVC toolchain via `rustup`), Node.js `22+`, and `pnpm 10+` (or `npm`).
 
 ```powershell
-# Install JS/TS workspace dependencies
+# Install workspace dependencies & run desktop app in dev mode
 pnpm install
-
-# Launch the desktop app in Tauri dev mode
 pnpm dev:desktop
 
-# Build Chrome and Firefox browser extensions (output in apps/extension/dist/)
-pnpm build:extension
-```
-
-### Tests & Production Builds
-
-```powershell
-# 1. Run the full Rust workspace test suite (zing-ipc, zing-core, zing-cli, zing-nmh, zing-desktop)
+# Run full Rust + TypeScript test suites and production bundle build
 cargo test
-
-# 2. Run the TypeScript test suite (@zing/desktop + @zing/extension)
 pnpm test
-
-# 3. Typecheck and build all TypeScript bundles (@zing/protocol, @zing/desktop, @zing/extension)
 pnpm build
 
-# 4. Build Windows NSIS (.exe), WiX (.msi), Portable (.zip), and extension packages
+# Package NSIS (.exe), WiX (.msi), Portable (.zip), and browser extensions
 pnpm package:windows
 
-# Or build only the Portable (.zip) package
+# Or package Portable (.zip) only
 pnpm package:portable
 ```
 
-Build outputs:
-- **NSIS Setup**: `target\release\bundle\nsis\Zing_1.0.0_x64-setup.exe`
-- **MSI Installer**: `target\release\bundle\msi\Zing_1.0.0_x64_en-US.msi`
-- **Portable ZIP & Extensions**: `dist\Zing-v1.0.0-windows-x64-portable.zip`, `dist\Zing-Extension-v1.0.0-chrome.zip`, `dist\Zing-Extension-v1.0.0-firefox.xpi`
-
-For architecture and protocol details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), and [docs/FEATURE_CHECKLIST.md](docs/FEATURE_CHECKLIST.md).
+Deep-dive docs: [Architecture](docs/ARCHITECTURE.md) &middot; [IPC Protocol](docs/PROTOCOL.md) &middot; [Design System](docs/DESIGN_SYSTEM.md) &middot; [Feature Checklist](docs/FEATURE_CHECKLIST.md)
 
 ---
 
 ## License & Third-Party Notices
 
-Zing is released under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).
 
-Optional media tools downloaded on demand by the user into `%LOCALAPPDATA%\Zing\bin\` are not bundled in Zing releases and remain governed by their upstream licenses:
-- **yt-dlp**: The Unlicense ([github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp))
-- **FFmpeg (LGPL shared build)**: GNU LGPL v2.1+ ([github.com/FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds), [ffmpeg.org](https://ffmpeg.org))
-- **Deno**: MIT License ([github.com/denoland/deno](https://github.com/denoland/deno))
+Optional media tools downloaded on demand by the user into `%LOCALAPPDATA%\Zing\bin\` are not bundled in Zing releases and remain under their upstream licenses:
+- **yt-dlp** (The Unlicense): [github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)
+- **FFmpeg LGPL shared** (GNU LGPL v2.1+): [github.com/FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) / [ffmpeg.org](https://ffmpeg.org)
+- **Deno** (MIT License): [github.com/denoland/deno](https://github.com/denoland/deno)
+
+[release-badge]: https://img.shields.io/github/v/release/dxniyvl/zing?style=for-the-badge&color=6366F1&labelColor=18181B
+[release-url]: https://github.com/dxniyvl/zing/releases/latest
+[platform-badge]: https://img.shields.io/badge/Windows%2010%2F11-x64-0078D4?style=for-the-badge&labelColor=18181B
+[license-badge]: https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge&labelColor=18181B
+[license-url]: LICENSE
