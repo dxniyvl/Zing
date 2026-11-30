@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
+<img src="apps/desktop/src-tauri/icons/128x128.png" width="76" height="76" alt="Zing logo" />
 
 # Zing
 
@@ -19,27 +19,24 @@
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
 [Build from Source](#building-from-source)
 
+<br />
+
+<img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
+
 </div>
 
-<table>
-  <tr>
-    <td width="67%" align="center" valign="middle">
-      <img src="docs/assets/youtube-floating-pill.png" alt="Shadow DOM floating video pill expanded on YouTube" width="100%" />
-      <br />
-      <sub><b>Floating Video Pill</b> for YouTube &amp; web video streams</sub>
-    </td>
-    <td width="33%" align="center" valign="middle">
-      <img src="docs/assets/drop-basket.png" alt="Always-on-top Floating Drop Basket" width="100%" />
-      <br />
-      <sub><b>Floating Drop Basket</b> with live speed &amp; progress</sub>
-    </td>
-  </tr>
-</table>
+<div align="center">
+  <img src="docs/assets/showcase-floating-tools.gif" alt="Floating Video Pill for YouTube and Always-on-Top Floating Drop Basket" width="100%" />
+  <br />
+  <sub><b>Floating Video Pill</b> for YouTube &amp; web streams &nbsp;&middot;&nbsp; <b>Floating Drop Basket</b> with live speed</sub>
+</div>
+
+<br />
 
 <details>
-  <summary>More screenshots: Live multi-segment download inspector</summary>
+  <summary>Live multi-segment download inspector</summary>
   <br />
-  <img src="docs/assets/inspector-segments.png" alt="Zing main window with live 16-segment download inspector" width="100%" />
+  <img src="docs/assets/showcase-inspector.gif" alt="Zing live 8-segment download inspector with zero-merge I/O" width="100%" />
 </details>
 
 ---
@@ -90,35 +87,11 @@
 
 Switch between **Dark**, **Light**, and **Follow System** modes, pick native Windows 11 **Mica**, **Acrylic**, or **Solid (Fast)** materials, and customize accents with curated swatches or any custom hex color.
 
-<table>
-  <tr>
-    <td width="50%" align="center" valign="middle">
-      <img src="docs/assets/ui-dark-acrylic.jpg" alt="Zing dark Acrylic glass theme on Windows 11" width="100%" />
-      <br />
-      <sub><b>Dark Acrylic / Mica</b></sub>
-    </td>
-    <td width="50%" align="center" valign="middle">
-      <img src="docs/assets/ui-light-mica.jpg" alt="Zing light Mica theme on Windows 11" width="100%" />
-      <br />
-      <sub><b>Light Mica</b></sub>
-    </td>
-  </tr>
-</table>
-
-<table>
-  <tr>
-    <td width="80%" align="center" valign="middle">
-      <img src="docs/assets/ui-appearance-settings.png" alt="Zing Appearance settings showing theme, window material, and custom accent hex picker" width="100%" />
-      <br />
-      <sub><b>Appearance Settings:</b> Theme, Window Material, Accent Swatches &amp; Custom Hex</sub>
-    </td>
-    <td width="20%" align="center" valign="middle">
-      <img src="docs/assets/ui-sidebar-glass.png" alt="Zing frosted translucent navigation sidebar" width="100%" />
-      <br />
-      <sub><b>Frosted Sidebar</b></sub>
-    </td>
-  </tr>
-</table>
+<div align="center">
+  <img src="docs/assets/showcase-themes.gif" alt="Zing Dark Mica, Light Mica, window materials, and custom accent swatches" width="100%" />
+  <br />
+  <sub><b>Dark &amp; Light Mica Themes</b> with native DWM materials and custom accent swatches</sub>
+</div>
 
 ---
 
