@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1280, initial-scale=1.0" />
+<title>Zing — Unique GitHub Hero Banner</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 1280px;
+    height: 600px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+
+  .hero {
+    position: relative;
+    width: 1280px;
+    height: 600px;
+    background:
+      radial-gradient(680px 380px at 50% 22%, rgba(124, 131, 247, 0.19), transparent 72%),
+      radial-gradient(420px 320px at 18% 68%, rgba(113, 113, 122, 0.13), transparent 70%),
+      radial-gradient(420px 320px at 84% 64%, rgba(56, 189, 248, 0.10), transparent 70%),
+      #08080B;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  #bg-canvas {
+    position: absolute;
+    inset: 0;
+    width: 1280px;
+    height: 600px;
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
+    background-size: 24px 24px;
+    -webkit-mask-image: radial-gradient(ellipse 72% 65% at 50% 34%, rgba(0,0,0,0.9) 10%, transparent 85%);
+    mask-image: radial-gradient(ellipse 72% 65% at 50% 34%, rgba(0,0,0,0.9) 10%, transparent 85%);
+    pointer-events: none;
+  }
+
+  /* Top Centered Editorial Header */
+  .header {
+    position: relative;
+    z-index: 5;
+    padding-top: 30px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  .brand-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 14px 5px 7px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  .brand-row img {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+  }
+
+  .brand-title {
+    font-size: 13.5px;
+    font-weight: 660;
+    letter-spacing: -0.015em;
+    color: #FAFAFA;
+  }
+
+  .brand-sep {
+    width: 1px;
+    height: 11px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .brand-sub {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: #A1A1AA;
+  }
+
+  .headline {
+    margin-top: 14px;
+    font-size: 46px;
+    font-weight: 760;
+    letter-spacing: -0.036em;
+    line-height: 1.08;
+    color: #FAFAFA;
+  }
+
+  .headline-accent {
+    background: linear-gradient(90deg, #E4E4E7 0%, #A5B4FC 35%, #7C83F7 65%, #E4E4E7 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .sub-meta {
+    margin-top: 9px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13.5px;
+    font-weight: 450;
+    color: #A1A1AA;
+    letter-spacing: -0.006em;
+  }
+
+  .sub-meta .sep {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: #52525B;
+  }
+
+  /* Centerpiece Stage */
+  .stage {
+    position: relative;
+    z-index: 5;
+    margin-top: 18px;
+    width: 1280px;
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    align-items: flex-end;
+  }
+
+  /* Real High-Res Zing Screenshot Frame (Clean Main Window) */
+  .window-frame {
+    position: relative;
+    width: 764px;
+    height: 420px;
+    margin-bottom: -14px;
+    border-radius: 12px 12px 0 0;
+    padding: 1px 1px 0 1px;
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.24) 0%,
+      rgba(124, 131, 247, 0.28) 24%,
+      rgba(255, 255, 255, 0.08) 100%
+    );
+    box-shadow:
+      0 -14px 56px rgba(124, 131, 247, 0.14),
+      0 24px 70px rgba(0, 0, 0, 0.88);
+  }
+
+  .window-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 11px 11px 0 0;
+    background: #101012;
+    overflow: hidden;
+  }
+
+  .window-screenshot {
+    width: 100%;
+    height: auto;
+    display: block;
+    image-rendering: -webkit-optimize-contrast;
+  }
+
+  /* ==============================================================
+     UNIQUE ZING SATELLITE WIDGETS
+     ============================================================== */
+  .satellite-basket {
+    position: absolute;
+    left: 24px;
+    top: 62px;
+    z-index: 8;
+    width: 204px;
+    border-radius: 14px;
+    background: rgba(20, 20, 25, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(124, 131, 247, 0.16),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    padding: 12px 14px 13px;
+    overflow: hidden;
+  }
+
+  .sat-label {
+    font-size: 9px;
+    font-weight: 620;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #71717A;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sat-tag {
+    color: #A5B4FC;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 8.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .basket-pill {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: #101014;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .basket-pill img {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+  }
+
+  .basket-readout {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .basket-speed {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 13.5px;
+    font-weight: 680;
+    color: #FAFAFA;
+  }
+
+  .basket-sub {
+    font-size: 9.5px;
+    color: #A1A1AA;
+  }
+
+  .basket-hairline {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2.5px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .basket-shimmer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 55%;
+    background: linear-gradient(90deg, transparent 0%, #7C83F7 45%, #38BDF8 65%, transparent 100%);
+  }
+
+  .satellite-engine {
+    position: absolute;
+    left: 24px;
+    top: 206px;
+    z-index: 8;
+    width: 204px;
+    border-radius: 14px;
+    background: rgba(20, 20, 25, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.68),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .eng-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+
+  .eng-val {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    font-weight: 620;
+    color: #FAFAFA;
+  }
+
+  .eng-val.green {
+    color: #34D399;
+  }
+
+  .satellite-video {
+    position: absolute;
+    right: 24px;
+    top: 62px;
+    z-index: 8;
+    width: 204px;
+    border-radius: 14px;
+    background: rgba(20, 20, 25, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(56, 189, 248, 0.14),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    padding: 12px 14px;
+  }
+
+  .vid-chip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6.5px 9px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    margin-bottom: 6px;
+  }
+
+  .vid-chip.active {
+    background: rgba(124, 131, 247, 0.14);
+    border-color: rgba(124, 131, 247, 0.36);
+  }
+
+  .vid-chip:last-child {
+    margin-bottom: 0;
+  }
+
+  .vid-q {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #FAFAFA;
+  }
+
+  .vid-fmt {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9px;
+    color: #A5B4FC;
+  }
+
+  .satellite-ext {
+    position: absolute;
+    right: 24px;
+    top: 222px;
+    z-index: 8;
+    width: 204px;
+    border-radius: 14px;
+    background: rgba(20, 20, 25, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.68),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .ext-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #FAFAFA;
+  }
+
+  .ext-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22C55E;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+  }
+
+  .ext-browsers {
+    font-size: 9.5px;
+    color: #A1A1AA;
+    line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+<div class="hero">
+  <canvas id="bg-canvas" width="2560" height="1200"></canvas>
+  <div class="dot-grid"></div>
+
+  <!-- Centered Top Header -->
+  <div class="header">
+    <div class="brand-row">
+      <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" />
+      <span class="brand-title">Zing</span>
+      <span class="brand-sep"></span>
+      <span class="brand-sub">v1.0 &middot; Windows 10/11</span>
+    </div>
+
+    <h1 class="headline">
+      Native downloads, <span class="headline-accent" id="headline-accent">at full line speed.</span>
+    </h1>
+
+    <div class="sub-meta">
+      <span>32-stream zero-merge engine</span>
+      <span class="sep"></span>
+      <span>Native Mica UI</span>
+      <span class="sep"></span>
+      <span>Rust + Tauri v2</span>
+      <span class="sep"></span>
+      <span>MIT Open Source</span>
+    </div>
+  </div>
+
+  <!-- Centerpiece Real App Screenshot + Animated Floating Satellites -->
+  <div class="stage">
+
+    <!-- Left Satellite 1: Floating Drop Basket -->
+    <div class="satellite-basket" id="sat-basket">
+      <div class="sat-label">
+        <span>Drop Basket</span>
+        <span class="sat-tag">Always on top</span>
+      </div>
+      <div class="basket-pill">
+        <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="" />
+        <div class="basket-readout">
+          <span class="basket-speed">32.0 MB/s</span>
+          <span class="basket-sub">1 active &middot; 16 threads</span>
+        </div>
+        <div class="basket-hairline">
+          <div class="basket-shimmer" id="basket-shimmer"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Left Satellite 2: Engine Telemetry -->
+    <div class="satellite-engine" id="sat-engine">
+      <div class="sat-label">
+        <span>Sparse Engine</span>
+        <span class="sat-tag">SQLite WAL</span>
+      </div>
+      <div class="eng-row"><span>Parallel Streams</span><span class="eng-val">Up to 32</span></div>
+      <div class="eng-row"><span>End Merge Stall</span><span class="eng-val green">0 ms</span></div>
+      <div class="eng-row"><span>Resume Integrity</span><span class="eng-val">64-B Canary</span></div>
+    </div>
+
+    <!-- Centerpiece: Real High-Res Zing Screenshot (Clean Main Window) -->
+    <div class="window-frame">
+      <div class="window-inner">
+        <img
+          class="window-screenshot"
+          src="file:///F:/Zing/docs/assets/hero-main-window.png"
+          alt="Zing main window"
+        />
+      </div>
+    </div>
+
+    <!-- Right Satellite 1: Floating Video Pill -->
+    <div class="satellite-video" id="sat-video">
+      <div class="sat-label">
+        <span>Video Pill</span>
+        <span class="sat-tag">yt-dlp + FFmpeg</span>
+      </div>
+      <div class="vid-chip active">
+        <span class="vid-q">2160p60 4K</span>
+        <span class="vid-fmt">MP4</span>
+      </div>
+      <div class="vid-chip">
+        <span class="vid-q">1080p60 HD</span>
+        <span class="vid-fmt">MKV</span>
+      </div>
+      <div class="vid-chip">
+        <span class="vid-q">Audio Only</span>
+        <span class="vid-fmt">MP3 / M4A</span>
+      </div>
+    </div>
+
+    <!-- Right Satellite 2: Browser Native Messaging -->
+    <div class="satellite-ext" id="sat-ext">
+      <div class="sat-label">
+        <span>Browser Capture</span>
+        <span class="sat-tag">&lt; 5 ms IPC</span>
+      </div>
+      <div class="ext-status">
+        <span class="ext-dot" id="ext-dot"></span>
+        <span>Connected &middot; Native Host</span>
+      </div>
+      <div class="ext-browsers">Chrome &middot; Edge &middot; Brave &middot; Firefox</div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+(() => {
+  const bgCanvas = document.getElementById('bg-canvas');
+  const bg = bgCanvas.getContext('2d');
+  const headlineAccent = document.getElementById('headline-accent');
+  const basketShimmer = document.getElementById('basket-shimmer');
+  const extDot = document.getElementById('ext-dot');
+
+  const satBasket = document.getElementById('sat-basket');
+  const satEngine = document.getElementById('sat-engine');
+  const satVideo = document.getElementById('sat-video');
+  const satExt = document.getElementById('sat-ext');
+
+  function drawConnectors(t) {
+    bg.save();
+    bg.setTransform(2, 0, 0, 2, 0, 0);
+    bg.clearRect(0, 0, 1280, 600);
+
+    // Window spans x = 258..1022; left satellites end at x = 228; right satellites start at x = 1052
+    const links = [
+      { x1: 228, y: 304, x2: 258, dir: 1, color: '#818CF8' },
+      { x1: 228, y: 446, x2: 258, dir: 1, color: '#34D399' },
+      { x1: 1052, y: 312, x2: 1022, dir: -1, color: '#38BDF8' },
+      { x1: 1052, y: 454, x2: 1022, dir: -1, color: '#22C55E' },
+    ];
+
+    for (let i = 0; i < links.length; i++) {
+      const L = links[i];
+      bg.save();
+      bg.strokeStyle = 'rgba(255, 255, 255, 0.13)';
+      bg.lineWidth = 1.2;
+      bg.setLineDash([3, 4]);
+      bg.lineDashOffset = -L.dir * t * 28;
+      bg.beginPath();
+      bg.moveTo(L.x1, L.y);
+      bg.lineTo(L.x2, L.y);
+      bg.stroke();
+
+      // Traveling pulse dot along connector (2 cycles per loop => 100% seamless)
+      const u = (t * 2 + i * 0.25) % 1;
+      const px = L.x1 + (L.x2 - L.x1) * u;
+      bg.setLineDash([]);
+      bg.fillStyle = L.color;
+      bg.globalAlpha = Math.sin(u * Math.PI);
+      bg.beginPath();
+      bg.arc(px, L.y, 2.3, 0, Math.PI * 2);
+      bg.fill();
+      bg.restore();
+    }
+
+    bg.restore();
+  }
+
+  // 100% seamless loop (t in [0, 1)) — main app screenshot stays crisp & static!
+  window.renderFrame = function(t) {
+    const a = t * Math.PI * 2;
+
+    // Subtle sheen on headline accent
+    const pos = 50 + 45 * Math.sin(a);
+    headlineAccent.style.backgroundPosition = `${pos.toFixed(2)}% 50%`;
+
+    // Smooth forward shimmer sweep across Drop Basket hairline (never goes backwards!)
+    const shimmerX = -60 + ((t * 2) % 1) * 220;
+    basketShimmer.style.left = `${shimmerX.toFixed(1)}%`;
+
+    // Gentle weightless float on satellite cards
+    satBasket.style.transform = `translate3d(0, ${(Math.sin(a) * 3.2).toFixed(2)}px, 0)`;
+    satEngine.style.transform = `translate3d(0, ${(Math.sin(a + 1.4) * 2.5).toFixed(2)}px, 0)`;
+    satVideo.style.transform = `translate3d(0, ${(Math.sin(a + 2.4) * 3.2).toFixed(2)}px, 0)`;
+    satExt.style.transform = `translate3d(0, ${(Math.sin(a + 3.8) * 2.5).toFixed(2)}px, 0)`;
+
+    extDot.style.opacity = (0.6 + 0.4 * (0.5 + 0.5 * Math.cos(a * 2))).toFixed(3);
+
+    drawConnectors(t);
+  };
+
+  window.renderFrame(0);
+})();
+</script>
+</body>
+</html>

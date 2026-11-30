@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/desktop/src-tauri/icons/128x128.png" width="76" height="76" alt="Zing logo" />
+<img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
 
 # Zing
 
@@ -18,10 +18,6 @@
 [Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
 [Build from Source](#building-from-source)
-
-<br />
-
-<img src="docs/assets/hero-main-window.png" alt="Zing main window on Windows 11" width="100%" />
 
 </div>
 
