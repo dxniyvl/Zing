@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="apps/desktop/src-tauri/icons/128x128.png" width="76" height="76" alt="Zing logo" />
+<img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
 
-# Zing
+<br /><br />
 
 **A fast, modern Windows download manager built with Rust, Tauri v2, and SQLite.**
 
@@ -19,11 +19,9 @@
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
 [Build from Source](#building-from-source)
 
-<br />
-
-<img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
-
 </div>
+
+<br />
 
 <div align="center">
   <img src="docs/assets/showcase-floating-tools.gif" alt="Floating Video Pill for YouTube and Always-on-Top Floating Drop Basket" width="100%" />
