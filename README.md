@@ -65,17 +65,7 @@
 
 ### Download
 
-<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64-setup.exe">
-  <img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" />
-</a>
-&nbsp;&nbsp;
-<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi">
-  <img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" />
-</a>
-&nbsp;&nbsp;
-<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip">
-  <img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" />
-</a>
+<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
 
 <br />
 
