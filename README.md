@@ -12,6 +12,7 @@
 
 [Download](#installation-windows-1011-x64) &nbsp;&middot;&nbsp;
 [Features](#features) &nbsp;&middot;&nbsp;
+[UI &amp; Themes](#interface--themes) &nbsp;&middot;&nbsp;
 [Media Tools](#first-run-media-tools-yt-dlp-ffmpeg-deno) &nbsp;&middot;&nbsp;
 [Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
@@ -98,6 +99,42 @@
     <td width="50%" valign="top">
       <b>Native Windows 11 Feel + IDM CLI</b><br />
       System WebView2 (no bundled Chromium), Mica dark/light themes, custom accent hex, Floating Drop Basket, and full <code>idmctl</code> <code>/d /p /f /n /q /s /a</code> CLI flags.
+    </td>
+  </tr>
+</table>
+
+---
+
+## Interface & Themes
+
+Switch between **Dark**, **Light**, and **Follow System** modes, pick native Windows 11 **Mica**, **Acrylic**, or **Solid (Fast)** materials, and customize accents with curated swatches or any custom hex color.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="middle">
+      <img src="docs/assets/ui-dark-acrylic.jpg" alt="Zing dark Acrylic glass theme on Windows 11" width="100%" />
+      <br />
+      <sub><b>Dark Acrylic / Mica</b></sub>
+    </td>
+    <td width="50%" align="center" valign="middle">
+      <img src="docs/assets/ui-light-mica.jpg" alt="Zing light Mica theme on Windows 11" width="100%" />
+      <br />
+      <sub><b>Light Mica</b></sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="80%" align="center" valign="middle">
+      <img src="docs/assets/ui-appearance-settings.png" alt="Zing Appearance settings showing theme, window material, and custom accent hex picker" width="100%" />
+      <br />
+      <sub><b>Appearance Settings:</b> Theme, Window Material, Accent Swatches &amp; Custom Hex</sub>
+    </td>
+    <td width="20%" align="center" valign="middle">
+      <img src="docs/assets/ui-sidebar-glass.png" alt="Zing frosted translucent navigation sidebar" width="100%" />
+      <br />
+      <sub><b>Frosted Sidebar</b></sub>
     </td>
   </tr>
 </table>
