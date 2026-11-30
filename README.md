@@ -11,7 +11,7 @@
 [![License: MIT][license-badge]][license-url]
 
 [Download](#installation-windows-1011-x64) &nbsp;&middot;&nbsp;
-[Features](#highlights) &nbsp;&middot;&nbsp;
+[Features](#features) &nbsp;&middot;&nbsp;
 [Media Tools](#first-run-media-tools-yt-dlp-ffmpeg-deno) &nbsp;&middot;&nbsp;
 [Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
@@ -19,7 +19,7 @@
 
 <br />
 
-<img src="docs/assets/inspector-segments.png" alt="Zing main window with live 16-segment download inspector" width="100%" />
+<img src="docs/assets/hero-main-window.png" alt="Zing main window on Windows 11" width="100%" />
 
 </div>
 
@@ -28,7 +28,7 @@
     <td width="67%" align="center" valign="middle">
       <img src="docs/assets/youtube-floating-pill.png" alt="Shadow DOM floating video pill expanded on YouTube" width="100%" />
       <br />
-      <sub><b>Shadow DOM Video Pill</b> for YouTube, HLS &amp; DASH streams</sub>
+      <sub><b>Floating Video Pill</b> for YouTube &amp; web video streams</sub>
     </td>
     <td width="33%" align="center" valign="middle">
       <img src="docs/assets/drop-basket.png" alt="Always-on-top Floating Drop Basket" width="100%" />
@@ -39,14 +39,25 @@
 </table>
 
 <details>
-  <summary>More screenshots: Clean main window (without inspector drawer)</summary>
+  <summary>More screenshots: Live multi-segment download inspector</summary>
   <br />
-  <img src="docs/assets/hero-main-window.png" alt="Zing main window on Windows 11" width="100%" />
+  <img src="docs/assets/inspector-segments.png" alt="Zing main window with live 16-segment download inspector" width="100%" />
 </details>
 
 ---
 
-## Highlights
+## Features
+
+- **Faster file downloads:** Splits downloads into up to 32 parallel connections so large files finish faster.
+- **Pause and resume anytime:** Pick up right where you left off after a pause, restart, or expired link.
+- **Download YouTube and web videos:** Save 4K videos, playlists, subtitles, or MP3/M4A audio straight from your browser.
+- **Automatic browser capture:** Catches downloads from Chrome, Edge, Brave, and Firefox with private-window support.
+- **Preview remote ZIP files:** Look inside a ZIP before downloading and pull out only the files you need.
+- **Smart queues and scheduler:** Queue downloads for off-peak hours and sleep, hibernate, or shut down your PC when finished.
+- **Batch downloads and site grabber:** Download numbered link series, mirror websites offline, and keep tracked files updated.
+- **Floating Drop Basket and CLI:** Drag links onto a small floating pill or automate downloads from the command line.
+
+### Under the Hood
 
 <table>
   <tr>
