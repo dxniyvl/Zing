@@ -42,23 +42,38 @@ const INV_SBOX: [u8; 256] = [
 
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-#[inline]
-fn xtime(x: u8) -> u8 {
+const fn xtime_const(x: u8) -> u8 {
     (x << 1) ^ (((x >> 7) & 1) * 0x1b)
 }
 
-#[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+const fn gf_mul_const(mut a: u8, mut b: u8) -> u8 {
     let mut res = 0u8;
-    for _ in 0..8 {
+    let mut i = 0;
+    while i < 8 {
         if (b & 1) != 0 {
             res ^= a;
         }
-        a = xtime(a);
+        a = xtime_const(a);
         b >>= 1;
+        i += 1;
     }
     res
 }
+
+const fn build_mul_table(factor: u8) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = gf_mul_const(i as u8, factor);
+        i += 1;
+    }
+    table
+}
+
+const MUL_9: [u8; 256] = build_mul_table(0x09);
+const MUL_11: [u8; 256] = build_mul_table(0x0b);
+const MUL_13: [u8; 256] = build_mul_table(0x0d);
+const MUL_14: [u8; 256] = build_mul_table(0x0e);
 
 fn expand_key_128(key: &[u8; 16]) -> [[u8; 16]; 11] {
     let mut w = [0u8; 176];
@@ -116,14 +131,20 @@ fn inv_sub_bytes(s: &mut [u8; 16]) {
     }
 }
 
+#[inline]
 fn inv_mix_columns(s: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
-        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-        s[i] = gf_mul(a0, 0x0e) ^ gf_mul(a1, 0x0b) ^ gf_mul(a2, 0x0d) ^ gf_mul(a3, 0x09);
-        s[i + 1] = gf_mul(a0, 0x09) ^ gf_mul(a1, 0x0e) ^ gf_mul(a2, 0x0b) ^ gf_mul(a3, 0x0d);
-        s[i + 2] = gf_mul(a0, 0x0d) ^ gf_mul(a1, 0x09) ^ gf_mul(a2, 0x0e) ^ gf_mul(a3, 0x0b);
-        s[i + 3] = gf_mul(a0, 0x0b) ^ gf_mul(a1, 0x0d) ^ gf_mul(a2, 0x09) ^ gf_mul(a3, 0x0e);
+        let (a0, a1, a2, a3) = (
+            s[i] as usize,
+            s[i + 1] as usize,
+            s[i + 2] as usize,
+            s[i + 3] as usize,
+        );
+        s[i] = MUL_14[a0] ^ MUL_11[a1] ^ MUL_13[a2] ^ MUL_9[a3];
+        s[i + 1] = MUL_9[a0] ^ MUL_14[a1] ^ MUL_11[a2] ^ MUL_13[a3];
+        s[i + 2] = MUL_13[a0] ^ MUL_9[a1] ^ MUL_14[a2] ^ MUL_11[a3];
+        s[i + 3] = MUL_11[a0] ^ MUL_13[a1] ^ MUL_9[a2] ^ MUL_14[a3];
     }
 }
 
@@ -183,6 +204,105 @@ pub fn decrypt_aes_128_cbc_pkcs7(
     Ok(out)
 }
 
+/// Streaming AES-128-CBC + PKCS#7 decryptor writing plaintext directly into `W`
+/// with O(1) memory overhead (~256 bytes of cipher state).
+pub struct Aes128CbcDecryptWriter<W: std::io::Write> {
+    writer: W,
+    round_keys: [[u8; 16]; 11],
+    prev_ct: [u8; 16],
+    rem: [u8; 16],
+    rem_len: usize,
+    pending_plain: Option<[u8; 16]>,
+    total_in: u64,
+}
+
+impl<W: std::io::Write> Aes128CbcDecryptWriter<W> {
+    pub fn new(writer: W, key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self {
+            writer,
+            round_keys: expand_key_128(key),
+            prev_ct: *iv,
+            rem: [0u8; 16],
+            rem_len: 0,
+            pending_plain: None,
+            total_in: 0,
+        }
+    }
+
+    #[inline]
+    fn decrypt_and_emit_block(&mut self, block: [u8; 16]) -> Result<(), CoreError> {
+        let mut plain = decrypt_block(&block, &self.round_keys);
+        for i in 0..16 {
+            plain[i] ^= self.prev_ct[i];
+        }
+        self.prev_ct = block;
+        if let Some(prev_plain) = self.pending_plain.replace(plain) {
+            self.writer.write_all(&prev_plain)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_ciphertext(&mut self, mut input: &[u8]) -> Result<(), CoreError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.total_in = self.total_in.saturating_add(input.len() as u64);
+
+        if self.rem_len > 0 {
+            let need = 16 - self.rem_len;
+            let take = need.min(input.len());
+            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&input[..take]);
+            self.rem_len += take;
+            input = &input[take..];
+            if self.rem_len == 16 {
+                let block = self.rem;
+                self.rem_len = 0;
+                self.decrypt_and_emit_block(block)?;
+            }
+        }
+
+        let mut chunks = input.chunks_exact(16);
+        for chunk in &mut chunks {
+            let block: [u8; 16] = chunk.try_into().expect("16-byte chunk");
+            self.decrypt_and_emit_block(block)?;
+        }
+        let leftover = chunks.remainder();
+        if !leftover.is_empty() {
+            self.rem[..leftover.len()].copy_from_slice(leftover);
+            self.rem_len = leftover.len();
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W, CoreError> {
+        if self.total_in == 0 || self.rem_len != 0 {
+            return Err(CoreError::Media(format!(
+                "AES-128 segment length {} is not a non-empty multiple of 16 bytes",
+                self.total_in
+            )));
+        }
+        let last = self.pending_plain.take().ok_or_else(|| {
+            CoreError::Media("AES-128 segment contained no complete blocks".to_string())
+        })?;
+        let pad = last[15] as usize;
+        if pad == 0 || pad > 16 {
+            return Err(CoreError::Media(
+                "invalid PKCS#7 padding in decrypted AES-128 segment".to_string(),
+            ));
+        }
+        if !last[16 - pad..].iter().all(|&b| b as usize == pad) {
+            return Err(CoreError::Media(
+                "corrupt PKCS#7 padding bytes in decrypted AES-128 segment".to_string(),
+            ));
+        }
+        if pad < 16 {
+            self.writer.write_all(&last[..16 - pad])?;
+        }
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +334,30 @@ mod tests {
             p1[i] ^= iv[i];
         }
         assert_eq!(hex::encode(p1), "6bc1bee22e409f96e93d7e117393172a");
+
+        // Verify streaming decryptor matches in-memory decryptor across uneven chunk boundaries.
+        // Build a valid 2-block ciphertext whose 2nd block decrypts to 16 bytes of 0x10 PKCS#7 padding.
+        let mut c2 = [0x42u8; 16];
+        let raw_p2 = decrypt_block(&c2, &round_keys);
+        // Pick a synthetic IV2 = c1, or adjust c1? Instead decrypt raw_p2 with pad = 0x10 by
+        // using c1_adj = raw_p2 ^ 0x10 as block 1 so block 2 yields all 0x10 padding!
+        let mut c1_adj = [0u8; 16];
+        for i in 0..16 {
+            c1_adj[i] = raw_p2[i] ^ 0x10;
+        }
+        let mut ct = Vec::with_capacity(32);
+        ct.extend_from_slice(&c1_adj);
+        ct.extend_from_slice(&c2);
+        let expected = decrypt_aes_128_cbc_pkcs7(&ct, &key, &iv).expect("in-memory decrypt");
+
+        for chunk_sz in [1usize, 3, 7, 16, 19, 32] {
+            let mut dec = Aes128CbcDecryptWriter::new(Vec::new(), &key, &iv);
+            for ch in ct.chunks(chunk_sz) {
+                dec.write_ciphertext(ch).expect("write chunk");
+            }
+            let got = dec.finish().expect("finish");
+            assert_eq!(got, expected, "mismatch for chunk_sz={chunk_sz}");
+        }
+        let _ = &mut c2;
     }
 }

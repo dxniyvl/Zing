@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   CheckCircle2,
@@ -77,19 +77,36 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
     }
   }, [selectedProjectId]);
 
+  const lastAssetFetchRef = useRef<number>(0);
+
   useEffect(() => {
     if (!expandedId) return;
     let cancelled = false;
-    api
-      .listGrabberAssets(expandedId)
-      .then((res) => {
-        if (!cancelled) {
-          setAssetsByProject((prev) => ({ ...prev, [expandedId]: res.assets }));
-        }
-      })
-      .catch(() => {});
+    const expandedProj = projects.find((p) => p.id === expandedId);
+    const isRunning =
+      expandedProj?.state === "crawling" ||
+      expandedProj?.state === "downloading" ||
+      expandedProj?.state === "rewriting";
+    const elapsed = Date.now() - lastAssetFetchRef.current;
+    const delay = isRunning && elapsed < 1000 ? 1000 - elapsed : 0;
+
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      lastAssetFetchRef.current = Date.now();
+      api
+        .listGrabberAssets(expandedId)
+        .then((res) => {
+          if (!cancelled) {
+            // Keep only the currently expanded project's assets in RAM to prevent unbounded growth.
+            setAssetsByProject({ [expandedId]: res.assets });
+          }
+        })
+        .catch(() => {});
+    }, delay);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [expandedId, projects]);
 

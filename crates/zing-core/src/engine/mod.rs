@@ -82,7 +82,7 @@ impl EngineConfig {
             default_connections: 8,
             max_retries: 8,
             retry_base_delay_ms: 80,
-            checkpoint_interval_ms: 500,
+            checkpoint_interval_ms: 1000,
             global_speed_limit_bps: None,
             default_proxy: None,
             auto_route_categories: true,
@@ -107,12 +107,39 @@ pub struct ListDownloadsQuery {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct EphemeralSecrets {
     url: String,
     headers: HashMap<String, String>,
     cookies: Vec<CookieSpec>,
     media_selection: Option<zing_ipc::MediaSelection>,
+}
+
+impl std::fmt::Debug for EphemeralSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralSecrets")
+            .field("url", &zing_ipc::redact_url_userinfo(&self.url))
+            .field("headers", &zing_ipc::RedactedHeaders(&self.headers))
+            .field("cookie_count", &self.cookies.len())
+            .field("has_media_selection", &self.media_selection.is_some())
+            .finish()
+    }
+}
+
+impl Drop for EphemeralSecrets {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.url.zeroize();
+        for (_, mut v) in self.headers.drain() {
+            v.zeroize();
+        }
+        for c in &mut self.cookies {
+            c.name.zeroize();
+            c.value.zeroize();
+            c.domain.zeroize();
+            c.path.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,6 +211,10 @@ struct EngineInner {
     running_grabbers: Mutex<HashMap<String, (Uuid, CancellationToken)>>,
     /// Active periodic sync item checks (`sync_id`) to prevent concurrent overwrite races.
     running_syncs: Mutex<std::collections::HashSet<String>>,
+    /// Bounded concurrency gates for background periodic syncs and scheduled Site Grabber crawls
+    /// to prevent wake-from-sleep thundering-herd spikes.
+    bg_sync_sem: Arc<tokio::sync::Semaphore>,
+    bg_grabber_sem: Arc<tokio::sync::Semaphore>,
     /// Pending validator commits (`download_id -> PendingSyncCommit`) committed only once the sync download completes.
     pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
     shutdown: CancellationToken,
@@ -343,6 +374,8 @@ impl DownloadEngine {
             refresh_watchers: Mutex::new(HashMap::new()),
             running_grabbers: Mutex::new(HashMap::new()),
             running_syncs: Mutex::new(std::collections::HashSet::new()),
+            bg_sync_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            bg_grabber_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             pending_sync_commits: Arc::new(Mutex::new(HashMap::new())),
             shutdown,
         });
@@ -1110,14 +1143,17 @@ impl DownloadEngine {
         self.resume_async(id, true).await
     }
 
-    /// Pauses every currently active download cleanly.
+    /// Pauses every currently active download cleanly (cancelling all tasks upfront concurrently).
     pub async fn pause_all_async(&self) -> Result<Vec<Uuid>, CoreError> {
-        let active_ids: Vec<Uuid> = self
-            .inner
-            .running
-            .lock()
-            .map(|g| g.keys().copied().collect())
-            .unwrap_or_default();
+        let active_ids: Vec<Uuid> = {
+            let Ok(guard) = self.inner.running.lock() else {
+                return Ok(Vec::new());
+            };
+            for task in guard.values() {
+                task.cancel.cancel();
+            }
+            guard.keys().copied().collect()
+        };
         for id in &active_ids {
             let _ = self.pause(*id).await;
         }
@@ -1126,15 +1162,11 @@ impl DownloadEngine {
 
     /// Resumes all paused or errored downloads (up to queue or force-start semantics).
     pub async fn resume_all_async(&self) -> Result<Vec<Uuid>, CoreError> {
-        let all = self.inner.db.load_all_downloads_async().await?;
+        let ids = self.inner.db.load_resumable_download_ids_async().await?;
         let mut resumed = Vec::new();
-        for rec in all {
-            if matches!(
-                rec.summary.state,
-                DownloadState::Paused | DownloadState::Error | DownloadState::Queued
-            ) && self.resume_async(rec.summary.id, true).await.is_ok()
-            {
-                resumed.push(rec.summary.id);
+        for id in ids {
+            if self.resume_async(id, true).await.is_ok() {
+                resumed.push(id);
             }
         }
         Ok(resumed)
@@ -1554,6 +1586,9 @@ impl DownloadEngine {
             if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
                 guard.remove(&id);
             }
+            if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
+                guard.remove(&id);
+            }
             if let Ok(mut guard) = self.inner.pending_sync_commits.lock() {
                 guard.remove(&id);
             }
@@ -1652,8 +1687,7 @@ impl DownloadEngine {
         Ok(cfg)
     }
 
-    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
-        self.inner.db.delete_queue(id)?;
+    fn cleanup_deleted_queue_maps(&self, id: &str) {
         if let Ok(mut guard) = self.inner.queue_limiters.lock()
             && let Some(bucket) = guard.remove(id)
         {
@@ -1662,20 +1696,29 @@ impl DownloadEngine {
         if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
             sup.remove(id);
         }
+        if let Ok(mut stats) = self.inner.queue_run_stats.lock() {
+            stats.remove(id);
+        }
+        if let Ok(mut cancels) = self.inner.post_action_cancels.lock()
+            && let Some((_, tok)) = cancels.remove(id)
+        {
+            tok.cancel();
+        }
+        if let Ok(mut ytdlp_q) = self.inner.active_ytdlp_queues.lock() {
+            ytdlp_q.remove(id);
+        }
+    }
+
+    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_queue(id)?;
+        self.cleanup_deleted_queue_maps(id);
         self.inner.scheduler_wake.notify_one();
         Ok(())
     }
 
     pub async fn delete_queue_async(&self, id: &str) -> Result<(), CoreError> {
         self.inner.db.delete_queue_async(id.to_string()).await?;
-        if let Ok(mut guard) = self.inner.queue_limiters.lock()
-            && let Some(bucket) = guard.remove(id)
-        {
-            bucket.set_limit(None);
-        }
-        if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
-            sup.remove(id);
-        }
+        self.cleanup_deleted_queue_maps(id);
         self.inner.scheduler_wake.notify_one();
         Ok(())
     }
@@ -1799,9 +1842,8 @@ impl DownloadEngine {
             let queued = self
                 .inner
                 .db
-                .load_queued_in_queue_async(queue_id)
-                .await?
-                .len();
+                .count_queued_in_queue_async(queue_id)
+                .await?;
             if active == 0 && queued == 0 {
                 return Ok(());
             }
@@ -2112,11 +2154,8 @@ impl DownloadEngine {
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadSummary>, CoreError> {
-        let recs = self.inner.db.load_all_downloads()?;
-        let mut items: Vec<DownloadSummary> = recs.into_iter().map(|r| r.summary).collect();
-        for item in &mut items {
-            self.inner.overlay_live_telemetry(item);
-        }
+        let mut items = self.inner.db.load_all_download_summaries()?;
+        self.inner.overlay_live_telemetry_batch(&mut items);
         Ok(items)
     }
 
@@ -2125,20 +2164,16 @@ impl DownloadEngine {
         &self,
         query: ListDownloadsQuery,
     ) -> Result<(Vec<DownloadSummary>, Option<String>), CoreError> {
-        let recs = self.inner.db.load_all_downloads_async().await?;
+        let mut summaries = self.inner.db.load_all_download_summaries_async().await?;
+        self.inner.overlay_live_telemetry_batch(&mut summaries);
         let search_lower = query
             .search
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut items: Vec<DownloadSummary> = recs
+        let mut items: Vec<DownloadSummary> = summaries
             .into_iter()
-            .map(|r| {
-                let mut s = r.summary;
-                self.inner.overlay_live_telemetry(&mut s);
-                s
-            })
             .filter(|s| {
                 if let Some(st) = query.filter_state
                     && s.state != st
@@ -2239,20 +2274,28 @@ impl DownloadEngine {
     }
 
     pub fn get_segments(&self, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
-        if let Ok(guard) = self.inner.active_telemetry.lock()
-            && let Some(t) = guard.get(&id)
-            && let Some(pool) = t.segment_pool.lock().ok().and_then(|g| g.clone())
-        {
+        let pool = self
+            .inner
+            .active_telemetry
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&id).cloned())
+            .and_then(|t| t.segment_pool.lock().ok().and_then(|g| g.clone()));
+        if let Some(pool) = pool {
             return Ok(pool.snapshot_spans());
         }
         self.inner.db.load_segments(id)
     }
 
     pub async fn get_segments_async(&self, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
-        if let Ok(guard) = self.inner.active_telemetry.lock()
-            && let Some(t) = guard.get(&id)
-            && let Some(pool) = t.segment_pool.lock().ok().and_then(|g| g.clone())
-        {
+        let pool = self
+            .inner
+            .active_telemetry
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&id).cloned())
+            .and_then(|t| t.segment_pool.lock().ok().and_then(|g| g.clone()));
+        if let Some(pool) = pool {
             return Ok(pool.snapshot_spans());
         }
         self.inner.db.load_segments_async(id).await
@@ -2264,6 +2307,19 @@ impl DownloadEngine {
 
     pub fn queued_count(&self) -> u32 {
         self.inner.queued_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns `(active_count, global_speed_bps)` from live in-memory telemetry (zero SQLite I/O).
+    pub fn active_transfer_snapshot(&self) -> (u32, u64) {
+        let Ok(guard) = self.inner.active_telemetry.lock() else {
+            return (0, 0);
+        };
+        let count = guard.len() as u32;
+        let speed: u64 = guard
+            .values()
+            .map(|t| t.speed_bps.load(Ordering::Relaxed))
+            .sum();
+        (count, speed)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
@@ -2284,6 +2340,10 @@ impl DownloadEngine {
 
     pub fn set_inspected_download(&self, id: Option<Uuid>) {
         self.inner.telemetry_ctrl.set_inspected_download(id);
+    }
+
+    pub fn has_inspected_download(&self) -> bool {
+        self.inner.telemetry_ctrl.has_inspected_download()
     }
 
     pub async fn wait_for_terminal(
@@ -2364,6 +2424,7 @@ impl DownloadEngine {
             .db
             .upsert_grabber_project_async(normalized.clone())
             .await?;
+        self.inner.scheduler_wake.notify_one();
         let _ = self.inner.events_tx.send(ServerEvent::GrabberUpdated {
             project: normalized.clone(),
         });
@@ -2372,10 +2433,13 @@ impl DownloadEngine {
 
     pub async fn delete_grabber_project_async(&self, id: &str) -> Result<(), CoreError> {
         self.cancel_grabber_project(id);
-        self.inner
+        let res = self
+            .inner
             .db
             .delete_grabber_project_async(id.to_string())
-            .await
+            .await;
+        self.inner.scheduler_wake.notify_one();
+        res
     }
 
     pub async fn list_grabber_assets_async(
@@ -2433,7 +2497,8 @@ impl DownloadEngine {
         let inner = self.inner.clone();
         let pid = project_id.to_string();
         tokio::spawn(async move {
-            let _ = execute_grabber_project_with_run(inner, &pid, Some((run_id, cancel))).await;
+            let _ =
+                execute_grabber_project_with_run(inner, &pid, Some((run_id, cancel)), false).await;
         });
         Ok(project)
     }
@@ -2443,7 +2508,7 @@ impl DownloadEngine {
         &self,
         project_id: &str,
     ) -> Result<GrabberRunReport, CoreError> {
-        execute_grabber_project_with_run(self.inner.clone(), project_id, None).await
+        execute_grabber_project_with_run(self.inner.clone(), project_id, None, true).await
     }
 
     pub async fn list_sync_items_async(&self) -> Result<Vec<SyncTrackedUrl>, CoreError> {
@@ -2460,6 +2525,7 @@ impl DownloadEngine {
             .db
             .upsert_sync_item_async(normalized.clone())
             .await?;
+        self.inner.scheduler_wake.notify_one();
         let _ = self.inner.events_tx.send(ServerEvent::SyncUpdated {
             item: normalized.clone(),
         });
@@ -2467,7 +2533,9 @@ impl DownloadEngine {
     }
 
     pub async fn delete_sync_item_async(&self, id: &str) -> Result<(), CoreError> {
-        self.inner.db.delete_sync_item_async(id.to_string()).await
+        let res = self.inner.db.delete_sync_item_async(id.to_string()).await;
+        self.inner.scheduler_wake.notify_one();
+        res
     }
 
     /// Checks a tracked URL with `If-None-Match` / `If-Modified-Since` / `HEAD` and enqueues
@@ -2481,7 +2549,8 @@ impl DownloadEngine {
         &self,
         now_ms: i64,
     ) -> Result<Vec<SyncCheckOutcome>, CoreError> {
-        evaluate_due_periodic_sync(self.inner.clone(), now_ms, true).await
+        let (outcomes, _) = evaluate_due_periodic_sync(self.inner.clone(), now_ms, true).await?;
+        Ok(outcomes)
     }
 
     pub fn abort_all_for_crash_simulation(&self) {
@@ -2551,9 +2620,7 @@ impl EngineInner {
         }
         if let Ok(guard) = self.active_telemetry.lock() {
             for telem in guard.values() {
-                if let Ok(st) = telem.state.lock()
-                    && *st == DownloadState::Merging
-                {
+                if telem.state() == DownloadState::Merging {
                     return true;
                 }
             }
@@ -2616,12 +2683,20 @@ impl EngineInner {
         if let Ok(guard) = self.active_telemetry.lock()
             && let Some(t) = guard.get(&summary.id)
         {
-            summary.downloaded_bytes = t.downloaded_bytes.load(Ordering::Relaxed);
-            summary.active_connections = t.active_connections.load(Ordering::Relaxed);
-            summary.speed_bps = t.speed_bps.load(Ordering::Relaxed);
-            summary.eta_seconds = t.eta_seconds();
-            if let Ok(st) = t.state.lock() {
-                summary.state = *st;
+            apply_active_telemetry(summary, t);
+        }
+    }
+
+    fn overlay_live_telemetry_batch(&self, summaries: &mut [DownloadSummary]) {
+        let Ok(guard) = self.active_telemetry.lock() else {
+            return;
+        };
+        if guard.is_empty() {
+            return;
+        }
+        for summary in summaries {
+            if let Some(t) = guard.get(&summary.id) {
+                apply_active_telemetry(summary, t);
             }
         }
     }
@@ -2951,9 +3026,8 @@ impl EngineInner {
             let active = self.active_count_in_queue(&queue.id);
             let queued = self
                 .db
-                .load_queued_in_queue_async(&queue.id)
+                .count_queued_in_queue_async(&queue.id)
                 .await
-                .map(|v| v.len())
                 .unwrap_or(0);
             if active == 0 && queued == 0 {
                 let stats = self
@@ -2993,10 +3067,13 @@ impl EngineInner {
             return Ok(Vec::new());
         }
         let open_slots = max_slots - active;
-        let queued = self.db.load_queued_in_queue_async(&queue.id).await?;
+        let queued = self
+            .db
+            .load_queued_in_queue_limited_async(&queue.id, open_slots)
+            .await?;
         let mut started = Vec::new();
 
-        for mut rec in queued.into_iter().take(open_slots) {
+        for mut rec in queued {
             let id = rec.summary.id;
             if self
                 .running
@@ -3223,10 +3300,25 @@ impl EngineInner {
                         _ => {}
                     }
                 }
-                if final_summary.state == DownloadState::Completed
+                let should_evict_ephemeral = final_summary.state == DownloadState::Completed
+                    || (final_summary.state == DownloadState::Error
+                        && final_summary.error.as_ref().is_some_and(|e| {
+                            matches!(
+                                e.code,
+                                zing_ipc::ErrorCode::InvalidParams
+                                    | zing_ipc::ErrorCode::UnsupportedScheme
+                                    | zing_ipc::ErrorCode::ChecksumMismatch
+                                    | zing_ipc::ErrorCode::AntivirusDetected
+                                    | zing_ipc::ErrorCode::DrmProtected
+                            )
+                        }));
+                if should_evict_ephemeral
                     && let Ok(mut guard) = inner.ephemeral_secrets.lock()
                 {
                     guard.remove(&id);
+                    if guard.is_empty() && guard.capacity() > 16 {
+                        guard.shrink_to_fit();
+                    }
                 }
                 if let Ok(mut guard) = inner.running.lock() {
                     guard.remove(&id);
@@ -3286,17 +3378,39 @@ impl EngineInner {
     }
 }
 
+fn apply_active_telemetry(summary: &mut DownloadSummary, t: &ActiveTelemetry) {
+    summary.downloaded_bytes = t.downloaded_bytes.load(Ordering::Relaxed);
+    summary.active_connections = t.active_connections.load(Ordering::Relaxed);
+    summary.speed_bps = t.speed_bps.load(Ordering::Relaxed);
+    summary.eta_seconds = t.eta_seconds();
+    summary.state = t.state();
+}
+
 async fn run_scheduler_loop(inner: Arc<EngineInner>) {
     let tick_dur = Duration::from_millis(inner.cfg.scheduler_tick_ms.max(25));
+    let mut cached_next_sync_ms: Option<i64> = None;
+    let mut sync_check_needed = true;
 
     loop {
         if inner.shutdown.is_cancelled() {
             break;
         }
 
+        let mut any_running_queue = false;
+        let mut earliest_schedule_wake_ms: Option<i64> = None;
+        let mut has_recurring_schedule = false;
+
         if let Ok(queues) = inner.db.list_queues_async().await {
             let now = Local::now();
+            let now_ms = now.timestamp_millis();
             for q_snapshot in queues {
+                if !q_snapshot.running && !q_snapshot.schedule.enabled {
+                    if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
+                        sup.remove(&q_snapshot.id);
+                    }
+                    continue;
+                }
+
                 let mut should_pause_queue = false;
                 let mut post_action_to_spawn: Option<QueueConfig> = None;
 
@@ -3309,13 +3423,15 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                     // 1. Evaluate schedule window transitions in local wall-clock time
                     match evaluate_schedule_window(&q.schedule, now) {
                         ScheduleDecision::Active => {
-                            let win_key = active_window_key(&q.schedule, now);
                             let suppressed = inner
                                 .suppressed_schedule_windows
                                 .lock()
                                 .ok()
                                 .and_then(|s| s.get(&q.id).cloned())
-                                .is_some_and(|k| Some(k) == win_key);
+                                .is_some_and(|k| {
+                                    let win_key = active_window_key(&q.schedule, now);
+                                    Some(k) == win_key
+                                });
 
                             if !suppressed {
                                 if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
@@ -3330,9 +3446,9 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                                 if !q.running {
                                     let has_queued = inner
                                         .db
-                                        .load_queued_in_queue_async(&q.id)
+                                        .count_queued_in_queue_async(&q.id)
                                         .await
-                                        .map(|v| !v.is_empty())
+                                        .map(|c| c > 0)
                                         .unwrap_or(false);
                                     if has_queued {
                                         q.running = true;
@@ -3374,9 +3490,8 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                         let active = inner.active_count_in_queue(&q.id);
                         let queued = inner
                             .db
-                            .load_queued_in_queue_async(&q.id)
+                            .count_queued_in_queue_async(&q.id)
                             .await
-                            .map(|v| v.len())
                             .unwrap_or(0);
 
                         // 3. Queue drained -> mark stopped & schedule post-queue action with cancellable grace timer
@@ -3404,6 +3519,26 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                             }
                         }
                     }
+
+                    if !should_pause_queue && q.running {
+                        any_running_queue = true;
+                    }
+                    if q.schedule.enabled {
+                        if let Some(start_at_ms) = q.schedule.start_at_ms
+                            && start_at_ms > now_ms
+                        {
+                            earliest_schedule_wake_ms = Some(match earliest_schedule_wake_ms {
+                                Some(cur) => cur.min(start_at_ms),
+                                None => start_at_ms,
+                            });
+                        }
+                        if q.schedule.daily_start_hhmm.is_some()
+                            || q.schedule.daily_stop_hhmm.is_some()
+                            || !q.schedule.recurring_days.is_empty()
+                        {
+                            has_recurring_schedule = true;
+                        }
+                    }
                 }
 
                 if should_pause_queue {
@@ -3416,14 +3551,64 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
             }
         }
 
-        // 4. Evaluate due periodic sync items & scheduled Grabber Projects (non-blocking background triggers)
+        // 4. Evaluate due periodic sync items & scheduled Grabber Projects only on startup,
+        // mutation wakeups, or when the cached earliest `next_sync_ms` deadline is reached.
         let now_ms = Utc::now().timestamp_millis();
-        let _ = evaluate_due_periodic_sync(inner.clone(), now_ms, false).await;
+        if sync_check_needed || cached_next_sync_ms.is_some_and(|t| now_ms >= t) {
+            if let Ok((_, next_sync)) =
+                evaluate_due_periodic_sync(inner.clone(), now_ms, false).await
+            {
+                cached_next_sync_ms = next_sync;
+            }
+            sync_check_needed = false;
+        }
 
-        tokio::select! {
-            _ = inner.shutdown.cancelled() => break,
-            _ = inner.scheduler_wake.notified() => {}
-            _ = tokio::time::sleep(tick_dur) => {}
+        // Compute dynamic next wake duration (0 Hz idle sleep when nothing is running or scheduled).
+        let mut sleep_dur: Option<Duration> = if any_running_queue {
+            Some(tick_dur)
+        } else {
+            None
+        };
+
+        if sleep_dur.is_none() {
+            if has_recurring_schedule {
+                // Recurring wall-clock windows have 1-minute resolution; wake at least every 15s
+                // (or sooner if `scheduler_tick_ms` is configured larger/smaller).
+                let until_next_min_ms = (60_000 - (now_ms.rem_euclid(60_000))).clamp(250, 15_000);
+                let cand = Duration::from_millis(until_next_min_ms as u64).max(tick_dur);
+                sleep_dur = Some(cand);
+            }
+            if let Some(sched_ms) = earliest_schedule_wake_ms {
+                let delta_ms = (sched_ms - now_ms).max(0) as u64;
+                let cand = Duration::from_millis(delta_ms)
+                    .max(tick_dur)
+                    .min(Duration::from_secs(30));
+                sleep_dur = Some(sleep_dur.map_or(cand, |cur| cur.min(cand)));
+            }
+            if let Some(sync_ms) = cached_next_sync_ms {
+                let delta_ms = (sync_ms - now_ms).max(0) as u64;
+                let cand = Duration::from_millis(delta_ms)
+                    .max(tick_dur)
+                    .min(Duration::from_secs(60));
+                sleep_dur = Some(sleep_dur.map_or(cand, |cur| cur.min(cand)));
+            }
+        }
+
+        if let Some(dur) = sleep_dur {
+            tokio::select! {
+                _ = inner.shutdown.cancelled() => break,
+                _ = inner.scheduler_wake.notified() => {
+                    sync_check_needed = true;
+                }
+                _ = tokio::time::sleep(dur) => {}
+            }
+        } else {
+            tokio::select! {
+                _ = inner.shutdown.cancelled() => break,
+                _ = inner.scheduler_wake.notified() => {
+                    sync_check_needed = true;
+                }
+            }
         }
     }
 }
@@ -3466,6 +3651,7 @@ async fn execute_grabber_project_with_run(
     inner: Arc<EngineInner>,
     project_id: &str,
     pre_registered: Option<(Uuid, CancellationToken)>,
+    keep_report_assets: bool,
 ) -> Result<GrabberRunReport, CoreError> {
     let (run_id, cancel) = match pre_registered {
         Some(pair) => pair,
@@ -3530,7 +3716,7 @@ async fn execute_grabber_project_with_run(
 
     let now_ms = Utc::now().timestamp_millis();
     match crawl_res {
-        Ok(report) => {
+        Ok(mut report) => {
             project.state = report.state;
             project.pages_crawled = report.pages_crawled;
             project.assets_matched = report.assets_matched;
@@ -3548,9 +3734,14 @@ async fn execute_grabber_project_with_run(
                 .upsert_grabber_project_async(project.clone())
                 .await;
             if !report.assets.is_empty() {
+                let assets_for_db = if keep_report_assets {
+                    report.assets.clone()
+                } else {
+                    std::mem::take(&mut report.assets)
+                };
                 let _ = inner
                     .db
-                    .upsert_grabber_assets_async(project.id.clone(), report.assets.clone())
+                    .upsert_grabber_assets_async(project.id.clone(), assets_for_db)
                     .await;
             }
             let _ = inner
@@ -3731,7 +3922,12 @@ async fn execute_sync_item(
                 .events_tx
                 .send(ServerEvent::SyncUpdated { item: item.clone() });
 
-            engine_handle.resume_async(summary.id, true).await?;
+            if let Err(err) = engine_handle.resume_async(summary.id, true).await {
+                if let Ok(mut guard) = inner.pending_sync_commits.lock() {
+                    guard.remove(&summary.id);
+                }
+                return Err(err);
+            }
 
             Ok(SyncCheckOutcome {
                 id: item.id,
@@ -3773,8 +3969,17 @@ async fn evaluate_due_periodic_sync(
     inner: Arc<EngineInner>,
     now_ms: i64,
     await_tasks: bool,
-) -> Result<Vec<SyncCheckOutcome>, CoreError> {
+) -> Result<(Vec<SyncCheckOutcome>, Option<i64>), CoreError> {
     let mut outcomes = Vec::new();
+    let mut earliest_next_ms: Option<i64> = None;
+    let mut record_next = |candidate: Option<i64>| {
+        if let Some(t) = candidate {
+            earliest_next_ms = Some(match earliest_next_ms {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        }
+    };
 
     if let Ok(items) = inner.db.list_sync_items_async().await {
         for item in items {
@@ -3783,12 +3988,14 @@ async fn evaluate_due_periodic_sync(
             }
             let due = item.sync.next_sync_ms.is_none_or(|t| now_ms >= t);
             if !due {
+                record_next(item.sync.next_sync_ms);
                 continue;
             }
             if await_tasks {
                 if let Ok(out) = execute_sync_item(inner.clone(), &item.id).await {
                     outcomes.push(out);
                 }
+                record_next(crate::grabber::compute_next_sync_ms(&item.sync, now_ms));
             } else {
                 let already_running = inner
                     .running_syncs
@@ -3796,17 +4003,26 @@ async fn evaluate_due_periodic_sync(
                     .ok()
                     .is_some_and(|s| s.contains(&item.id));
                 if already_running {
+                    record_next(Some(now_ms + 5_000));
                     continue;
                 }
                 // Advance next_sync_ms optimistically before spawning so slow hosts never
-                // stall `run_scheduler_loop` or re-trigger on the next 500 ms tick.
+                // stall `run_scheduler_loop` or re-trigger on the next tick.
                 let mut updated = item.clone();
                 updated.sync.next_sync_ms =
                     crate::grabber::compute_next_sync_ms(&updated.sync, now_ms);
+                record_next(updated.sync.next_sync_ms);
                 let _ = inner.db.upsert_sync_item_async(updated).await;
                 let inner_c = inner.clone();
                 let sid = item.id.clone();
                 tokio::spawn(async move {
+                    let _permit = match inner_c.bg_sync_sem.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                    if inner_c.shutdown.is_cancelled() {
+                        return;
+                    }
                     let _ = execute_sync_item(inner_c, &sid).await;
                 });
             }
@@ -3820,6 +4036,7 @@ async fn evaluate_due_periodic_sync(
             }
             let due = proj.sync.next_sync_ms.is_none_or(|t| now_ms >= t);
             if !due {
+                record_next(proj.sync.next_sync_ms);
                 continue;
             }
             let already_running = inner
@@ -3828,12 +4045,16 @@ async fn evaluate_due_periodic_sync(
                 .ok()
                 .is_some_and(|g| g.contains_key(&proj.id));
             if already_running {
+                record_next(Some(now_ms + 5_000));
                 continue;
             }
             if await_tasks {
-                let _ = execute_grabber_project_with_run(inner.clone(), &proj.id, None).await;
+                let _ =
+                    execute_grabber_project_with_run(inner.clone(), &proj.id, None, false).await;
+                record_next(crate::grabber::compute_next_sync_ms(&proj.sync, now_ms));
             } else {
                 let Some((run_id, cancel)) = try_register_grabber_run(&inner, &proj.id) else {
+                    record_next(Some(now_ms + 5_000));
                     continue;
                 };
                 // Advance next_sync_ms optimistically before spawning so the next scheduler tick
@@ -3841,17 +4062,35 @@ async fn evaluate_due_periodic_sync(
                 let mut updated = proj.clone();
                 updated.sync.next_sync_ms =
                     crate::grabber::compute_next_sync_ms(&updated.sync, now_ms);
+                record_next(updated.sync.next_sync_ms);
                 let _ = inner.db.upsert_grabber_project_async(updated).await;
                 let inner_c = inner.clone();
                 let pid = proj.id.clone();
                 tokio::spawn(async move {
-                    let _ = execute_grabber_project_with_run(inner_c, &pid, Some((run_id, cancel))).await;
+                    let _permit = match inner_c.bg_grabber_sem.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            release_grabber_run(&inner_c, &pid, run_id);
+                            return;
+                        }
+                    };
+                    if cancel.is_cancelled() || inner_c.shutdown.is_cancelled() {
+                        release_grabber_run(&inner_c, &pid, run_id);
+                        return;
+                    }
+                    let _ = execute_grabber_project_with_run(
+                        inner_c,
+                        &pid,
+                        Some((run_id, cancel)),
+                        false,
+                    )
+                    .await;
                 });
             }
         }
     }
 
-    Ok(outcomes)
+    Ok((outcomes, earliest_next_ms))
 }
 
 fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {

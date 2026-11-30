@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use zing_core::{DownloadEngine, EngineConfig};
@@ -29,11 +30,115 @@ pub struct AppState {
     pub started_at: Instant,
     pub shutdown: CancellationToken,
     pub clipboard_enabled: Arc<AtomicBool>,
+    pub clipboard_wake: Arc<Notify>,
     pub close_to_tray: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
+    pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
     pub event_subs: Mutex<HashMap<String, CancellationToken>>,
     pub telemetry_subs: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// Computes the exact engine telemetry cadence from live window visibility, focus, minimize,
+/// basket presence, and active inspector state — eliminating stuck high-rate ticks when hidden
+/// or minimized and ensuring the Drop Basket always receives ticks when open.
+pub(crate) fn recompute_telemetry_mode(app: &tauri::AppHandle, state: &AppState) {
+    let main_win = app.get_webview_window("main");
+    let main_visible = main_win
+        .as_ref()
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+    let main_focused = main_visible
+        && main_win
+            .as_ref()
+            .is_some_and(|w| w.is_focused().unwrap_or(false));
+    let basket_visible = app
+        .get_webview_window("basket")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let has_inspected = state.engine.has_inspected_download();
+
+    let next_mode = if main_visible && main_focused && has_inspected {
+        TelemetryMode::Interactive60Hz
+    } else if main_visible && main_focused {
+        TelemetryMode::Balanced30Hz
+    } else if main_visible {
+        TelemetryMode::Background15Hz
+    } else if basket_visible {
+        TelemetryMode::Basket4Hz
+    } else {
+        TelemetryMode::Idle0Hz
+    };
+    state.engine.set_telemetry_mode(next_mode);
+}
+
+/// Lazily creates (or reveals) the Floating Drop Basket window backed by the lean `basket.html`
+/// entry point, clamping it inside visible monitor bounds and applying native DWM styling.
+pub(crate) fn show_or_create_basket(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
+    let (theme, backdrop) = state
+        .last_appearance
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
+
+    let basket = if let Some(existing) = app.get_webview_window("basket") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(app, "basket", WebviewUrl::App("basket.html".into()))
+            .title("Zing Drop Basket")
+            .inner_size(148.0, 50.0)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(true)
+            .visible(false)
+            .build()
+            .map_err(|e| e.to_string())?
+    };
+
+    dwm::configure_drop_basket_window(&basket);
+    let _ = dwm::apply_window_material(&basket, &theme, &backdrop, true);
+    dwm::ensure_basket_in_bounds(&basket);
+    basket.show().map_err(|e| e.to_string())?;
+
+    if let Ok(guard) = state.tray.lock()
+        && let Some(handles) = guard.as_ref()
+    {
+        let _ = handles.basket_item.set_checked(true);
+    }
+    let _ = app.emit_to("main", "zing://basket-visibility", true);
+    recompute_telemetry_mode(app, state);
+    Ok(())
+}
+
+/// Destroys the Floating Drop Basket WebView2 window and cancels its telemetry subscription
+/// so hiding the basket reclaims 100% of its WebView2 RAM (~35–80 MB).
+pub(crate) fn destroy_basket(app: &tauri::AppHandle, state: &AppState) {
+    if let Ok(mut subs) = state.telemetry_subs.lock()
+        && let Some(tok) = subs.remove("basket")
+    {
+        tok.cancel();
+    }
+    if let Ok(mut subs) = state.event_subs.lock()
+        && let Some(tok) = subs.remove("basket")
+    {
+        tok.cancel();
+    }
+    if let Some(basket) = app.get_webview_window("basket") {
+        let _ = basket.destroy();
+    }
+    if let Ok(guard) = state.tray.lock()
+        && let Some(handles) = guard.as_ref()
+    {
+        let _ = handles.basket_item.set_checked(false);
+    }
+    let _ = app.emit_to("main", "zing://basket-visibility", false);
+    recompute_telemetry_mode(app, state);
 }
 
 /// Appends a timestamped crash/fatal diagnostic entry to `%LOCALAPPDATA%\Zing\logs\crash.log`
@@ -172,7 +277,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(window_state_flags)
@@ -216,16 +320,21 @@ pub fn run() {
                 .unwrap_or_default();
 
             let clipboard_enabled = Arc::new(AtomicBool::new(initial_settings.clipboard_watcher));
+            let clipboard_wake = Arc::new(Notify::new());
             let close_to_tray = Arc::new(AtomicBool::new(initial_settings.close_to_tray));
             let quitting = Arc::new(AtomicBool::new(false));
+            let initial_theme_str = initial_settings.theme.clone();
+            let initial_backdrop_str = initial_settings.backdrop_mode.clone();
 
             let app_state = Arc::new(AppState {
                 engine: engine.clone(),
                 started_at: Instant::now(),
                 shutdown: shutdown_for_setup.clone(),
                 clipboard_enabled: clipboard_enabled.clone(),
+                clipboard_wake: clipboard_wake.clone(),
                 close_to_tray: close_to_tray.clone(),
                 quitting: quitting.clone(),
+                last_appearance: Mutex::new((initial_theme_str.clone(), initial_backdrop_str.clone())),
                 tray: Mutex::new(None),
                 event_subs: Mutex::new(HashMap::new()),
                 telemetry_subs: Mutex::new(HashMap::new()),
@@ -245,6 +354,11 @@ pub fn run() {
                     if let Ok(mut guard) = app_state.tray.lock() {
                         *guard = Some(handles);
                     }
+                    tray::spawn_tray_tooltip_watcher(
+                        app.handle().clone(),
+                        engine.clone(),
+                        shutdown_for_setup.clone(),
+                    );
                 }
                 Err(e) => warn!("system tray init failed: {e}"),
             }
@@ -253,29 +367,25 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = dwm::apply_window_material(
                     &main_win,
-                    &initial_settings.theme,
-                    &initial_settings.backdrop_mode,
+                    &initial_theme_str,
+                    &initial_backdrop_str,
                     false,
                 );
                 if !start_background {
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
+                } else {
+                    // On `--background` autostart, suspend hidden WebView2 and trim working set.
+                    dwm::suspend_webview(&main_win);
+                    dwm::trim_process_working_set();
                 }
             }
 
-            if let Some(basket_win) = app.get_webview_window("basket") {
-                dwm::configure_drop_basket_window(&basket_win);
-                let _ = dwm::apply_window_material(
-                    &basket_win,
-                    &initial_settings.theme,
-                    &initial_settings.backdrop_mode,
-                    true,
-                );
-                if initial_settings.show_drop_basket {
-                    dwm::ensure_basket_in_bounds(&basket_win);
-                    let _ = basket_win.show();
-                }
+            // Only create the Floating Drop Basket WebView2 if enabled in settings (saves 35–80 MB when off).
+            if initial_settings.show_drop_basket {
+                let _ = show_or_create_basket(app.handle(), &app_state);
             }
+            recompute_telemetry_mode(app.handle(), &app_state);
 
             // Start Windows Named Pipe JSON-RPC server so `zing.exe` / `idmctl.exe` & NMH talk to live GUI
             #[cfg(windows)]
@@ -310,10 +420,8 @@ pub fn run() {
                                 match res {
                                     Ok(ServerEvent::FocusUi { window }) => {
                                         if window == "basket" {
-                                            if let Some(b) = handle.get_webview_window("basket") {
-                                                dwm::ensure_basket_in_bounds(&b);
-                                                let _ = b.show();
-                                                let _ = b.set_focus();
+                                            if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                                                let _ = show_or_create_basket(&handle, &st);
                                             }
                                         } else {
                                             tray::restore_main_window(&handle);
@@ -329,10 +437,11 @@ pub fn run() {
                 });
             }
 
-            // Start deduplicated clipboard URL watcher
+            // Start deduplicated clipboard URL watcher (0 Hz parked when disabled)
             clipboard::spawn_clipboard_watcher(
                 app.handle().clone(),
                 clipboard_enabled,
+                clipboard_wake,
                 shutdown_for_setup.clone(),
             );
 
@@ -366,15 +475,11 @@ pub fn run() {
                         {
                             api.prevent_close();
                             let _ = window.hide();
-                            let basket_vis = app
-                                .get_webview_window("basket")
-                                .and_then(|w| w.is_visible().ok())
-                                .unwrap_or(false);
-                            state.engine.set_telemetry_mode(if basket_vis {
-                                TelemetryMode::Basket4Hz
-                            } else {
-                                TelemetryMode::Idle0Hz
-                            });
+                            recompute_telemetry_mode(app, &state);
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                dwm::suspend_webview(&main_win);
+                            }
+                            dwm::trim_process_working_set();
                         } else {
                             api.prevent_close();
                             let _ = window.hide();
@@ -382,21 +487,11 @@ pub fn run() {
                         }
                     } else if label == "basket" {
                         api.prevent_close();
-                        let _ = window.hide();
-                        let _ = app.emit("zing://basket-visibility", false);
+                        destroy_basket(app, &state);
                     }
                 }
-                WindowEvent::Focused(focused) if label == "main" => {
-                    if *focused {
-                        state.engine.set_telemetry_mode(TelemetryMode::Balanced30Hz);
-                    } else {
-                        let visible = window.is_visible().unwrap_or(false);
-                        if visible {
-                            state
-                                .engine
-                                .set_telemetry_mode(TelemetryMode::Background15Hz);
-                        }
-                    }
+                WindowEvent::Focused(_) | WindowEvent::Resized(_) if label == "main" => {
+                    recompute_telemetry_mode(app, &state);
                 }
                 _ => {}
             }

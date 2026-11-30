@@ -58,18 +58,24 @@ interface DownloadCandidateLike {
 }
 
 let cachedConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
+let configLoaded = false;
 let activeRefreshWatchers: LinkRefreshWatcherInfo[] = [];
 const recentHeaders = new Map<string, CachedRequestHeaders>();
+const HEADER_CACHE_TTL_MS = 60_000;
+const MAX_STREAMS_PER_TAB = 24;
+const APPEARANCE_CACHE_TTL_MS = 5 * 60_000;
 const TAB_MEDIA_SESSION_KEY = "zing.ext.tab_media";
 const modifierHeldByTab = new Map<number, { held: boolean; modifier: BypassModifier }>();
 const processedDownloadIds = new Set<number>();
 const mediaStreamsByTab = new Map<number, Map<string, MediaManifestSummary>>();
 const incognitoTabIds = new Set<number>();
-const mediaMimeByUrl = new Map<string, string>();
+const mediaMimeByUrl = new Map<string, { mime: string; tabId: number }>();
 const inFlightMediaKeys = new Set<string>();
 let mediaSessionHydrated = false;
 let cachedDesktopTheme = "system";
 let cachedDesktopAccent = "#71717A";
+let lastAppearanceRefreshMs = 0;
+let persistSessionTimer: ReturnType<typeof setTimeout> | null = null;
 
 interface SessionStorageLike {
   get(key: string): Promise<Record<string, unknown>>;
@@ -109,25 +115,51 @@ async function hydrateTabMediaStreams(): Promise<void> {
   }
 }
 
-async function persistTabMediaStreams(): Promise<void> {
-  const session = getSessionStorage();
-  if (!session) return;
-  try {
-    const serialized: Record<string, Array<[string, MediaManifestSummary]>> = {};
-    for (const [tabId, map] of mediaStreamsByTab.entries()) {
-      // Never persist Incognito / Private Window media URLs or titles into browser.storage.session.
-      if (incognitoTabIds.has(tabId)) continue;
-      if (map.size > 0) {
-        serialized[String(tabId)] = Array.from(map.entries());
+function persistTabMediaStreams(): Promise<void> {
+  if (persistSessionTimer !== null) {
+    clearTimeout(persistSessionTimer);
+  }
+  return new Promise((resolve) => {
+    persistSessionTimer = setTimeout(() => {
+      persistSessionTimer = null;
+      const session = getSessionStorage();
+      if (!session) {
+        resolve();
+        return;
       }
-    }
-    await session.set({ [TAB_MEDIA_SESSION_KEY]: serialized });
-  } catch {
-    // Ignore quota or unavailable session storage errors
+      const serialized: Record<string, Array<[string, MediaManifestSummary]>> = {};
+      for (const [tabId, map] of mediaStreamsByTab.entries()) {
+        // Never persist Incognito / Private Window media URLs or titles into browser.storage.session.
+        if (incognitoTabIds.has(tabId)) continue;
+        if (map.size > 0) {
+          serialized[String(tabId)] = Array.from(map.entries());
+        }
+      }
+      session
+        .set({ [TAB_MEDIA_SESSION_KEY]: serialized })
+        .catch(() => {})
+        .finally(resolve);
+    }, 350);
+  });
+}
+
+function addStreamToTabMap(
+  tabMap: Map<string, MediaManifestSummary>,
+  url: string,
+  summary: MediaManifestSummary
+) {
+  tabMap.set(url, summary);
+  while (tabMap.size > MAX_STREAMS_PER_TAB) {
+    const oldest = tabMap.keys().next().value;
+    if (oldest) tabMap.delete(oldest);
+    else break;
   }
 }
 
 async function refreshDesktopAppearanceCache(): Promise<void> {
+  const now = Date.now();
+  if (now - lastAppearanceRefreshMs < APPEARANCE_CACHE_TTL_MS) return;
+  lastAppearanceRefreshMs = now;
   try {
     const status = await nativeHost.getStatus();
     if (status?.theme) cachedDesktopTheme = status.theme;
@@ -223,7 +255,7 @@ async function handleObservedMediaResponse(
     if (tabMap.has(details.url)) return;
 
     if (contentType) {
-      mediaMimeByUrl.set(details.url, contentType);
+      mediaMimeByUrl.set(details.url, { mime: contentType, tabId: details.tabId });
       if (mediaMimeByUrl.size > HEADER_CACHE_MAX) {
         const oldest = mediaMimeByUrl.keys().next().value;
         if (oldest) mediaMimeByUrl.delete(oldest);
@@ -275,8 +307,8 @@ async function handleObservedMediaResponse(
     if (tab.incognito) {
       incognitoTabIds.add(details.tabId);
     }
-    tabMap.set(details.url, summary);
-    await persistTabMediaStreams();
+    addStreamToTabMap(tabMap, details.url, summary);
+    void persistTabMediaStreams();
     void refreshDesktopAppearanceCache();
     await updateTabBadge(details.tabId);
     await notifyTabMediaStreams(details.tabId);
@@ -285,12 +317,20 @@ async function handleObservedMediaResponse(
   }
 }
 
+const OBSERVED_WEBREQUEST_TYPES: WebRequest.ResourceType[] = [
+  "main_frame",
+  "sub_frame",
+  "xmlhttprequest",
+  "media",
+  "other",
+];
+
 if (browser.webRequest?.onHeadersReceived) {
   browser.webRequest.onHeadersReceived.addListener(
     (details) => {
       void handleObservedMediaResponse(details);
     },
-    { urls: ["http://*/*", "https://*/*"] },
+    { urls: ["http://*/*", "https://*/*"], types: OBSERVED_WEBREQUEST_TYPES },
     ["responseHeaders"]
   );
 }
@@ -368,8 +408,8 @@ async function probeExtractorWatchPage(
     if (tab.incognito) {
       incognitoTabIds.add(tabId);
     }
-    tabMap.set(normalizedUrl, summary);
-    await persistTabMediaStreams();
+    addStreamToTabMap(tabMap, normalizedUrl, summary);
+    void persistTabMediaStreams();
     void refreshDesktopAppearanceCache();
     await updateTabBadge(tabId);
     await notifyTabMediaStreams(tabId);
@@ -380,10 +420,20 @@ async function probeExtractorWatchPage(
   }
 }
 
+function purgeTabTransientCaches(tabId: number) {
+  for (const [url, entry] of recentHeaders.entries()) {
+    if (entry.tabId === tabId) recentHeaders.delete(url);
+  }
+  for (const [url, entry] of mediaMimeByUrl.entries()) {
+    if (entry.tabId === tabId) mediaMimeByUrl.delete(url);
+  }
+}
+
 browser.tabs.onRemoved.addListener((tabId) => {
   mediaStreamsByTab.delete(tabId);
   incognitoTabIds.delete(tabId);
   modifierHeldByTab.delete(tabId);
+  purgeTabTransientCaches(tabId);
   void persistTabMediaStreams();
 });
 
@@ -399,7 +449,24 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
+if (browser.storage?.onChanged) {
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "local" && CONFIG_STORAGE_KEY in changes) {
+      const saved = changes[CONFIG_STORAGE_KEY]?.newValue as Partial<ExtensionConfig> | undefined;
+      cachedConfig = {
+        ...DEFAULT_EXTENSION_CONFIG,
+        ...(saved ?? {}),
+        interceptExtensions:
+          saved?.interceptExtensions ?? DEFAULT_EXTENSION_CONFIG.interceptExtensions,
+        bypassDomains: saved?.bypassDomains ?? DEFAULT_EXTENSION_CONFIG.bypassDomains,
+      };
+      configLoaded = true;
+    }
+  });
+}
+
 async function loadConfig(): Promise<ExtensionConfig> {
+  if (configLoaded) return cachedConfig;
   try {
     const res = await browser.storage.local.get(CONFIG_STORAGE_KEY);
     const saved = res[CONFIG_STORAGE_KEY] as Partial<ExtensionConfig> | undefined;
@@ -410,6 +477,7 @@ async function loadConfig(): Promise<ExtensionConfig> {
         saved?.interceptExtensions ?? DEFAULT_EXTENSION_CONFIG.interceptExtensions,
       bypassDomains: saved?.bypassDomains ?? DEFAULT_EXTENSION_CONFIG.bypassDomains,
     };
+    configLoaded = true;
   } catch {
     cachedConfig = { ...DEFAULT_EXTENSION_CONFIG };
   }
@@ -457,7 +525,17 @@ function recordRequestHeaders(
   }
   if (Object.keys(captured).length === 0) return;
 
-  recentHeaders.set(url, { headers: captured, tabId, capturedAt: Date.now() });
+  const now = Date.now();
+  // Sweep expired Authorization/Referer headers (> 60s old) to minimize RAM retention.
+  for (const [k, entry] of recentHeaders.entries()) {
+    if (now - entry.capturedAt > HEADER_CACHE_TTL_MS) {
+      recentHeaders.delete(k);
+    } else {
+      break; // Map iterates in insertion order
+    }
+  }
+  recentHeaders.delete(url);
+  recentHeaders.set(url, { headers: captured, tabId, capturedAt: now });
   if (recentHeaders.size > HEADER_CACHE_MAX) {
     const oldestKey = recentHeaders.keys().next().value;
     if (oldestKey) recentHeaders.delete(oldestKey);
@@ -655,6 +733,14 @@ browser.runtime.onStartup.addListener(() => {
   syncRefreshWatchers().catch(() => {});
 });
 
+const CHROME_BEFORE_SEND_TYPES: chrome.webRequest.ResourceType[] = [
+  "main_frame",
+  "sub_frame",
+  "xmlhttprequest",
+  "media",
+  "other",
+];
+
 // Capture Referer/Origin/Authorization headers; Chromium requires `"extraHeaders"` for
 // sensitive headers like Referer/Origin, whereas Firefox throws if `"extraHeaders"` is passed.
 if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeSendHeaders) {
@@ -663,7 +749,7 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeS
       (details) => {
         recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
       },
-      { urls: ["http://*/*", "https://*/*"] },
+      { urls: ["http://*/*", "https://*/*"], types: CHROME_BEFORE_SEND_TYPES },
       ["requestHeaders", "extraHeaders"]
     );
   } catch {
@@ -671,7 +757,7 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeS
       (details) => {
         recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
       },
-      { urls: ["http://*/*", "https://*/*"] },
+      { urls: ["http://*/*", "https://*/*"], types: CHROME_BEFORE_SEND_TYPES },
       ["requestHeaders"]
     );
   }
@@ -681,7 +767,7 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeS
       recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
       return undefined;
     },
-    { urls: ["http://*/*", "https://*/*"] },
+    { urls: ["http://*/*", "https://*/*"], types: OBSERVED_WEBREQUEST_TYPES },
     ["requestHeaders"]
   );
 }
@@ -706,10 +792,6 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.downloads?.onDetermin
     handleDownloadCandidate(item).catch(() => {});
   });
 }
-
-browser.tabs.onRemoved.addListener((tabId) => {
-  modifierHeldByTab.delete(tabId);
-});
 
 browser.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "zing-download-link") {
@@ -908,7 +990,7 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         }
         const ext =
           msg.mediaSelection?.container ??
-          inferProgressiveExtension(msg.url, mediaMimeByUrl.get(msg.url));
+          inferProgressiveExtension(msg.url, mediaMimeByUrl.get(msg.url)?.mime);
         const cleanTitle = (msg.title || "video")
           .replace(/[<>:"/\\|?*]+/g, "_")
           .replace(/\.[a-z0-9]{2,5}$/i, "")

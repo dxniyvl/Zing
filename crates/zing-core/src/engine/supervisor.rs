@@ -1454,6 +1454,26 @@ async fn run_segmented_transfer(
         .etag
         .clone()
         .or_else(|| rec.summary.last_modified.clone());
+    let mut base_headers = apply_request_headers(HeaderMap::new(), &rec.headers, &rec.cookies, &url);
+    if let Some(ref ir) = if_range
+        && let Ok(hv) = HeaderValue::from_str(ir)
+    {
+        base_headers.insert(IF_RANGE, hv);
+    }
+    let shared_worker = Arc::new(SegmentWorkerShared {
+        url,
+        base_headers,
+        proxy: proxy.cloned(),
+        expected_total,
+        allow_200_fallback,
+        client: client.clone(),
+        vault: vault.clone(),
+        file: file.clone(),
+        pool: pool.clone(),
+        limiter: limiter.clone(),
+        max_retries: cfg.max_retries,
+        retry_base_ms: cfg.retry_base_delay_ms,
+    });
 
     let spawn_one_worker = |initial_seg: Option<Arc<ActiveSegment>>| {
         active_workers.fetch_add(1, Ordering::AcqRel);
@@ -1462,26 +1482,17 @@ async fn run_segmented_transfer(
             worker_done: worker_done.clone(),
         };
 
-        let url = url.clone();
-        let headers = rec.headers.clone();
-        let cookies = rec.cookies.clone();
-        let if_range = if_range.clone();
-        let client = client.clone();
-        let proxy = proxy.cloned();
-        let vault = vault.clone();
-        let file = file.clone();
-        let pool = pool.clone();
-        let limiter = limiter.clone();
+        let shared = shared_worker.clone();
         let worker_cancel = internal_cancel.clone();
         let err_tx = err_tx.clone();
         let max_conns = max_connections_live.clone();
         let active_cnt = active_workers.clone();
-        let max_retries = cfg.max_retries;
-        let retry_base_ms = cfg.retry_base_delay_ms;
 
         tracker.spawn(async move {
             let _slot_guard = guard;
             let mut current_seg = initial_seg;
+            // Hoist 256 KiB write slab across stolen segments so work-stealing never reallocates.
+            let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
             loop {
                 let seg = match current_seg.take() {
                     Some(s) => s,
@@ -1490,32 +1501,16 @@ async fn run_segmented_transfer(
                         if active_cnt.load(Ordering::Acquire) > desired {
                             break;
                         }
-                        match pool.acquire_next_segment() {
+                        match shared.pool.acquire_next_segment() {
                             Some(next) => next,
                             None => break,
                         }
                     }
                 };
 
-                if let Err(err) = run_segment_worker(
-                    &url,
-                    &headers,
-                    &cookies,
-                    if_range.as_deref(),
-                    expected_total,
-                    allow_200_fallback,
-                    &client,
-                    proxy.as_ref(),
-                    &vault,
-                    &file,
-                    &pool,
-                    &seg,
-                    &limiter,
-                    &worker_cancel,
-                    max_retries,
-                    retry_base_ms,
-                )
-                .await
+                slab.clear();
+                if let Err(err) =
+                    run_segment_worker(&shared, &seg, &mut slab, &worker_cancel).await
                 {
                     let _ = err_tx.send(err).await;
                     worker_cancel.cancel();
@@ -1535,8 +1530,17 @@ async fn run_segmented_transfer(
         spawn_one_worker(initial_seg);
     }
 
-    // Periodic crash-safe checkpointing: snapshot spans -> sync_data() via spawn_blocking -> commit SQLite.
+    // Periodic crash-safe checkpointing: skip unchanged bytes, commit SQLite at `checkpoint_dur`,
+    // and issue physical `sync_data()` every 5th checkpoint (unconditional `sync_data()` still
+    // runs on pause, cancel, error, and completion immediately after this loop).
     let checkpoint_dur = Duration::from_millis(cfg.checkpoint_interval_ms.max(100));
+    let mut checkpoint_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + checkpoint_dur,
+        checkpoint_dur,
+    );
+    checkpoint_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_checkpointed_bytes: u64 = pool.total_downloaded_bytes();
+    let mut checkpoints_since_sync: u32 = 0;
     let mut first_error: Option<CoreError> = None;
     let mut fallback_single_stream = false;
 
@@ -1580,11 +1584,22 @@ async fn run_segmented_transfer(
                     internal_cancel.cancel();
                 }
             }
-            _ = tokio::time::sleep(checkpoint_dur) => {
-                let spans = pool.snapshot_spans();
-                let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
-                if sync_file_data(file.clone()).await.is_ok() {
-                    let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
+            _ = checkpoint_ticker.tick() => {
+                let dl_bytes = pool.total_downloaded_bytes();
+                if dl_bytes != last_checkpointed_bytes {
+                    let spans = pool.snapshot_spans();
+                    let snapshot_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                    checkpoints_since_sync = checkpoints_since_sync.saturating_add(1);
+                    let sync_ok = if checkpoints_since_sync >= 5 {
+                        checkpoints_since_sync = 0;
+                        sync_file_data(file.clone()).await.is_ok()
+                    } else {
+                        true
+                    };
+                    if sync_ok {
+                        let _ = db.checkpoint_segments_async(id, snapshot_bytes, spans).await;
+                        last_checkpointed_bytes = snapshot_bytes;
+                    }
                 }
             }
         }
@@ -1625,24 +1640,26 @@ async fn run_segmented_transfer(
     Ok(SegmentedOutcome::Completed)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_segment_worker(
-    url: &Url,
-    custom_headers: &HashMap<String, String>,
-    cookies: &[CookieSpec],
-    if_range: Option<&str>,
+struct SegmentWorkerShared {
+    url: Url,
+    base_headers: HeaderMap,
+    proxy: Option<ProxyConfig>,
     expected_total: Option<u64>,
     allow_200_fallback: bool,
-    client: &Client,
-    proxy: Option<&ProxyConfig>,
-    vault: &CredentialVault,
-    file: &Arc<std::fs::File>,
-    pool: &SegmentPool,
-    seg: &Arc<ActiveSegment>,
-    limiter: &HierarchicalLimiter,
-    cancel: &CancellationToken,
+    client: Client,
+    vault: CredentialVault,
+    file: Arc<std::fs::File>,
+    pool: Arc<SegmentPool>,
+    limiter: HierarchicalLimiter,
     max_retries: u32,
     retry_base_ms: u64,
+}
+
+async fn run_segment_worker(
+    shared: &SegmentWorkerShared,
+    seg: &Arc<ActiveSegment>,
+    slab: &mut Vec<u8>,
+    cancel: &CancellationToken,
 ) -> Result<(), WorkerErr> {
     struct ActiveGuard<'a>(&'a ActiveSegment);
     impl Drop for ActiveGuard<'_> {
@@ -1651,11 +1668,22 @@ async fn run_segment_worker(
         }
     }
 
+    let url = &shared.url;
+    let expected_total = shared.expected_total;
+    let allow_200_fallback = shared.allow_200_fallback;
+    let client = &shared.client;
+    let proxy = shared.proxy.as_ref();
+    let vault = &shared.vault;
+    let file = &shared.file;
+    let pool = shared.pool.as_ref();
+    let limiter = &shared.limiter;
+    let max_retries = shared.max_retries;
+    let retry_base_ms = shared.retry_base_ms;
+
     seg.set_active(true);
     let _active_guard = ActiveGuard(seg);
 
     let mut attempt = 0u32;
-    let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
     let mut last_speed_tick = Instant::now();
     let mut bytes_since_tick = 0u64;
 
@@ -1668,15 +1696,10 @@ async fn run_segment_worker(
             return Ok(());
         };
 
-        let mut headers = apply_request_headers(HeaderMap::new(), custom_headers, cookies, url);
+        let mut headers = shared.base_headers.clone();
         let range_val = format!("bytes={req_start}-{}", req_end - 1);
         if let Ok(hv) = HeaderValue::from_str(&range_val) {
             headers.insert(RANGE, hv);
-        }
-        if let Some(ir) = if_range
-            && let Ok(hv) = HeaderValue::from_str(ir)
-        {
-            headers.insert(IF_RANGE, hv);
         }
 
         let resp_res =
@@ -1756,7 +1779,7 @@ async fn run_segment_worker(
             let next_item = tokio::select! {
                 _ = cancel.cancelled() => {
                     if !slab.is_empty() {
-                        let _ = flush_slab_async(file, seg, &mut slab).await;
+                        let _ = flush_slab_async(file, seg, slab).await;
                     }
                     return Err(WorkerErr::Core(CoreError::Cancelled));
                 }
@@ -1794,18 +1817,26 @@ async fn run_segment_worker(
                             continue;
                         }
                         let take = (chunk.len() as u64).min(remaining_allowed) as usize;
-                        slab.extend_from_slice(&chunk[..take]);
-
-                        if slab.len() >= WRITE_SLAB_BYTES {
-                            flush_slab_async(file, seg, &mut slab)
-                                .await
-                                .map_err(WorkerErr::Core)?;
-                            if was_stolen && seg.is_complete() {
-                                break;
+                        // Fill slab strictly up to `WRITE_SLAB_BYTES` so Vec capacity never doubles to 512 KiB.
+                        let mut src = &chunk[..take];
+                        let mut stolen_done = false;
+                        while !src.is_empty() {
+                            let room = WRITE_SLAB_BYTES.saturating_sub(slab.len());
+                            let copy_len = src.len().min(room);
+                            slab.extend_from_slice(&src[..copy_len]);
+                            src = &src[copy_len..];
+                            if slab.len() >= WRITE_SLAB_BYTES {
+                                flush_slab_async(file, seg, slab)
+                                    .await
+                                    .map_err(WorkerErr::Core)?;
+                                if was_stolen && seg.is_complete() {
+                                    stolen_done = true;
+                                    break;
+                                }
                             }
                         }
 
-                        if was_stolen && (take as u64) >= remaining_allowed {
+                        if stolen_done || (was_stolen && (take as u64) >= remaining_allowed) {
                             break;
                         }
                     }
@@ -1819,7 +1850,7 @@ async fn run_segment_worker(
         }
 
         if !slab.is_empty() {
-            flush_slab_async(file, seg, &mut slab)
+            flush_slab_async(file, seg, slab)
                 .await
                 .map_err(WorkerErr::Core)?;
         }
@@ -1991,11 +2022,17 @@ async fn run_single_stream_transfer(
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {
                         limiter.acquire(chunk.len(), cancel).await?;
-                        slab.extend_from_slice(&chunk);
-                        if slab.len() >= WRITE_SLAB_BYTES {
-                            let written = write_slab_at_async(&file, offset, &mut slab).await?;
-                            offset += written;
-                            telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+                        let mut src = &chunk[..];
+                        while !src.is_empty() {
+                            let room = WRITE_SLAB_BYTES.saturating_sub(slab.len());
+                            let copy_len = src.len().min(room);
+                            slab.extend_from_slice(&src[..copy_len]);
+                            src = &src[copy_len..];
+                            if slab.len() >= WRITE_SLAB_BYTES {
+                                let written = write_slab_at_async(&file, offset, &mut slab).await?;
+                                offset += written;
+                                telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -2142,8 +2179,16 @@ async fn transition_completed(
     rec.summary.speed_bps = 0;
     rec.summary.eta_seconds = None;
     rec.summary.error = None;
-    // Commit terminal summary to SQLite BEFORE exposing Completed via telemetry/events.
-    let _ = db.upsert_download_async(rec.clone()).await;
+    // Commit terminal summary to SQLite BEFORE exposing Completed via telemetry/events
+    // using a targeted UPDATE so DPAPI blobs are not re-encrypted on completion.
+    let _ = db
+        .mark_download_completed_async(
+            rec.summary.id,
+            rec.summary.total_bytes,
+            rec.summary.downloaded_bytes,
+            completed_ms,
+        )
+        .await;
     telemetry.speed_bps.store(0, Ordering::Relaxed);
     telemetry.set_eta_seconds(None);
     telemetry.set_state(DownloadState::Completed);

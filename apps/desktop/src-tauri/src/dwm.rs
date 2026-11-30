@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use tauri::{Theme, WebviewWindow};
 
@@ -96,22 +98,25 @@ pub fn resolve_effective_theme(requested_theme: &str, system_prefers_dark: bool)
     }
 }
 
-/// Queries the Windows build number from the registry (`CurrentBuildNumber`), defaulting to `0` on failure.
+/// Queries the Windows build number from the registry (`CurrentBuildNumber`) once and caches it.
 pub fn detect_windows_build() -> u32 {
-    #[cfg(windows)]
-    {
-        read_reg_string(
-            windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "CurrentBuildNumber",
-        )
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-    }
-    #[cfg(not(windows))]
-    {
-        0
-    }
+    static CACHED_BUILD: OnceLock<u32> = OnceLock::new();
+    *CACHED_BUILD.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            read_reg_string(
+                windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "CurrentBuildNumber",
+            )
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    })
 }
 
 /// Returns true if Windows *Transparency effects* are enabled for the current user.
@@ -150,6 +155,26 @@ pub fn is_system_dark_mode() -> bool {
     }
 }
 
+/// Snapshot of OS visual environment queried once per `apply_appearance` call.
+#[derive(Debug, Clone, Copy)]
+pub struct OsVisualEnv {
+    pub windows_build: u32,
+    pub transparency_enabled: bool,
+    pub battery_saver: bool,
+    pub system_dark: bool,
+}
+
+impl OsVisualEnv {
+    pub fn query() -> Self {
+        Self {
+            windows_build: detect_windows_build(),
+            transparency_enabled: is_transparency_enabled(),
+            battery_saver: is_battery_saver_active(),
+            system_dark: is_system_dark_mode(),
+        }
+    }
+}
+
 /// Applies native DWM Mica/Acrylic/Solid backdrop, `DWMWCP_ROUND` rounded corners, and
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE` atomically to a Tauri window.
 pub fn apply_window_material(
@@ -158,17 +183,27 @@ pub fn apply_window_material(
     requested_backdrop: &str,
     is_basket: bool,
 ) -> AppearanceState {
-    let windows_build = detect_windows_build();
-    let transparency = is_transparency_enabled();
-    let battery_saver = is_battery_saver_active();
-    let system_dark = is_system_dark_mode();
-    let effective_theme = resolve_effective_theme(requested_theme, system_dark);
+    let env = OsVisualEnv::query();
+    apply_window_material_with_env(window, requested_theme, requested_backdrop, is_basket, env)
+}
+
+/// Applies native DWM material using a pre-queried `OsVisualEnv` (avoiding redundant Win32 Registry
+/// queries when updating both `main` and `basket` in one pass).
+pub fn apply_window_material_with_env(
+    window: &WebviewWindow,
+    requested_theme: &str,
+    requested_backdrop: &str,
+    is_basket: bool,
+    env: OsVisualEnv,
+) -> AppearanceState {
+    let windows_build = env.windows_build;
+    let effective_theme = resolve_effective_theme(requested_theme, env.system_dark);
     let is_dark = effective_theme == "dark";
     let effective_backdrop = resolve_effective_backdrop_with_power(
         requested_backdrop,
         windows_build,
-        transparency,
-        battery_saver,
+        env.transparency_enabled,
+        env.battery_saver,
         is_basket,
     );
 
@@ -222,6 +257,73 @@ pub fn apply_window_material(
             effective_theme: effective_theme.to_string(),
             effective_backdrop: effective_backdrop.to_string(),
             windows_build,
+        }
+    }
+}
+
+/// Suspends a hidden WebView2 renderer via `ICoreWebView2_3::TrySuspend()` so minimizing to tray
+/// or `--background` autostart drops renderer CPU to 0% and releases WebView2 working-set memory.
+pub fn suspend_webview(window: &WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use webview2_com::TrySuspendCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows_core::Interface;
+
+        let _ = window.with_webview(|wv| unsafe {
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2()
+                && let Ok(core3) = core.cast::<ICoreWebView2_3>()
+            {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                let _ = core3.TrySuspend(&handler);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+/// Resumes a suspended WebView2 renderer via `ICoreWebView2_3::Resume()` right before showing.
+pub fn resume_webview(window: &WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows_core::Interface;
+
+        let _ = window.with_webview(|wv| unsafe {
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2()
+                && let Ok(core3) = core.cast::<ICoreWebView2_3>()
+            {
+                let _ = core3.Resume();
+            }
+            let _ = controller.SetIsVisible(true);
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+/// Hints Windows to trim unused pages from the Rust host process working set when hiding to tray.
+pub fn trim_process_working_set() {
+    #[cfg(windows)]
+    {
+        // SAFETY: Passing `(usize::MAX, usize::MAX)` to `SetProcessWorkingSetSizeEx` on the
+        // current process pseudo-handle instructs Windows to trim reclaimable working-set pages.
+        unsafe {
+            let proc_handle = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let _ = windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+                proc_handle,
+                usize::MAX,
+                usize::MAX,
+                0,
+            );
         }
     }
 }

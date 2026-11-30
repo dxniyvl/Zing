@@ -21,8 +21,8 @@ use zing_ipc::{
 use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
-use crate::media::aes128::decrypt_aes_128_cbc_pkcs7;
-use crate::media::dash::parse_mpd;
+use crate::media::aes128::{Aes128CbcDecryptWriter, decrypt_aes_128_cbc_pkcs7};
+use crate::media::dash::{parse_mpd, parse_mpd_metadata_only};
 use crate::media::ffmpeg::{MuxRequest, mux_media_streams, resolve_ffmpeg_binary, run_ffmpeg_concat};
 use crate::media::hls::{
     HlsKeyInfo, HlsSegment, effective_segment_iv, is_master_playlist, parse_master_playlist,
@@ -451,7 +451,8 @@ async fn fetch_to_file_with_retry(
                     "segment size {cl} bytes exceeds maximum allowed {effective_cap} bytes"
                 )));
             }
-            let mut file = tokio::fs::File::create(to_windows_extended_path(dest_path)).await?;
+            let file = tokio::fs::File::create(to_windows_extended_path(dest_path)).await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
             let mut written = 0u64;
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = tokio::select! {
@@ -469,10 +470,183 @@ async fn fetch_to_file_with_retry(
                 }
                 limiter.acquire(chunk.len(), cancel).await?;
                 on_bytes(chunk.len() as u64);
-                file.write_all(&chunk).await?;
+                writer.write_all(&chunk).await?;
             }
-            file.flush().await?;
+            writer.flush().await?;
             Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
+                attempt += 1;
+                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                }
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Streams an AES-128-CBC encrypted HLS segment directly from HTTP into a `spawn_blocking`
+/// streaming decryptor + `BufWriter<File>`, keeping memory usage O(1) (~64 KiB/worker) and
+/// avoiding blocking Tokio async worker threads.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_decrypt_aes128_to_file_with_retry<F>(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    byte_range: Option<(u64, u64)>,
+    max_bytes: u64,
+    key: [u8; 16],
+    iv: [u8; 16],
+    dest_path: &Path,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+    on_bytes: F,
+) -> Result<(), CoreError>
+where
+    F: Fn(u64),
+{
+    let parsed_url = parse_http_url(url)?;
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
+        let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let mut req_headers = apply_request_headers(
+            reqwest::header::HeaderMap::new(),
+            &scoped_hdrs,
+            &scoped_ck,
+            &parsed_url,
+        );
+        if let Some((offset, len)) = byte_range
+            && len > 0
+        {
+            let end_incl = offset
+                .checked_add(len - 1)
+                .ok_or_else(|| CoreError::Media("HLS BYTERANGE offset overflow".to_string()))?;
+            if let Ok(val) =
+                reqwest::header::HeaderValue::from_str(&format!("bytes={offset}-{end_incl}"))
+            {
+                req_headers.insert(RANGE, val);
+            }
+        }
+
+        let res = async {
+            let resp = send_http_with_auth(
+                client,
+                reqwest::Method::GET,
+                &parsed_url,
+                req_headers,
+                proxy,
+                Some(vault),
+            )
+            .await?;
+            let status = resp.status();
+            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(CoreError::Media(format!(
+                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                    )));
+                }
+            } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(CoreError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!("segment HTTP {status}"),
+                });
+            }
+            let effective_cap = byte_range
+                .map(|(_, l)| l.min(max_bytes))
+                .unwrap_or(max_bytes);
+            if let Some(cl) = resp.content_length()
+                && cl > effective_cap
+            {
+                return Err(CoreError::Media(format!(
+                    "segment size {cl} bytes exceeds maximum allowed {effective_cap} bytes"
+                )));
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+            let out_eff = to_windows_extended_path(dest_path);
+            let decrypt_handle = tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+                let file = std::fs::File::create(&out_eff)?;
+                let buf_writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                let mut dec = Aes128CbcDecryptWriter::new(buf_writer, &key, &iv);
+                while let Some(chunk) = rx.blocking_recv() {
+                    dec.write_ciphertext(&chunk)?;
+                }
+                let _ = dec.finish()?;
+                Ok(())
+            });
+
+            let mut written = 0u64;
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<CoreError> = None;
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        stream_err = Some(CoreError::Cancelled);
+                        break;
+                    }
+                    c = stream.next() => c,
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_err = Some(CoreError::Network(format!("segment stream error: {e}")));
+                        break;
+                    }
+                };
+                written = written.saturating_add(chunk.len() as u64);
+                if written > effective_cap {
+                    stream_err = Some(CoreError::Media(format!(
+                        "segment body exceeded maximum allowed {effective_cap} bytes"
+                    )));
+                    break;
+                }
+                if let Err(e) = limiter.acquire(chunk.len(), cancel).await {
+                    stream_err = Some(e);
+                    break;
+                }
+                on_bytes(chunk.len() as u64);
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+
+            drop(tx);
+            let dec_res = decrypt_handle
+                .await
+                .map_err(|e| CoreError::Internal(format!("AES-128 decrypt task panicked: {e}")))?;
+
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
+            dec_res
         }
         .await;
 
@@ -670,7 +844,7 @@ pub async fn probe_media_manifest(
             }
         }
         MediaStreamKind::Dash => {
-            let mpd = parse_mpd(&final_url, &body)?;
+            let mpd = parse_mpd_metadata_only(&final_url, &body)?;
             Ok(MediaManifestSummary {
                 stream_key,
                 stream_type: MediaStreamKind::Dash,
@@ -1034,27 +1208,6 @@ async fn download_segment_list(
                                 "AES-128 HLS segment missing key URI".to_string(),
                             )
                         })?;
-                        let raw = fetch_bytes_with_retry(
-                            &client,
-                            &task.url,
-                            &manifest_origin,
-                            proxy_owned.as_ref(),
-                            task.byte_range,
-                            MAX_BUFFERED_SEGMENT_BYTES,
-                            &headers,
-                            &cookies,
-                            &vault,
-                            &limiter,
-                            &worker_cancel,
-                            max_retries,
-                            retry_base_ms,
-                            |n| {
-                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
-                                telemetry.set_downloaded_bytes(total);
-                            },
-                        )
-                        .await?;
-
                         let key = fetch_or_cached_aes_key(
                             &key_cache,
                             &client,
@@ -1071,8 +1224,29 @@ async fn download_segment_list(
                         )
                         .await?;
                         let iv = effective_segment_iv(key_info, task.sequence);
-                        let final_bytes = decrypt_aes_128_cbc_pkcs7(&raw, &key, &iv)?;
-                        tokio::fs::write(to_windows_extended_path(&tmp_path), &final_bytes).await?;
+                        fetch_and_decrypt_aes128_to_file_with_retry(
+                            &client,
+                            &task.url,
+                            &manifest_origin,
+                            proxy_owned.as_ref(),
+                            task.byte_range,
+                            MAX_DISK_SEGMENT_BYTES,
+                            key,
+                            iv,
+                            &tmp_path,
+                            &headers,
+                            &cookies,
+                            &vault,
+                            &limiter,
+                            &worker_cancel,
+                            max_retries,
+                            retry_base_ms,
+                            |n| {
+                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                                telemetry.set_downloaded_bytes(total);
+                            },
+                        )
+                        .await?;
                         tokio::fs::rename(
                             to_windows_extended_path(&tmp_path),
                             to_windows_extended_path(&task.out_path),
@@ -1188,55 +1362,73 @@ async fn download_segment_list(
                 || distinct_inits.len() > 1;
 
             if has_discontinuity && let Some(ffmpeg) = ffmpeg_bin {
-                // Split into contiguous codec/init runs and assemble cleanly with FFmpeg concat demuxer.
+                // Split into contiguous codec/init runs and assemble cleanly with FFmpeg concat demuxer
+                // using a single reusable 512 KiB copy buffer inside `spawn_blocking`.
                 let prefix = combined_out
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("track");
-                let parent = combined_out.parent().unwrap_or_else(|| Path::new("."));
-                let mut part_files: Vec<PathBuf> = Vec::new();
-                let mut concat_lines = String::new();
+                    .unwrap_or("track")
+                    .to_string();
+                let parent = combined_out
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let specs_owned = expected_specs.clone();
+                let init_owned = init_cache;
+                let (part_files, concat_list_path) =
+                    tokio::task::spawn_blocking(move || -> Result<(Vec<PathBuf>, PathBuf), CoreError> {
+                        use std::io::{Read, Write};
+                        let mut copy_buf = vec![0u8; 512 * 1024];
+                        let mut part_files: Vec<PathBuf> = Vec::new();
+                        let mut concat_lines = String::new();
+                        let mut current_init: Option<&(String, Option<(u64, u64)>)> = None;
+                        let mut part_idx = 0usize;
+                        let mut cur_file: Option<std::io::BufWriter<std::fs::File>> = None;
 
-                let mut current_init: Option<&(String, Option<(u64, u64)>)> = None;
-                let mut part_idx = 0usize;
-                let mut cur_file: Option<tokio::fs::File> = None;
-
-                for (idx, (seg_path, init_opt, discont)) in expected_specs.iter().enumerate() {
-                    let need_new_part = idx == 0
-                        || *discont
-                        || (init_opt.is_some() && init_opt.as_ref() != current_init);
-                    if need_new_part {
+                        for (idx, (seg_path, init_opt, discont)) in specs_owned.iter().enumerate() {
+                            let need_new_part = idx == 0
+                                || *discont
+                                || (init_opt.is_some() && init_opt.as_ref() != current_init);
+                            if need_new_part {
+                                if let Some(mut f) = cur_file.take() {
+                                    f.flush()?;
+                                }
+                                let part_name = format!("{prefix}_part_{part_idx:04}.bin");
+                                let part_path = parent.join(&part_name);
+                                let raw_f =
+                                    std::fs::File::create(to_windows_extended_path(&part_path))?;
+                                let mut f = std::io::BufWriter::with_capacity(256 * 1024, raw_f);
+                                if let Some(init_key) = init_opt.as_ref()
+                                    && let Some(init_bytes) = init_owned.get(init_key)
+                                {
+                                    f.write_all(init_bytes)?;
+                                }
+                                concat_lines.push_str(&format!("file '{part_name}'\n"));
+                                part_files.push(part_path);
+                                cur_file = Some(f);
+                                current_init = init_opt.as_ref();
+                                part_idx += 1;
+                            }
+                            if let Some(ref mut f) = cur_file {
+                                let mut seg_file =
+                                    std::fs::File::open(to_windows_extended_path(seg_path))?;
+                                loop {
+                                    let n = seg_file.read(&mut copy_buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    f.write_all(&copy_buf[..n])?;
+                                }
+                            }
+                        }
                         if let Some(mut f) = cur_file.take() {
-                            f.flush().await?;
+                            f.flush()?;
                         }
-                        let part_name = format!("{prefix}_part_{part_idx:04}.bin");
-                        let part_path = parent.join(&part_name);
-                        let mut f = tokio::fs::File::create(to_windows_extended_path(&part_path)).await?;
-                        if let Some(init_key) = init_opt.as_ref()
-                            && let Some(init_bytes) = init_cache.get(init_key)
-                        {
-                            f.write_all(init_bytes).await?;
-                        }
-                        concat_lines.push_str(&format!("file '{part_name}'\n"));
-                        part_files.push(part_path);
-                        cur_file = Some(f);
-                        current_init = init_opt.as_ref();
-                        part_idx += 1;
-                    }
-                    if let Some(ref mut f) = cur_file {
-                        let mut seg_file =
-                            tokio::fs::File::open(to_windows_extended_path(seg_path)).await?;
-                        tokio::io::copy(&mut seg_file, f).await?;
-                    }
-                }
-                if let Some(mut f) = cur_file.take() {
-                    f.flush().await?;
-                }
 
-                let concat_list_path = parent.join(format!("{prefix}_concat.txt"));
-                let cl_c = concat_list_path.clone();
-                let cl_bytes = concat_lines.into_bytes();
-                tokio::task::spawn_blocking(move || write_bytes_to_path(&cl_c, &cl_bytes))
+                        let concat_list_path = parent.join(format!("{prefix}_concat.txt"));
+                        write_bytes_to_path(&concat_list_path, concat_lines.as_bytes())?;
+                        Ok((part_files, concat_list_path))
+                    })
                     .await
                     .map_err(|e| CoreError::Internal(e.to_string()))??;
 
@@ -1248,24 +1440,41 @@ async fn download_segment_list(
                 }
                 concat_res?;
             } else {
-                // Fast contiguous path: stream-copy ONLY expected segments (`0..expected_specs.len()`).
-                let mut out_file =
-                    tokio::fs::File::create(to_windows_extended_path(combined_out)).await?;
-                let mut last_init_key: Option<(String, Option<(u64, u64)>)> = None;
-                for (seg_path, init_opt, _) in &expected_specs {
-                    if let Some(init_key) = init_opt
-                        && last_init_key.as_ref() != Some(init_key)
-                    {
-                        if let Some(init_bytes) = init_cache.get(init_key) {
-                            out_file.write_all(init_bytes).await?;
+                // Fast contiguous path: stream-copy ONLY expected segments (`0..expected_specs.len()`)
+                // using a reusable 512 KiB buffer in `spawn_blocking`.
+                let out_path = combined_out.to_path_buf();
+                let specs_owned = expected_specs.clone();
+                let init_owned = init_cache;
+                tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+                    use std::io::{Read, Write};
+                    let raw_out = std::fs::File::create(to_windows_extended_path(&out_path))?;
+                    let mut out_file = std::io::BufWriter::with_capacity(256 * 1024, raw_out);
+                    let mut copy_buf = vec![0u8; 512 * 1024];
+                    let mut last_init_key: Option<&(String, Option<(u64, u64)>)> = None;
+                    for (seg_path, init_opt, _) in &specs_owned {
+                        if let Some(init_key) = init_opt
+                            && last_init_key != Some(init_key)
+                        {
+                            if let Some(init_bytes) = init_owned.get(init_key) {
+                                out_file.write_all(init_bytes)?;
+                            }
+                            last_init_key = Some(init_key);
                         }
-                        last_init_key = Some(init_key.clone());
+                        let mut seg_file =
+                            std::fs::File::open(to_windows_extended_path(seg_path))?;
+                        loop {
+                            let n = seg_file.read(&mut copy_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            out_file.write_all(&copy_buf[..n])?;
+                        }
                     }
-                    let mut seg_file =
-                        tokio::fs::File::open(to_windows_extended_path(seg_path)).await?;
-                    tokio::io::copy(&mut seg_file, &mut out_file).await?;
-                }
-                out_file.flush().await?;
+                    out_file.flush()?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
             }
         }
     }

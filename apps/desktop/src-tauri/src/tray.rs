@@ -1,9 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio_util::sync::CancellationToken;
+use zing_core::engine::DownloadEngine;
+use zing_ipc::ServerEvent;
 
 use crate::{AppState, dwm};
 
@@ -79,22 +83,15 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
                 restore_main_window(app);
             }
             "tray_basket" => {
-                if let Some(win) = app.get_webview_window("basket") {
-                    let visible = win.is_visible().unwrap_or(false);
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    let visible = app
+                        .get_webview_window("basket")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
                     if visible {
-                        let _ = win.hide();
+                        crate::destroy_basket(app, &state);
                     } else {
-                        dwm::ensure_basket_in_bounds(&win);
-                        let _ = win.show();
-                    }
-                    let next = !visible;
-                    if let Some(state) = app.try_state::<Arc<AppState>>() {
-                        if let Ok(guard) = state.tray.lock()
-                            && let Some(handles) = guard.as_ref()
-                        {
-                            let _ = handles.basket_item.set_checked(next);
-                        }
-                        let _ = app.emit("zing://basket-visibility", next);
+                        let _ = crate::show_or_create_basket(app, &state);
                     }
                 }
             }
@@ -103,12 +100,13 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
                     let prev = state.clipboard_enabled.load(Ordering::Relaxed);
                     let next = !prev;
                     state.clipboard_enabled.store(next, Ordering::Relaxed);
+                    state.clipboard_wake.notify_one();
                     if let Ok(guard) = state.tray.lock()
                         && let Some(handles) = guard.as_ref()
                     {
                         let _ = handles.clipboard_item.set_checked(next);
                     }
-                    let _ = app.emit("zing://clipboard-watcher-changed", next);
+                    let _ = app.emit_to("main", "zing://clipboard-watcher-changed", next);
                 }
             }
             "tray_pause_all" => {
@@ -140,11 +138,176 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
     })
 }
 
-/// Restores, unminimizes, and focuses the hidden or minimized `main` window in `< 16 ms`.
+/// Restores, resumes suspended WebView2, unminimizes, and focuses the `main` window in `< 16 ms`.
 pub fn restore_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        dwm::resume_webview(&win);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
     }
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        crate::recompute_telemetry_mode(app, &state);
+    }
+}
+
+fn format_speed_human(bps: u64) -> String {
+    if bps == 0 {
+        return "0 B/s".to_string();
+    }
+    const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    let mut val = bps as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bps} B/s")
+    } else if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+/// Keeps the Windows tray tooltip fresh from Rust at <= 1 Hz ONLY while downloads are active,
+/// parking completely at 0 Hz when idle (replacing the unconditional JS `setInterval`).
+pub fn spawn_tray_tooltip_watcher(
+    app: AppHandle,
+    engine: Arc<DownloadEngine>,
+    shutdown: CancellationToken,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut progress_rx = engine.subscribe_progress();
+        let mut events_rx = engine.subscribe_events();
+        let mut last_tooltip = String::from("Zing — Idle");
+        let mut last_update = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
+        let mut active_hint = engine.active_transfer_snapshot().0 > 0;
+
+        let apply_tooltip = |next: String, last: &mut String, last_ts: &mut Instant| {
+            if next != *last {
+                if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                    let _ = tray.set_tooltip(Some(next.as_str()));
+                }
+                *last = next;
+                *last_ts = Instant::now();
+            }
+        };
+
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            if active_hint {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    changed = progress_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let tick = progress_rx.borrow_and_update().clone();
+                        if let Some(t) = tick {
+                            active_hint = t.active_count > 0;
+                            if !active_hint {
+                                apply_tooltip(
+                                    "Zing — Idle".to_string(),
+                                    &mut last_tooltip,
+                                    &mut last_update,
+                                );
+                            } else if last_update.elapsed() >= Duration::from_secs(1) {
+                                let label = format!(
+                                    "Zing — {} active ({})",
+                                    t.active_count,
+                                    format_speed_human(t.global_bps)
+                                );
+                                apply_tooltip(label, &mut last_tooltip, &mut last_update);
+                            }
+                        }
+                    }
+                    ev = events_rx.recv() => {
+                        match ev {
+                            Ok(ServerEvent::StateChanged { .. } | ServerEvent::ItemRemoved { .. })
+                            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let (active_count, _) = engine.active_transfer_snapshot();
+                                active_hint = active_count > 0;
+                                if !active_hint {
+                                    apply_tooltip(
+                                        "Zing — Idle".to_string(),
+                                        &mut last_tooltip,
+                                        &mut last_update,
+                                    );
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        // Fallback when hidden in tray (`Idle0Hz` telemetry mode) so active count
+                        // still reflects background progress without waking WebView2.
+                        let (active_count, global_bps) = engine.active_transfer_snapshot();
+                        active_hint = active_count > 0;
+                        let label = if active_hint {
+                            if global_bps > 0 {
+                                format!(
+                                    "Zing — {} active ({})",
+                                    active_count,
+                                    format_speed_human(global_bps)
+                                )
+                            } else {
+                                format!("Zing — {} active", active_count)
+                            }
+                        } else {
+                            "Zing — Idle".to_string()
+                        };
+                        apply_tooltip(label, &mut last_tooltip, &mut last_update);
+                    }
+                }
+            } else {
+                // Completely idle: park at 0 Hz until a download transitions to an active state.
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    changed = progress_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if let Some(t) = progress_rx.borrow_and_update().clone()
+                            && t.active_count > 0
+                        {
+                            active_hint = true;
+                            let label = format!(
+                                "Zing — {} active ({})",
+                                t.active_count,
+                                format_speed_human(t.global_bps)
+                            );
+                            apply_tooltip(label, &mut last_tooltip, &mut last_update);
+                        }
+                    }
+                    ev = events_rx.recv() => {
+                        match ev {
+                            Ok(ServerEvent::StateChanged { item, .. }) if item.state.is_active() => {
+                                active_hint = true;
+                                let (active_count, _) = engine.active_transfer_snapshot();
+                                if active_count > 0 {
+                                    let label = format!("Zing — {} active", active_count);
+                                    apply_tooltip(label, &mut last_tooltip, &mut last_update);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                active_hint = engine.active_transfer_snapshot().0 > 0;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    });
 }

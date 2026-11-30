@@ -29,27 +29,42 @@ pub enum IpcError {
     AlreadyRunning,
 }
 
-/// Writes a length-prefixed (`u32` little-endian) UTF-8 JSON frame.
+/// Writes a length-prefixed (`u32` little-endian) UTF-8 JSON frame in a single write syscall,
+/// zeroizing the transient buffer before deallocation so sensitive cookies/headers do not linger.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &WireMessage,
 ) -> Result<(), IpcError> {
-    let payload = serde_json::to_vec(msg)?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge(payload.len()));
+    use zeroize::Zeroize;
+
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    let ser_res = serde_json::to_writer(&mut frame, msg);
+    if let Err(e) = ser_res {
+        frame.zeroize();
+        return Err(IpcError::Serde(e));
     }
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_FRAME_BYTES {
+        frame.zeroize();
+        return Err(IpcError::FrameTooLarge(payload_len));
+    }
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let io_res = writer.write_all(&frame).await;
+    frame.zeroize();
+    io_res?;
     writer.flush().await?;
     Ok(())
 }
 
-/// Reads a single length-prefixed (`u32` little-endian) UTF-8 JSON frame.
+/// Reads a single length-prefixed (`u32` little-endian) UTF-8 JSON frame,
+/// zeroizing the transient byte buffer after parsing.
 /// Returns `Ok(None)` on clean EOF before the length header.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<WireMessage>, IpcError> {
+    use zeroize::Zeroize;
+
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
@@ -72,9 +87,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 
     let mut buf = vec![0u8; frame_len];
-    reader.read_exact(&mut buf).await?;
-    let msg = serde_json::from_slice::<WireMessage>(&buf)?;
-    Ok(Some(msg))
+    if let Err(e) = reader.read_exact(&mut buf).await {
+        buf.zeroize();
+        return Err(IpcError::Io(e));
+    }
+    let parsed = serde_json::from_slice::<WireMessage>(&buf);
+    buf.zeroize();
+    Ok(Some(parsed?))
 }
 
 /// Resolves the current Windows user SID string (or sanitized username fallback).
@@ -178,6 +197,17 @@ mod windows_impl {
         }
     }
 
+    fn cached_pipe_sddl_wide() -> Option<&'static [u16]> {
+        static SDDL_WIDE: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+        SDDL_WIDE
+            .get_or_init(|| {
+                let sid = query_current_user_sid()?;
+                let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})");
+                Some(to_wide_null(&sddl))
+            })
+            .as_deref()
+    }
+
     /// Creates a per-user Named Pipe server instance protected by `PIPE_REJECT_REMOTE_CLIENTS`
     /// and a Win32 DACL allowing access strictly to `SYSTEM` and the current user SID.
     /// Fails closed if the current user SID or SDDL security descriptor cannot be constructed.
@@ -189,15 +219,12 @@ mod windows_impl {
         opts.first_pipe_instance(first_instance)
             .reject_remote_clients(true);
 
-        let sid = query_current_user_sid().ok_or_else(|| {
+        let sddl_w = cached_pipe_sddl_wide().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "failed to query current Windows user SID for Named Pipe DACL",
             )
         })?;
-
-        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})");
-        let sddl_w = to_wide_null(&sddl);
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
 
         // SAFETY: `ConvertStringSecurityDescriptorToSecurityDescriptorW` allocates `sd`

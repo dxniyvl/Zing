@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use http::header::{
     CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
 };
 use reqwest::{Client, StatusCode};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use zing_ipc::{
@@ -24,6 +27,8 @@ use crate::storage::file::{to_windows_extended_path, write_bytes_to_path};
 
 /// Maximum HTML/CSS document size parsed for link discovery (8 MiB).
 const MAX_PARSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum `robots.txt` document size buffered in memory (512 KiB per RFC 9309 §2.5).
+const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 /// Upper bound on per-host crawl delay (both user-configured and `robots.txt` `Crawl-delay`)
 /// so a malicious `Crawl-delay: 1e15` can never overflow `Instant::add` or stall forever.
 const MAX_CRAWL_DELAY_MS: u64 = 60_000;
@@ -211,15 +216,46 @@ fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
         } else {
             path.starts_with(pat)
         }
-    } else if anchored_end {
-        robots_wildcard_match(pat, path)
     } else {
-        robots_wildcard_match(&format!("{pat}*"), path)
+        robots_wildcard_match(pat, path, anchored_end)
     }
 }
 
 /// RFC 9309 `robots.txt` pattern matcher: ONLY `*` is a wildcard; `?` is a literal character.
-fn robots_wildcard_match(pattern: &str, text: &str) -> bool {
+/// Uses a zero-allocation byte fast path for ASCII inputs (99.9%+ of URLs).
+fn robots_wildcard_match(pattern: &str, text: &str, anchored_end: bool) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_idx: Option<usize> = None;
+        let mut match_idx = 0usize;
+
+        while ti < t.len() {
+            if pi < p.len() && p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_idx = Some(pi);
+                match_idx = ti;
+                pi += 1;
+            } else if !anchored_end && pi == p.len() {
+                return true;
+            } else if let Some(s) = star_idx {
+                pi = s + 1;
+                match_idx += 1;
+                ti = match_idx;
+            } else {
+                return false;
+            }
+        }
+
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -234,6 +270,8 @@ fn robots_wildcard_match(pattern: &str, text: &str) -> bool {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
+        } else if !anchored_end && pi == p.len() {
+            return true;
         } else if let Some(s) = star_idx {
             pi = s + 1;
             match_idx += 1;
@@ -692,11 +730,16 @@ fn find_html_base_url(html: &str, page_url: &Url) -> Option<Url> {
         i = tag_end + 1;
 
         let trimmed = tag_content.trim_start();
-        if trimmed.is_empty()
-            || trimmed.starts_with('/')
-            || trimmed.starts_with('!')
-            || trimmed.starts_with('?')
-        {
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
+            continue;
+        }
+        if let Some(close_rest) = trimmed.strip_prefix('/') {
+            let close_name_end = close_rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(close_rest.len());
+            if close_rest[..close_name_end].eq_ignore_ascii_case("head") {
+                return None;
+            }
             continue;
         }
         let name_end = trimmed
@@ -704,6 +747,9 @@ fn find_html_base_url(html: &str, page_url: &Url) -> Option<Url> {
             .unwrap_or(trimmed.len());
         let tag_name = trimmed[..name_end].to_ascii_lowercase();
         let self_closing = trimmed.trim_end().ends_with('/');
+        if tag_name == "body" {
+            return None;
+        }
         if tag_name == "base" {
             for (k, v) in parse_html_attributes(&trimmed[name_end..]) {
                 if k == "href" {
@@ -1409,8 +1455,12 @@ where
 
     on_progress(GrabberRunState::Crawling, 0, 0, 0, 0);
 
-    while !queue.is_empty() && collected_assets.len() < max_files && pages_crawled < max_pages {
+    let mut join_set: JoinSet<Option<NodeOutcome>> = JoinSet::new();
+    let project_arc = Arc::new(project.clone());
+
+    loop {
         if cancel.is_cancelled() {
+            join_set.abort_all();
             return Ok(GrabberRunReport {
                 project_id: project.id.clone(),
                 state: GrabberRunState::Cancelled,
@@ -1424,11 +1474,11 @@ where
             });
         }
 
-        // Dispatch up to `concurrency` tasks from the frontier concurrently.
-        let batch_size = queue.len().min(concurrency);
-        let mut handles = Vec::with_capacity(batch_size);
-
-        for _ in 0..batch_size {
+        // Keep up to `concurrency` tasks continuously in-flight without wave-barrier stalls.
+        while join_set.len() < concurrency
+            && collected_assets.len() < max_files
+            && pages_crawled < max_pages
+        {
             let Some(task) = queue.pop_front() else {
                 break;
             };
@@ -1441,9 +1491,9 @@ where
             let prior_c = prior_assets_arc.clone();
             let save_root_c = save_root.clone();
             let start_url_c = clean_start.clone();
-            let project_c = project.clone();
+            let project_c = project_arc.clone();
 
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = sem_c.acquire().await.ok();
                 if cancel_c.is_cancelled() {
                     return None;
@@ -1504,40 +1554,67 @@ where
                     )
                     .await,
                 )
-            }));
+            });
         }
 
-        for handle in handles {
-            let Ok(Some(node)) = handle.await else {
-                continue;
-            };
-            visited.insert(node.final_url.as_str().to_string());
-            if node.is_page {
-                pages_crawled += 1;
-            }
+        if join_set.is_empty() {
+            break;
+        }
 
-            if let Some(asset) = node.asset {
-                url_to_local.insert(node.requested_url.as_str().to_string(), asset.local_rel_path.clone());
-                url_to_local.insert(asset.url.clone(), asset.local_rel_path.clone());
-                if asset.status == "downloaded" {
-                    assets_matched += 1;
-                    assets_downloaded += 1;
-                } else if asset.status == "skipped_unchanged" {
-                    assets_matched += 1;
-                    assets_skipped_unchanged += 1;
-                }
-                if let Some((disk_path, is_css)) = node.rewritable_disk_path {
-                    rewritable_docs.push((
-                        node.final_url.clone(),
-                        asset.local_rel_path.clone(),
-                        disk_path,
-                        is_css,
-                    ));
-                }
-                collected_assets.push(asset);
+        let next_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                join_set.abort_all();
+                return Ok(GrabberRunReport {
+                    project_id: project.id.clone(),
+                    state: GrabberRunState::Cancelled,
+                    pages_crawled,
+                    assets_matched,
+                    assets_downloaded,
+                    assets_skipped_unchanged,
+                    links_rewritten: 0,
+                    assets: collected_assets,
+                    error: Some("Crawl cancelled by user".to_string()),
+                });
             }
+            res = join_set.join_next() => res,
+        };
 
-            // Enqueue newly discovered links within depth, domain scope, and memory caps.
+        let Some(Ok(Some(node))) = next_res else {
+            continue;
+        };
+
+        visited.insert(node.final_url.as_str().to_string());
+        if node.is_page {
+            pages_crawled += 1;
+        }
+
+        if let Some(asset) = node.asset {
+            url_to_local.insert(
+                node.requested_url.as_str().to_string(),
+                asset.local_rel_path.clone(),
+            );
+            url_to_local.insert(asset.url.clone(), asset.local_rel_path.clone());
+            if asset.status == "downloaded" {
+                assets_matched += 1;
+                assets_downloaded += 1;
+            } else if asset.status == "skipped_unchanged" {
+                assets_matched += 1;
+                assets_skipped_unchanged += 1;
+            }
+            if let Some((disk_path, is_css)) = node.rewritable_disk_path {
+                rewritable_docs.push((
+                    node.final_url.clone(),
+                    asset.local_rel_path.clone(),
+                    disk_path,
+                    is_css,
+                ));
+            }
+            collected_assets.push(asset);
+        }
+
+        // Enqueue newly discovered links within depth, domain scope, and memory caps.
+        if collected_assets.len() < max_files && pages_crawled < max_pages {
             for link in node.discovered_links {
                 if visited.len() >= max_visited {
                     break;
@@ -1649,10 +1726,26 @@ async fn get_or_fetch_robots(
     cell.get_or_init(|| async move {
         let robots_url = format!("{origin_key}/robots.txt");
         match client.get(&robots_url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(body) => RobotsRules::parse(&body),
-                Err(_) => RobotsRules::default(),
-            },
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut buf = Vec::with_capacity(
+                    resp.content_length()
+                        .map(|n| (n as usize).min(MAX_ROBOTS_BYTES))
+                        .unwrap_or(4096),
+                );
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let remaining = MAX_ROBOTS_BYTES.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf);
+                RobotsRules::parse(&body)
+            }
             _ => RobotsRules::default(),
         }
     })
@@ -1962,7 +2055,7 @@ async fn fetch_and_process_node(
     let is_css = ct_lower.contains("text/css")
         || extract_url_extension(&final_url).as_deref() == Some("css");
 
-    // Pre-filter huge non-HTML/non-CSS assets before reading body if `max_file_bytes` is set.
+    // Pre-filter huge non-HTML/non-CSS assets before reading body if filters exclude them.
     if !is_html
         && !is_css
         && !matches_asset_filters(project, &final_url, content_type.as_deref(), content_len)
@@ -1970,9 +2063,221 @@ async fn fetch_and_process_node(
         return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
     }
 
-    let body = match resp.bytes().await {
-        Ok(b) => b,
-        Err(_) => {
+    let local_rel = map_url_to_local_rel_path(start_url, &final_url, content_type.as_deref());
+    let disk_path_opt = join_confined_rel_path(save_root, &local_rel).ok();
+
+    // Non-HTML/non-CSS binary assets stream directly to disk (~64 KiB RAM) instead of
+    // buffering the entire response into heap memory.
+    if !is_html && !is_css {
+        let Some(disk_path) = disk_path_opt else {
+            return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
+        };
+        if let Some(parent) = disk_path.parent()
+            && tokio::fs::create_dir_all(to_windows_extended_path(parent))
+                .await
+                .is_err()
+        {
+            return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
+        }
+        let tmp_path = PathBuf::from(format!(
+            "{}.zinggrabtmp.{}",
+            disk_path.display(),
+            uuid::Uuid::now_v7()
+        ));
+        let tmp_eff = to_windows_extended_path(&tmp_path);
+        let Ok(file) = tokio::fs::File::create(&tmp_eff).await else {
+            return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
+        };
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut actual_size = 0u64;
+        let max_file_bytes = project.max_file_bytes;
+        let mut stream = resp.bytes_stream();
+        let mut ok = true;
+
+        while let Some(chunk_res) = stream.next().await {
+            let Ok(chunk) = chunk_res else {
+                ok = false;
+                break;
+            };
+            actual_size = actual_size.saturating_add(chunk.len() as u64);
+            if let Some(max_b) = max_file_bytes
+                && actual_size > max_b
+            {
+                ok = false;
+                break;
+            }
+            if writer.write_all(&chunk).await.is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok && writer.flush().await.is_err() {
+            ok = false;
+        }
+        drop(writer);
+
+        let should_save = ok
+            && matches_asset_filters(
+                project,
+                &final_url,
+                content_type.as_deref(),
+                Some(actual_size),
+            );
+        if !should_save {
+            let _ = tokio::fs::remove_file(&tmp_eff).await;
+            return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
+        }
+        let dst_eff = to_windows_extended_path(&disk_path);
+        let _ = tokio::fs::remove_file(&dst_eff).await;
+        if tokio::fs::rename(&tmp_eff, &dst_eff).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_eff).await;
+            return empty_outcome(requested_url, final_url, task.depth, current_ext_hops);
+        }
+
+        let asset = GrabberAsset {
+            url: final_url.as_str().to_string(),
+            local_rel_path: local_rel,
+            content_type,
+            size_bytes: Some(actual_size),
+            depth: task.depth,
+            status: "downloaded".to_string(),
+            etag,
+            last_modified,
+            discovered_links: Vec::new(),
+        };
+        return NodeOutcome {
+            requested_url,
+            final_url,
+            depth: task.depth,
+            external_hops: current_ext_hops,
+            is_page: false,
+            asset: Some(asset),
+            rewritable_disk_path: None,
+            discovered_links: Vec::new(),
+        };
+    }
+
+    // HTML / CSS path: buffer up to `MAX_PARSE_BYTES` in RAM for link discovery; if the body
+    // exceeds `MAX_PARSE_BYTES`, spill straight to disk so mislabeled huge responses never OOM.
+    let mut body_buf: Vec<u8> = Vec::with_capacity(
+        content_len
+            .map(|n| (n as usize).min(MAX_PARSE_BYTES))
+            .unwrap_or(16 * 1024),
+    );
+    let mut spilled_tmp: Option<(PathBuf, tokio::io::BufWriter<tokio::fs::File>)> = None;
+    let mut actual_size = 0u64;
+    let max_file_bytes = project.max_file_bytes;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            if let Some((tp, w)) = spilled_tmp {
+                drop(w);
+                let _ = tokio::fs::remove_file(to_windows_extended_path(&tp)).await;
+            }
+            return NodeOutcome {
+                requested_url,
+                final_url,
+                depth: task.depth,
+                external_hops: current_ext_hops,
+                is_page: is_html,
+                asset: None,
+                rewritable_disk_path: None,
+                discovered_links: Vec::new(),
+            };
+        };
+        actual_size = actual_size.saturating_add(chunk.len() as u64);
+        if spilled_tmp.is_none() && body_buf.len().saturating_add(chunk.len()) <= MAX_PARSE_BYTES {
+            body_buf.extend_from_slice(&chunk);
+            continue;
+        }
+        // Spill oversized HTML/CSS to disk (no link parsing beyond MAX_PARSE_BYTES).
+        if spilled_tmp.is_none() {
+            if let Some(max_b) = max_file_bytes
+                && actual_size > max_b
+            {
+                return NodeOutcome {
+                    requested_url,
+                    final_url,
+                    depth: task.depth,
+                    external_hops: current_ext_hops,
+                    is_page: is_html,
+                    asset: None,
+                    rewritable_disk_path: None,
+                    discovered_links: Vec::new(),
+                };
+            }
+            let Some(ref disk_path) = disk_path_opt else {
+                return NodeOutcome {
+                    requested_url,
+                    final_url,
+                    depth: task.depth,
+                    external_hops: current_ext_hops,
+                    is_page: is_html,
+                    asset: None,
+                    rewritable_disk_path: None,
+                    discovered_links: Vec::new(),
+                };
+            };
+            if let Some(parent) = disk_path.parent()
+                && tokio::fs::create_dir_all(to_windows_extended_path(parent))
+                    .await
+                    .is_err()
+            {
+                return NodeOutcome {
+                    requested_url,
+                    final_url,
+                    depth: task.depth,
+                    external_hops: current_ext_hops,
+                    is_page: is_html,
+                    asset: None,
+                    rewritable_disk_path: None,
+                    discovered_links: Vec::new(),
+                };
+            }
+            let tmp_path = PathBuf::from(format!(
+                "{}.zinggrabtmp.{}",
+                disk_path.display(),
+                uuid::Uuid::now_v7()
+            ));
+            let Ok(file) = tokio::fs::File::create(to_windows_extended_path(&tmp_path)).await
+            else {
+                return NodeOutcome {
+                    requested_url,
+                    final_url,
+                    depth: task.depth,
+                    external_hops: current_ext_hops,
+                    is_page: is_html,
+                    asset: None,
+                    rewritable_disk_path: None,
+                    discovered_links: Vec::new(),
+                };
+            };
+            let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+            if writer.write_all(&body_buf).await.is_err() {
+                drop(writer);
+                let _ = tokio::fs::remove_file(to_windows_extended_path(&tmp_path)).await;
+                return NodeOutcome {
+                    requested_url,
+                    final_url,
+                    depth: task.depth,
+                    external_hops: current_ext_hops,
+                    is_page: is_html,
+                    asset: None,
+                    rewritable_disk_path: None,
+                    discovered_links: Vec::new(),
+                };
+            }
+            body_buf = Vec::new();
+            spilled_tmp = Some((tmp_path, writer));
+        }
+        if let Some(max_b) = max_file_bytes
+            && actual_size > max_b
+        {
+            if let Some((tp, w)) = spilled_tmp.take() {
+                drop(w);
+                let _ = tokio::fs::remove_file(to_windows_extended_path(&tp)).await;
+            }
             return NodeOutcome {
                 requested_url,
                 final_url,
@@ -1984,15 +2289,31 @@ async fn fetch_and_process_node(
                 discovered_links: Vec::new(),
             };
         }
-    };
+        if let Some((ref tp, ref mut w)) = spilled_tmp
+            && w.write_all(&chunk).await.is_err()
+        {
+            let tp_rm = tp.clone();
+            drop(spilled_tmp);
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&tp_rm)).await;
+            return NodeOutcome {
+                requested_url,
+                final_url,
+                depth: task.depth,
+                external_hops: current_ext_hops,
+                is_page: is_html,
+                asset: None,
+                rewritable_disk_path: None,
+                discovered_links: Vec::new(),
+            };
+        }
+    }
 
-    let actual_size = body.len() as u64;
-    let discovered_links = if body.len() <= MAX_PARSE_BYTES {
+    let discovered_links = if spilled_tmp.is_none() && body_buf.len() <= MAX_PARSE_BYTES {
         if is_html {
-            let (text, _) = decode_bytes_preserving_pua(&body);
+            let (text, _) = decode_bytes_preserving_pua(&body_buf);
             extract_html_links(&text, &final_url)
         } else if is_css {
-            let (text, _) = decode_bytes_preserving_pua(&body);
+            let (text, _) = decode_bytes_preserving_pua(&body_buf);
             extract_css_links(&text, &final_url)
         } else {
             Vec::new()
@@ -2008,6 +2329,10 @@ async fn fetch_and_process_node(
         Some(actual_size),
     );
     if !should_save {
+        if let Some((tp, w)) = spilled_tmp {
+            drop(w);
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&tp)).await;
+        }
         return NodeOutcome {
             requested_url,
             final_url,
@@ -2020,8 +2345,11 @@ async fn fetch_and_process_node(
         };
     }
 
-    let local_rel = map_url_to_local_rel_path(start_url, &final_url, content_type.as_deref());
-    let Ok(disk_path) = join_confined_rel_path(save_root, &local_rel) else {
+    let Some(disk_path) = disk_path_opt else {
+        if let Some((tp, w)) = spilled_tmp {
+            drop(w);
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&tp)).await;
+        }
         return NodeOutcome {
             requested_url,
             final_url,
@@ -2034,11 +2362,30 @@ async fn fetch_and_process_node(
         };
     };
 
-    let dp_clone = disk_path.clone();
-    let payload = body.to_vec();
-    let write_ok = tokio::task::spawn_blocking(move || write_bytes_to_path(&dp_clone, &payload))
-        .await
-        .is_ok_and(|r| r.is_ok());
+    let write_ok = if let Some((tp, mut w)) = spilled_tmp {
+        let flushed = w.flush().await.is_ok();
+        drop(w);
+        let tp_eff = to_windows_extended_path(&tp);
+        if flushed {
+            let dst_eff = to_windows_extended_path(&disk_path);
+            let _ = tokio::fs::remove_file(&dst_eff).await;
+            if tokio::fs::rename(&tp_eff, &dst_eff).await.is_ok() {
+                true
+            } else {
+                let _ = tokio::fs::remove_file(&tp_eff).await;
+                false
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&tp_eff).await;
+            false
+        }
+    } else {
+        let dp_clone = disk_path.clone();
+        // Move owned `body_buf` directly into `spawn_blocking` with zero extra allocation.
+        tokio::task::spawn_blocking(move || write_bytes_to_path(&dp_clone, &body_buf))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    };
 
     if !write_ok {
         return NodeOutcome {

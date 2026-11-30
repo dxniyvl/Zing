@@ -216,7 +216,11 @@ pub fn should_bypass_proxy_host(
         };
 
         if let Some(suffix) = pat_host.strip_prefix("*.") {
-            if h == suffix || h.ends_with(&format!(".{suffix}")) {
+            if h == suffix
+                || (h.len() > suffix.len()
+                    && h.ends_with(suffix)
+                    && h.as_bytes()[h.len() - suffix.len() - 1] == b'.')
+            {
                 return true;
             }
         } else if let Some(suffix) = pat_host.strip_prefix('.') {
@@ -476,12 +480,11 @@ fn base_client_builder_with_redirect(
     follow_redirects: bool,
 ) -> Result<reqwest::ClientBuilder, CoreError> {
     let mut builder = Client::builder()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(60))
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(16 * 1024 * 1024)
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
@@ -605,7 +608,53 @@ pub fn build_http_client_no_redirect_with_proxy(
     build_http_client_with_proxy_and_options(proxy_cfg, &[], false)
 }
 
+fn http_client_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Client)>> {
+    static CLIENT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Client)>>,
+    > = std::sync::OnceLock::new();
+    CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn build_http_client_with_proxy_and_options(
+    proxy_cfg: Option<&ProxyConfig>,
+    extra_ca_der: &[&[u8]],
+    follow_redirects: bool,
+) -> Result<Client, CoreError> {
+    let cache_key = if extra_ca_der.is_empty() {
+        serde_json::to_string(&(follow_redirects, proxy_cfg)).ok()
+    } else {
+        None
+    };
+    let is_system_proxy = proxy_cfg.is_some_and(|c| c.kind == ProxyKind::System);
+
+    if let Some(ref key) = cache_key
+        && let Ok(guard) = http_client_cache().lock()
+        && let Some((created_at, client)) = guard.get(key)
+        && (!is_system_proxy || created_at.elapsed() <= Duration::from_secs(120))
+    {
+        return Ok(client.clone());
+    }
+
+    let built = build_http_client_with_proxy_and_options_uncached(
+        proxy_cfg,
+        extra_ca_der,
+        follow_redirects,
+    )?;
+
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = http_client_cache().lock()
+    {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, (std::time::Instant::now(), built.clone()));
+    }
+
+    Ok(built)
+}
+
+fn build_http_client_with_proxy_and_options_uncached(
     proxy_cfg: Option<&ProxyConfig>,
     extra_ca_der: &[&[u8]],
     follow_redirects: bool,

@@ -20,6 +20,7 @@ use crate::{AppState, clipboard, shell, tray};
 /// Direct in-process JSON-RPC dispatch into `zing-core`, avoiding Named Pipe loopback overhead.
 #[tauri::command]
 pub async fn rpc_call(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     method: String,
     params: Option<Value>,
@@ -38,6 +39,7 @@ pub async fn rpc_call(
     if method == "settings.update" {
         if let Some(cw) = res.get("clipboard_watcher").and_then(Value::as_bool) {
             state.clipboard_enabled.store(cw, Ordering::Relaxed);
+            state.clipboard_wake.notify_one();
             if let Ok(guard) = state.tray.lock()
                 && let Some(handles) = guard.as_ref()
             {
@@ -47,6 +49,8 @@ pub async fn rpc_call(
         if let Some(ct) = res.get("close_to_tray").and_then(Value::as_bool) {
             state.close_to_tray.store(ct, Ordering::Relaxed);
         }
+    } else if method == "telemetry.set_mode" {
+        crate::recompute_telemetry_mode(&app, &state);
     }
 
     Ok(res)
@@ -91,37 +95,66 @@ pub async fn subscribe_events(
     Ok(())
 }
 
+fn slim_tick_for_basket(mut tick: ProgressTick) -> ProgressTick {
+    if tick.overall_ratio.is_none() && !tick.items.is_empty() {
+        let mut dl_sum = 0u64;
+        let mut tot_sum = 0u64;
+        for item in &tick.items {
+            if let Some(tot) = item.total_bytes
+                && tot > 0
+            {
+                dl_sum = dl_sum.saturating_add(item.dl_bytes.min(tot));
+                tot_sum = tot_sum.saturating_add(tot);
+            }
+        }
+        if tot_sum > 0 {
+            tick.overall_ratio = Some((dl_sum as f32 / tot_sum as f32).clamp(0.0, 1.0));
+        }
+    }
+    tick.items.clear();
+    tick.inspected_segments = None;
+    tick
+}
+
 /// Subscribes a webview window to coalesced `ProgressTick` telemetry snapshots.
 /// Uses `tokio::sync::watch` latest-wins semantics so slow frames never queue or cause lag spikes.
-/// Only the `main` window may set global telemetry cadence on subscribe, preventing the hidden
-/// `basket` webview from downgrading active main-window telemetry to `basket_4hz`.
+/// The `basket` window receives a slimmed 4 Hz projection (`items` and 32-segment arrays stripped).
 #[tauri::command]
 pub async fn subscribe_telemetry(
+    app: AppHandle,
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     mode: Option<TelemetryMode>,
     on_tick: Channel<ProgressTick>,
 ) -> Result<(), String> {
-    if window.label() == "main"
-        && let Some(m) = mode
-    {
-        state.engine.set_telemetry_mode(m);
+    let label = window.label().to_string();
+    let is_basket = label == "basket";
+    if !is_basket && mode.is_some() {
+        crate::recompute_telemetry_mode(&app, &state);
     }
 
     let mut rx = state.engine.subscribe_progress();
     let sub_tok = state.shutdown.child_token();
     if let Ok(mut subs) = state.telemetry_subs.lock()
-        && let Some(prev) = subs.insert(window.label().to_string(), sub_tok.clone())
+        && let Some(prev) = subs.insert(label, sub_tok.clone())
     {
         prev.cancel();
     }
 
     // Send latest tick immediately if available.
     if let Some(initial) = rx.borrow().clone() {
-        let _ = on_tick.send(initial);
+        let payload = if is_basket {
+            slim_tick_for_basket(initial)
+        } else {
+            initial
+        };
+        let _ = on_tick.send(payload);
     }
 
     tauri::async_runtime::spawn(async move {
+        let mut last_basket_send = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(300))
+            .unwrap_or_else(std::time::Instant::now);
         loop {
             tokio::select! {
                 _ = sub_tok.cancelled() => break,
@@ -129,11 +162,27 @@ pub async fn subscribe_telemetry(
                     if changed.is_err() {
                         break;
                     }
+                    if is_basket {
+                        if !window.is_visible().unwrap_or(false) {
+                            let _ = rx.borrow_and_update();
+                            continue;
+                        }
+                        if last_basket_send.elapsed() < std::time::Duration::from_millis(250) {
+                            let _ = rx.borrow_and_update();
+                            continue;
+                        }
+                    }
                     let latest = rx.borrow_and_update().clone();
-                    if let Some(tick) = latest
-                        && on_tick.send(tick).is_err()
-                    {
-                        break;
+                    if let Some(tick) = latest {
+                        let payload = if is_basket {
+                            last_basket_send = std::time::Instant::now();
+                            slim_tick_for_basket(tick)
+                        } else {
+                            tick
+                        };
+                        if on_tick.send(payload).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -144,62 +193,57 @@ pub async fn subscribe_telemetry(
 }
 
 /// Applies theme (`dark` | `light` | `system`) and native DWM backdrop (`auto` | `mica` | `acrylic` | `solid`)
-/// atomically across both the `main` window and the floating `basket` window.
+/// atomically across both the `main` window and the floating `basket` window (if open).
 #[tauri::command]
 pub fn apply_appearance(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     theme: String,
     backdrop_mode: String,
 ) -> Result<AppearanceState, String> {
+    if let Ok(mut guard) = state.last_appearance.lock() {
+        *guard = (theme.clone(), backdrop_mode.clone());
+    }
+    let env = dwm::OsVisualEnv::query();
     let mut resolved = AppearanceState {
-        effective_theme: dwm::resolve_effective_theme(&theme, dwm::is_system_dark_mode())
-            .to_string(),
-        effective_backdrop: dwm::resolve_effective_backdrop(
+        effective_theme: dwm::resolve_effective_theme(&theme, env.system_dark).to_string(),
+        effective_backdrop: dwm::resolve_effective_backdrop_with_power(
             &backdrop_mode,
-            dwm::detect_windows_build(),
-            dwm::is_transparency_enabled(),
+            env.windows_build,
+            env.transparency_enabled,
+            env.battery_saver,
             false,
         )
         .to_string(),
-        windows_build: dwm::detect_windows_build(),
+        windows_build: env.windows_build,
     };
 
     if let Some(main_win) = app.get_webview_window("main") {
-        resolved = dwm::apply_window_material(&main_win, &theme, &backdrop_mode, false);
+        resolved =
+            dwm::apply_window_material_with_env(&main_win, &theme, &backdrop_mode, false, env);
     }
     if let Some(basket_win) = app.get_webview_window("basket") {
-        let _ = dwm::apply_window_material(&basket_win, &theme, &backdrop_mode, true);
+        let _ =
+            dwm::apply_window_material_with_env(&basket_win, &theme, &backdrop_mode, true, env);
+        let _ = app.emit_to("basket", "zing://appearance-changed", &resolved);
     }
 
-    let _ = app.emit("zing://appearance-changed", &resolved);
     Ok(resolved)
 }
 
-/// Shows or hides the always-on-top Floating Drop Basket window, clamping to visible monitor bounds.
+/// Shows (lazily creating) or hides (destroying to reclaim WebView2 RAM) the Floating Drop Basket.
 #[tauri::command]
 pub fn set_basket_visible(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     visible: bool,
 ) -> Result<bool, String> {
-    if let Some(basket) = app.get_webview_window("basket") {
-        if visible {
-            dwm::configure_drop_basket_window(&basket);
-            dwm::ensure_basket_in_bounds(&basket);
-            basket.show().map_err(|e| e.to_string())?;
-        } else {
-            basket.hide().map_err(|e| e.to_string())?;
-        }
-        if let Ok(guard) = state.tray.lock()
-            && let Some(handles) = guard.as_ref()
-        {
-            let _ = handles.basket_item.set_checked(visible);
-        }
-        let _ = app.emit("zing://basket-visibility", visible);
-        Ok(visible)
+    if visible {
+        crate::show_or_create_basket(&app, &state)?;
     } else {
-        Err("basket window not initialized".to_string())
+        crate::destroy_basket(&app, &state);
     }
+    Ok(visible)
 }
 
 /// Returns whether the Floating Drop Basket window is currently visible.
@@ -215,7 +259,7 @@ pub fn is_basket_visible(app: AppHandle) -> bool {
 pub fn open_main_window(app: AppHandle, action: Option<String>) -> Result<(), String> {
     tray::restore_main_window(&app);
     if let Some(act) = action {
-        let _ = app.emit("zing://ui-action", act);
+        let _ = app.emit_to("main", "zing://ui-action", act);
     }
     Ok(())
 }
@@ -223,7 +267,7 @@ pub fn open_main_window(app: AppHandle, action: Option<String>) -> Result<(), St
 /// Extracts URLs from text/files dropped onto the Drop Basket or Main Window and forwards
 /// them to the Main Window's Add Download / Batch flow.
 #[tauri::command]
-pub fn dispatch_dropped_payload(
+pub async fn dispatch_dropped_payload(
     app: AppHandle,
     raw_text: Option<String>,
     file_paths: Option<Vec<String>>,
@@ -241,7 +285,7 @@ pub fn dispatch_dropped_payload(
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
             if matches!(ext.as_str(), "txt" | "ef2" | "url")
-                && let Ok(content) = std::fs::read_to_string(&path)
+                && let Ok(content) = tokio::fs::read_to_string(&path).await
             {
                 if ext == "ef2" {
                     if let Ok(entries) = zing_core::batch::import_ef2(&content) {
@@ -256,7 +300,7 @@ pub fn dispatch_dropped_payload(
 
     if !urls.is_empty() {
         tray::restore_main_window(&app);
-        let _ = app.emit("zing://dropped-urls", &urls);
+        let _ = app.emit_to("main", "zing://dropped-urls", &urls);
     }
     Ok(urls)
 }
@@ -281,12 +325,13 @@ pub fn set_clipboard_watcher(
     enabled: bool,
 ) -> bool {
     state.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    state.clipboard_wake.notify_one();
     if let Ok(guard) = state.tray.lock()
         && let Some(handles) = guard.as_ref()
     {
         let _ = handles.clipboard_item.set_checked(enabled);
     }
-    let _ = app.emit("zing://clipboard-watcher-changed", enabled);
+    let _ = app.emit_to("main", "zing://clipboard-watcher-changed", enabled);
     enabled
 }
 
@@ -305,51 +350,67 @@ pub fn update_tray_tooltip(app: AppHandle, tooltip: String) {
 
 /// Reads a UTF-8 text file (`.txt` / `.ef2`) chosen by the user for batch import.
 #[tauri::command]
-pub fn read_text_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("failed to read '{path}': {e}"))
 }
 
 /// Writes a UTF-8 text file (`.txt` / `.ef2`) chosen by the user for batch export.
 #[tauri::command]
-pub fn write_text_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("failed to write '{path}': {e}"))
+pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| format!("failed to write '{path}': {e}"))
 }
 
 /// Inspects Windows Registry & manifest status for Chrome, Edge, Brave, and Firefox.
 #[tauri::command]
-pub fn get_browser_integration_status() -> BrowserIntegrationStatus {
-    let manifest_dir = shell::resolve_data_dir().join("native-messaging");
-    let host_bin = discover_nmh_binary_path();
-    inspect_browser_integration(&manifest_dir, &host_bin, true)
+pub async fn get_browser_integration_status() -> Result<BrowserIntegrationStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        let manifest_dir = shell::resolve_data_dir().join("native-messaging");
+        let host_bin = discover_nmh_binary_path();
+        inspect_browser_integration(&manifest_dir, &host_bin, true)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Installs Native Messaging Host manifests and `HKCU` Registry keys for Chromium & Firefox.
 #[tauri::command]
-pub fn install_browser_integration(
+pub async fn install_browser_integration(
     chromium_extension_ids: Option<Vec<String>>,
     browsers: Option<Vec<BrowserTarget>>,
 ) -> Result<BrowserIntegrationStatus, String> {
-    let manifest_dir = shell::resolve_data_dir().join("native-messaging");
-    let host_bin = discover_nmh_binary_path();
-    let mut opts = NmhInstallOptions::default_for_host(host_bin, manifest_dir);
-    if let Some(ids) = chromium_extension_ids {
-        opts.chromium_extension_ids = ids;
-    }
-    if let Some(list) = browsers
-        && !list.is_empty()
-    {
-        opts.browsers = list;
-    }
-    install_native_messaging_hosts(&opts).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        let manifest_dir = shell::resolve_data_dir().join("native-messaging");
+        let host_bin = discover_nmh_binary_path();
+        let mut opts = NmhInstallOptions::default_for_host(host_bin, manifest_dir);
+        if let Some(ids) = chromium_extension_ids {
+            opts.chromium_extension_ids = ids;
+        }
+        if let Some(list) = browsers
+            && !list.is_empty()
+        {
+            opts.browsers = list;
+        }
+        install_native_messaging_hosts(&opts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Removes Native Messaging Host `HKCU` Registry keys and manifest files.
 #[tauri::command]
-pub fn uninstall_browser_integration() -> Result<BrowserIntegrationStatus, String> {
-    let manifest_dir = shell::resolve_data_dir().join("native-messaging");
-    let host_bin = discover_nmh_binary_path();
-    let opts = NmhInstallOptions::default_for_host(host_bin, manifest_dir);
-    uninstall_native_messaging_hosts(&opts).map_err(|e| e.to_string())
+pub async fn uninstall_browser_integration() -> Result<BrowserIntegrationStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        let manifest_dir = shell::resolve_data_dir().join("native-messaging");
+        let host_bin = discover_nmh_binary_path();
+        let opts = NmhInstallOptions::default_for_host(host_bin, manifest_dir);
+        uninstall_native_messaging_hosts(&opts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Opens an `http://` or `https://` URL in the user's default browser (e.g. `source_page_url`

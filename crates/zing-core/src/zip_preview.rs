@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{NaiveDate, TimeZone, Utc};
@@ -35,6 +36,10 @@ const ZIP64_EOCD_MIN_LEN: usize = 56;
 /// Max tail window covering a max-length 65,535-byte comment, 22-byte EOCD, AND the preceding
 /// 20-byte ZIP64 EOCD Locator.
 const MAX_EOCD_TAIL: u64 = (EOCD_MIN_LEN + ZIP64_LOCATOR_LEN + 65_535) as u64;
+/// Hard safety cap on a remote ZIP Central Directory buffer (64 MiB).
+const MAX_REMOTE_CD_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard safety cap on entries parsed from a remote ZIP Central Directory.
+const MAX_REMOTE_ZIP_ENTRIES: usize = 250_000;
 const DECOMPRESS_BUF_BYTES: usize = 64 * 1024;
 
 /// Validates a ZIP entry path against Zip-Slip traversal (`..`), drive prefixes (`C:`),
@@ -240,12 +245,12 @@ pub async fn zip_preview(
             ));
         }
 
-        let z64_buf: Vec<u8> = if let Some(rel_u64) = z64_eocd_offset.checked_sub(tail_start)
+        let z64_buf: Cow<'_, [u8]> = if let Some(rel_u64) = z64_eocd_offset.checked_sub(tail_start)
             && let Ok(rel) = usize::try_from(rel_u64)
             && let Some(rel_end) = rel.checked_add(ZIP64_EOCD_MIN_LEN)
             && rel_end <= tail.len()
         {
-            tail[rel..rel_end].to_vec()
+            Cow::Borrowed(&tail[rel..rel_end])
         } else {
             let z64_end_incl = z64_eocd_end_excl
                 .checked_sub(1)
@@ -263,7 +268,7 @@ pub async fn zip_preview(
             )
             .await?;
             bytes_fetched = bytes_fetched.saturating_add(fetched.len() as u64);
-            fetched
+            Cow::Owned(fetched)
         };
 
         if z64_buf.len() < ZIP64_EOCD_MIN_LEN || read_u32_le(&z64_buf, 0)? != ZIP64_EOCD_SIG {
@@ -280,6 +285,12 @@ pub async fn zip_preview(
         ));
     }
 
+    if cd_size > MAX_REMOTE_CD_BYTES {
+        return Err(CoreError::ZipPreview(format!(
+            "Central Directory size ({cd_size} bytes) exceeds {} MiB safety limit",
+            MAX_REMOTE_CD_BYTES / (1024 * 1024)
+        )));
+    }
     let cd_end_excl = cd_offset
         .checked_add(cd_size)
         .ok_or_else(|| CoreError::ZipPreview("Central Directory offset/size overflow".to_string()))?;
@@ -289,16 +300,16 @@ pub async fn zip_preview(
         ));
     }
 
-    // 3. Fetch ONLY the Central Directory bytes (reuse already-fetched tail slice if it fits!).
-    let cd_bytes: Vec<u8> = if cd_size == 0 {
-        Vec::new()
+    // 3. Fetch ONLY the Central Directory bytes (borrow already-fetched tail slice when it fits!).
+    let cd_bytes: Cow<'_, [u8]> = if cd_size == 0 {
+        Cow::Borrowed(&[])
     } else if let Some(rel_u64) = cd_offset.checked_sub(tail_start)
         && let Ok(rel) = usize::try_from(rel_u64)
         && let Ok(cd_size_usize) = usize::try_from(cd_size)
         && let Some(rel_end) = rel.checked_add(cd_size_usize)
         && rel_end <= tail.len()
     {
-        tail[rel..rel_end].to_vec()
+        Cow::Borrowed(&tail[rel..rel_end])
     } else {
         let cd_end_incl = cd_end_excl
             .checked_sub(1)
@@ -316,7 +327,7 @@ pub async fn zip_preview(
         )
         .await?;
         bytes_fetched = bytes_fetched.saturating_add(fetched.len() as u64);
-        fetched
+        Cow::Owned(fetched)
     };
 
     let entries = parse_central_directory(&cd_bytes, expected_entries, total_size)?;
@@ -439,60 +450,76 @@ pub async fn extract_zip_entry(
         ));
     }
 
-    // 2. Fetch ONLY this entry's compressed payload (validated 206 Partial Content).
-    let compressed = if entry.compressed_size == 0 {
-        Vec::new()
-    } else {
-        let data_end_incl = data_end_excl
-            .checked_sub(1)
-            .ok_or_else(|| CoreError::ZipPreview("ZIP payload range underflow".to_string()))?;
-        let (buf, _) = fetch_range(
-            client,
-            &url,
-            headers,
-            cookies,
-            proxy,
-            vault,
-            data_offset,
-            data_end_incl,
-            lfh_cr.total,
-        )
-        .await?;
-        buf
-    };
+    // Validate compression method up-front before streaming payload bytes over the network.
+    if entry.compression_method != 0 && entry.compression_method != 8 {
+        return Err(CoreError::ZipPreview(format!(
+            "unsupported ZIP compression method {} for '{}'",
+            entry.compression_method, entry.name
+        )));
+    }
+    if entry.compression_method == 0 && entry.compressed_size != entry.uncompressed_size {
+        return Err(CoreError::ZipPreview(format!(
+            "stored ZIP entry size mismatch: declared {}, got {}",
+            entry.uncompressed_size, entry.compressed_size
+        )));
+    }
 
-    // 3. Stream decompression directly to `.zingpart` on disk with strict `uncompressed_size` cap
-    //    and incremental CRC-32 hashing (prevents ZIP-bomb OOM).
+    // 2. Stream ONLY this entry's compressed payload (validated 206 Partial Content) directly
+    //    into a `spawn_blocking` streaming decoder + `BufWriter` + incremental CRC-32 hasher
+    //    (constant ~512 KiB RAM even for multi-GB ZIP64 entries; prevents ZIP-bomb OOM).
     if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
     let part_path = part_path_for(dest_path);
 
-    let extract_res = (|| -> Result<(u64, u32), CoreError> {
-        let mut out_file = OpenOptions::new()
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+    let part_path_c = part_path.clone();
+    let method = entry.compression_method;
+    let max_bytes = entry.uncompressed_size;
+    let expected_compressed = entry.compressed_size;
+
+    let decode_handle = tokio::task::spawn_blocking(move || -> Result<(u64, u32), CoreError> {
+        let out_file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&part_path)?;
+            .open(&part_path_c)?;
+        let mut writer = BufWriter::with_capacity(DECOMPRESS_BUF_BYTES, out_file);
         let mut hasher = crc32fast::Hasher::new();
+        let mut chan_reader = ChannelReader::new(rx);
 
-        match entry.compression_method {
+        match method {
             0 => {
-                if compressed.len() as u64 != entry.uncompressed_size {
+                let mut buf = vec![0u8; DECOMPRESS_BUF_BYTES];
+                let mut total_written = 0u64;
+                loop {
+                    let n = chan_reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let next_total = total_written.checked_add(n as u64).ok_or_else(|| {
+                        CoreError::ZipPreview("stored entry size overflow".to_string())
+                    })?;
+                    if next_total > max_bytes {
+                        return Err(CoreError::ZipPreview(format!(
+                            "stored ZIP entry size mismatch: declared {max_bytes}, exceeded"
+                        )));
+                    }
+                    hasher.update(&buf[..n]);
+                    writer.write_all(&buf[..n])?;
+                    total_written = next_total;
+                }
+                if total_written != max_bytes {
                     return Err(CoreError::ZipPreview(format!(
-                        "stored ZIP entry size mismatch: declared {}, got {}",
-                        entry.uncompressed_size,
-                        compressed.len()
+                        "stored ZIP entry size mismatch: declared {max_bytes}, got {total_written}"
                     )));
                 }
-                hasher.update(&compressed);
-                out_file.write_all(&compressed)?;
-                out_file.sync_data()?;
-                Ok((compressed.len() as u64, hasher.finalize()))
+                writer.flush()?;
+                writer.into_inner().map_err(|e| e.into_error())?.sync_data()?;
+                Ok((total_written, hasher.finalize()))
             }
             8 => {
-                let decoder = DeflateDecoder::new(compressed.as_slice());
-                let max_bytes = entry.uncompressed_size;
+                let decoder = DeflateDecoder::new(chan_reader);
                 // Read at most `max_bytes + 1` so we detect if the stream tries to emit even 1
                 // byte past `entry.uncompressed_size` without decompressing an unbounded bomb.
                 let mut limited = decoder.take(max_bytes.saturating_add(1));
@@ -515,7 +542,7 @@ pub async fn extract_zip_entry(
                         )));
                     }
                     hasher.update(&buf[..n]);
-                    out_file.write_all(&buf[..n])?;
+                    writer.write_all(&buf[..n])?;
                     total_written = next_total;
                 }
 
@@ -524,39 +551,161 @@ pub async fn extract_zip_entry(
                         "deflated ZIP entry size mismatch: declared {max_bytes}, got {total_written}"
                     )));
                 }
-                out_file.sync_data()?;
+                writer.flush()?;
+                writer.into_inner().map_err(|e| e.into_error())?.sync_data()?;
                 Ok((total_written, hasher.finalize()))
             }
             other => Err(CoreError::ZipPreview(format!(
-                "unsupported ZIP compression method {other} for '{}'",
-                entry.name
+                "unsupported ZIP compression method {other}"
             ))),
         }
-    })();
+    });
 
-    let (written_bytes, actual_crc) = match extract_res {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(err);
+    let stream_res: Result<(), CoreError> = if expected_compressed == 0 {
+        drop(tx);
+        Ok(())
+    } else {
+        let data_end_incl = data_end_excl
+            .checked_sub(1)
+            .ok_or_else(|| CoreError::ZipPreview("ZIP payload range underflow".to_string()))?;
+        let open_res = open_range_stream(
+            client,
+            &url,
+            headers,
+            cookies,
+            proxy,
+            vault,
+            data_offset,
+            data_end_incl,
+            lfh_cr.total,
+        )
+        .await;
+        match open_res {
+            Err(e) => {
+                drop(tx);
+                Err(e)
+            }
+            Ok((resp, _, expected_len)) => {
+                let mut stream = resp.bytes_stream();
+                let mut received = 0u64;
+                let mut err: Option<CoreError> = None;
+                let mut decoder_closed_early = false;
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = match chunk_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            err = Some(CoreError::Network(sanitize_error_text(&e.to_string())));
+                            break;
+                        }
+                    };
+                    let Some(new_len) = received.checked_add(chunk.len() as u64) else {
+                        err = Some(CoreError::ZipPreview(
+                            "range response length overflow".to_string(),
+                        ));
+                        break;
+                    };
+                    if new_len > expected_len {
+                        err = Some(CoreError::ZipPreview(format!(
+                            "range response exceeded requested length ({expected_len} bytes)"
+                        )));
+                        break;
+                    }
+                    received = new_len;
+                    if tx.send(chunk).await.is_err() {
+                        // Decoder terminated early (e.g. ZIP bomb guard or corrupt deflate stream).
+                        decoder_closed_early = true;
+                        break;
+                    }
+                }
+                drop(tx);
+                if let Some(e) = err {
+                    Err(e)
+                } else if !decoder_closed_early && received != expected_len {
+                    Err(CoreError::ZipPreview(format!(
+                        "truncated range response: expected {expected_len} bytes, got {received}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
         }
+    };
+
+    let decode_res = decode_handle
+        .await
+        .map_err(|e| CoreError::Internal(format!("ZIP extract task panicked: {e}")))?;
+
+    let (written_bytes, actual_crc) = match (decode_res, stream_res) {
+        // Surface decoder errors (e.g. ZIP bomb guard) first when decoder aborted early.
+        (Err(dec_err), _) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(dec_err);
+        }
+        (Ok(_), Err(st_err)) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(st_err);
+        }
+        (Ok(res), Ok(())) => res,
     };
 
     // 4. Verify CRC-32 integrity before exposing destination path.
     if actual_crc != entry.crc32 {
-        let _ = std::fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(CoreError::ChecksumMismatch {
             expected: format!("{:08x}", entry.crc32),
             actual: format!("{actual_crc:08x}"),
         });
     }
 
-    finalize_part_file(&part_path, dest_path)?;
+    let part_c = part_path.clone();
+    let dest_c = dest_path.to_path_buf();
+    tokio::task::spawn_blocking(move || finalize_part_file(&part_c, &dest_c))
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))??;
     Ok(written_bytes)
 }
 
+/// Blocking `std::io::Read` adapter fed by a bounded Tokio `mpsc::Receiver<bytes::Bytes>`.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    cur: bytes::Bytes,
+    offset: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<bytes::Bytes>) -> Self {
+        Self {
+            rx,
+            cur: bytes::Bytes::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.offset >= self.cur.len() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
+                    self.cur = chunk;
+                    self.offset = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let avail = &self.cur[self.offset..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn fetch_range(
+async fn open_range_stream(
     client: &Client,
     url: &Url,
     custom_headers: &HashMap<String, String>,
@@ -566,7 +715,7 @@ async fn fetch_range(
     start: u64,
     end_inclusive: u64,
     expected_total: Option<u64>,
-) -> Result<(Vec<u8>, ParsedContentRange), CoreError> {
+) -> Result<(reqwest::Response, ParsedContentRange, u64), CoreError> {
     if start > end_inclusive {
         return Err(CoreError::ZipPreview(format!(
             "invalid ZIP byte range {start}-{end_inclusive}"
@@ -624,6 +773,34 @@ async fn fetch_range(
             "remote archive size changed during ZIP preview (expected {exp_t}, got {act_t})"
         )));
     }
+
+    Ok((resp, cr, expected_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_range(
+    client: &Client,
+    url: &Url,
+    custom_headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    start: u64,
+    end_inclusive: u64,
+    expected_total: Option<u64>,
+) -> Result<(Vec<u8>, ParsedContentRange), CoreError> {
+    let (resp, cr, expected_len) = open_range_stream(
+        client,
+        url,
+        custom_headers,
+        cookies,
+        proxy,
+        vault,
+        start,
+        end_inclusive,
+        expected_total,
+    )
+    .await?;
 
     // Stream chunks up to `expected_len` so a misbehaving server cannot force OOM.
     let expected_usize = usize::try_from(expected_len)
@@ -685,6 +862,11 @@ fn parse_central_directory(
     while let Some(header_end) = pos.checked_add(46)
         && header_end <= cd.len()
     {
+        if idx >= MAX_REMOTE_ZIP_ENTRIES {
+            return Err(CoreError::ZipPreview(format!(
+                "Central Directory exceeds maximum allowed {MAX_REMOTE_ZIP_ENTRIES} entries"
+            )));
+        }
         if read_u32_le(cd, pos)? != CD_ENTRY_SIG {
             return Err(CoreError::ZipPreview(format!(
                 "corrupt Central Directory signature at offset {pos}"

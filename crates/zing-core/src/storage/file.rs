@@ -226,12 +226,20 @@ fn finalize_part_file_windows(part_path: &Path, final_path: &Path) -> std::io::R
             let temp_path = parent.join(format!("{base}.zingtmp.{}", uuid::Uuid::now_v7()));
 
             let copy_res = (|| -> std::io::Result<()> {
+                use std::io::Write;
                 let mut src = File::open(part_path)?;
                 let mut dst = OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&temp_path)?;
-                std::io::copy(&mut src, &mut dst)?;
+                let mut buf = vec![0u8; 512 * 1024];
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                }
                 dst.sync_data()?;
                 Ok(())
             })();

@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "dgSpecHash": "Mly6f8iTPJo=",
+  "success": true,
+  "projectFilePath": "F:\\Zing\\apps\\desktop-winui\\Zing.Desktop.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.graphics.win2d\\1.3.2\\microsoft.graphics.win2d.1.3.2.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.web.webview2\\1.0.2651.64\\microsoft.web.webview2.1.0.2651.64.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.windows.sdk.buildtools\\10.0.22621.3233\\microsoft.windows.sdk.buildtools.10.0.22621.3233.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.windowsappsdk\\1.6.250205002\\microsoft.windowsappsdk.1.6.250205002.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.netcore.app.runtime.win-x64\\8.0.34\\microsoft.netcore.app.runtime.win-x64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.netcore.app.runtime.win-arm64\\8.0.34\\microsoft.netcore.app.runtime.win-arm64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.windowsdesktop.app.runtime.win-x64\\8.0.34\\microsoft.windowsdesktop.app.runtime.win-x64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.windowsdesktop.app.runtime.win-arm64\\8.0.34\\microsoft.windowsdesktop.app.runtime.win-arm64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.aspnetcore.app.runtime.win-x64\\8.0.34\\microsoft.aspnetcore.app.runtime.win-x64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.aspnetcore.app.runtime.win-arm64\\8.0.34\\microsoft.aspnetcore.app.runtime.win-arm64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.netcore.app.crossgen2.win-x64\\8.0.34\\microsoft.netcore.app.crossgen2.win-x64.8.0.34.nupkg.sha512",
+    "C:\\Users\\daniy\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.22621.56\\microsoft.windows.sdk.net.ref.10.0.22621.56.nupkg.sha512"
+  ],
+  "logs": []
+}

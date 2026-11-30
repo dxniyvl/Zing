@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { enable as enableAutostart, disable as disableAutostart } from "@tauri-apps/plugin-autostart";
@@ -21,7 +21,6 @@ import type {
   ToolsInstallProgressEvent,
 } from "@zing/protocol";
 import { applyAccentToDocument, DEFAULT_ACCENT_HEX } from "./lib/accent";
-import { formatSpeed } from "./lib/format";
 import {
   api,
   isTauriRuntime,
@@ -42,20 +41,39 @@ import {
   type ToolbarButtonId,
 } from "./components/Toolbar";
 import { DownloadTable, type SortColumn, type SortDir } from "./components/DownloadTable";
-import { InspectorDrawer } from "./components/InspectorDrawer";
-import { AddDownloadModal } from "./components/AddDownloadModal";
-import { ZipPreviewModal } from "./components/ZipPreviewModal";
-import { RefreshAddressModal } from "./components/RefreshAddressModal";
-import { BatchModal } from "./components/BatchModal";
-import { SchedulerModal } from "./components/SchedulerModal";
-import { SettingsModal } from "./components/SettingsModal";
-import { GrabberWizardModal } from "./components/GrabberWizardModal";
-import { GrabberProjectsView } from "./components/GrabberProjectsView";
 import {
   DownloadCompleteToast,
   MissingToolsBanner,
   PostActionBanner,
 } from "./components/Overlays";
+
+const InspectorDrawer = React.lazy(() =>
+  import("./components/InspectorDrawer").then((m) => ({ default: m.InspectorDrawer }))
+);
+const AddDownloadModal = React.lazy(() =>
+  import("./components/AddDownloadModal").then((m) => ({ default: m.AddDownloadModal }))
+);
+const ZipPreviewModal = React.lazy(() =>
+  import("./components/ZipPreviewModal").then((m) => ({ default: m.ZipPreviewModal }))
+);
+const RefreshAddressModal = React.lazy(() =>
+  import("./components/RefreshAddressModal").then((m) => ({ default: m.RefreshAddressModal }))
+);
+const BatchModal = React.lazy(() =>
+  import("./components/BatchModal").then((m) => ({ default: m.BatchModal }))
+);
+const SchedulerModal = React.lazy(() =>
+  import("./components/SchedulerModal").then((m) => ({ default: m.SchedulerModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const GrabberWizardModal = React.lazy(() =>
+  import("./components/GrabberWizardModal").then((m) => ({ default: m.GrabberWizardModal }))
+);
+const GrabberProjectsView = React.lazy(() =>
+  import("./components/GrabberProjectsView").then((m) => ({ default: m.GrabberProjectsView }))
+);
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
@@ -402,17 +420,6 @@ export const App: React.FC = () => {
 
     boot();
 
-    // Update tray tooltip at low 1 Hz cadence when active
-    const tooltipTimer = window.setInterval(() => {
-      if (!isTauriRuntime()) return;
-      const g = telemetryStore.getGlobal();
-      const label =
-        g.activeCount > 0
-          ? `Zing — ${g.activeCount} active (${formatSpeed(g.displayGlobalBps)})`
-          : "Zing — Idle";
-      api.updateTrayTooltip(label).catch(() => {});
-    }, 1000);
-
     // Track OS dark/light theme switches live when in "system" mode
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onMqChange = () => {
@@ -424,7 +431,6 @@ export const App: React.FC = () => {
 
     return () => {
       cancelled = true;
-      window.clearInterval(tooltipTimer);
       mq.removeEventListener("change", onMqChange);
       for (const u of unlisteners) u();
     };
@@ -441,6 +447,8 @@ export const App: React.FC = () => {
         patch.accent_hex !== undefined ||
         patch.reduced_motion !== undefined ||
         patch.locale !== undefined;
+      const nativeBackdropChanged =
+        patch.theme !== undefined || patch.backdrop_mode !== undefined;
 
       if (isTauriRuntime()) {
         try {
@@ -448,7 +456,7 @@ export const App: React.FC = () => {
           setSettings(persisted);
 
           if (visualChanged) {
-            await syncVisualTokens(persisted, true);
+            await syncVisualTokens(persisted, nativeBackdropChanged);
           }
 
           if (patch.show_drop_basket !== undefined) {
@@ -467,7 +475,7 @@ export const App: React.FC = () => {
           console.error("Failed to save settings:", err);
           setSettings(prev);
           if (visualChanged) {
-            await syncVisualTokens(prev, true);
+            await syncVisualTokens(prev, nativeBackdropChanged);
           }
           throw err;
         }
@@ -475,11 +483,25 @@ export const App: React.FC = () => {
 
       setSettings(merged);
       if (visualChanged) {
-        await syncVisualTokens(merged, true);
+        await syncVisualTokens(merged, nativeBackdropChanged);
       }
     },
     [syncVisualTokens]
   );
+
+  // Sync inspected download ID cleanly with engine telemetry (avoids AnimatePresence unmount race)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    api
+      .setTelemetryMode(inspectedId ? "interactive_60hz" : "balanced_30hz", inspectedId)
+      .catch(() => {});
+  }, [inspectedId]);
+
+  const handleToggleInspect = useCallback((id: string) => {
+    setInspectedId((prev) => (prev === id ? null : id));
+  }, []);
+
+  const deferredSearch = useDeferredValue(search);
 
   // Filtered + sorted download items
   const counts = useMemo(() => {
@@ -504,7 +526,7 @@ export const App: React.FC = () => {
   }, [downloads]);
 
   const filteredDownloads = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = downloads.filter((d) => {
       if (sidebarFilter.kind === "view") {
         if (sidebarFilter.value === "unfinished" && d.state === "completed") return false;
@@ -543,7 +565,7 @@ export const App: React.FC = () => {
       }
     });
     return list;
-  }, [downloads, sidebarFilter, statusFilter, search, sortCol, sortDir]);
+  }, [downloads, sidebarFilter, statusFilter, deferredSearch, sortCol, sortDir]);
 
   const handleOpenAddModal = useCallback(async (prefill?: string) => {
     if (prefill !== undefined) {
@@ -841,6 +863,7 @@ export const App: React.FC = () => {
             />
 
             {sidebarFilter.kind === "grabber" ? (
+              <Suspense fallback={null}>
               <GrabberProjectsView
                 projects={grabberProjects}
                 syncItems={syncItems}
@@ -889,6 +912,7 @@ export const App: React.FC = () => {
                 }}
                 onOpenBatch={() => setShowBatch(true)}
               />
+              </Suspense>
             ) : (
               <DownloadTable
                 items={filteredDownloads}
@@ -907,7 +931,7 @@ export const App: React.FC = () => {
                   }
                 }}
                 onSelectionChange={setSelectedIds}
-                onInspect={(id) => setInspectedId((prev) => (prev === id ? null : id))}
+                onInspect={handleToggleInspect}
                 onResume={handleResumeDownloads}
                 onPause={handlePauseDownloads}
                 onRetry={handleRetryDownloads}
@@ -956,35 +980,38 @@ export const App: React.FC = () => {
               />
             )}
 
-            <AnimatePresence>
-              {inspectedItem && (
-                <InspectorDrawer
-                  key={inspectedItem.id}
-                  item={inspectedItem}
-                  queue={queues.find((q) => q.id === inspectedItem.queue_id)}
-                  reducedMotion={settings.reduced_motion}
-                  onClose={() => setInspectedId(null)}
-                  onPause={() => api.pauseDownloads([inspectedItem.id]).catch(() => {})}
-                  onResume={() => api.resumeDownloads([inspectedItem.id], true).catch(() => {})}
-                  onOpenFile={() =>
-                    api.openDownloadedFile(fullFilePath(inspectedItem)).catch(() => {})
-                  }
-                  onOpenFolder={() =>
-                    api.revealInExplorer(fullFilePath(inspectedItem)).catch(() => {})
-                  }
-                  onUpdateQueuePostAction={async (q, action) => {
-                    await api.upsertQueue({ ...q, post_action: action }).catch(() => {});
-                    const updated = await api.listQueues().catch(() => null);
-                    if (updated) setQueues(updated.queues);
-                  }}
-                />
-              )}
-            </AnimatePresence>
+            <Suspense fallback={null}>
+              <AnimatePresence>
+                {inspectedItem && (
+                  <InspectorDrawer
+                    key={inspectedItem.id}
+                    item={inspectedItem}
+                    queue={queues.find((q) => q.id === inspectedItem.queue_id)}
+                    reducedMotion={settings.reduced_motion}
+                    onClose={() => setInspectedId(null)}
+                    onPause={() => api.pauseDownloads([inspectedItem.id]).catch(() => {})}
+                    onResume={() => api.resumeDownloads([inspectedItem.id], true).catch(() => {})}
+                    onOpenFile={() =>
+                      api.openDownloadedFile(fullFilePath(inspectedItem)).catch(() => {})
+                    }
+                    onOpenFolder={() =>
+                      api.revealInExplorer(fullFilePath(inspectedItem)).catch(() => {})
+                    }
+                    onUpdateQueuePostAction={async (q, action) => {
+                      await api.upsertQueue({ ...q, post_action: action }).catch(() => {});
+                      const updated = await api.listQueues().catch(() => null);
+                      if (updated) setQueues(updated.queues);
+                    }}
+                  />
+                )}
+              </AnimatePresence>
+            </Suspense>
           </main>
         </div>
 
         {/* Modals */}
-        <AnimatePresence>
+        <Suspense fallback={null}>
+          <AnimatePresence>
           {addModalUrl !== null && (
             <AddDownloadModal
               key="add-download-modal"
@@ -1102,7 +1129,14 @@ export const App: React.FC = () => {
               onClose={() => setShowSettings(false)}
               onUpdateSettings={async (patch) => {
                 await handleUpdateSettings(patch);
-                await handleRefreshToolsStatus();
+                if (
+                  patch.ffmpeg_path !== undefined ||
+                  patch.ytdlp_path !== undefined ||
+                  patch.deno_path !== undefined ||
+                  patch.ytdlp_enabled !== undefined
+                ) {
+                  await handleRefreshToolsStatus();
+                }
               }}
               onRefreshCategories={async () => {
                 const res = await api.listCategories().catch(() => null);
@@ -1126,6 +1160,7 @@ export const App: React.FC = () => {
             />
           )}
         </AnimatePresence>
+        </Suspense>
       </div>
     </I18nProvider>
   );

@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 use zing_ipc::{AntivirusConfig, AntivirusScanOutcome};
 
 use crate::error::CoreError;
+use crate::media::ffmpeg::{drain_stderr_tail, spawn_in_kill_on_close_job};
 
 const DEFENDER_EXIT_CLEAN: i32 = 0;
 const DEFENDER_EXIT_THREAT_DETECTED: i32 = 2;
@@ -158,12 +160,16 @@ pub async fn scan_file(
 
     let exe = match &config.executable_path {
         Some(custom) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
-        _ => discover_windows_defender().ok_or_else(|| {
-            CoreError::Internal(
-                "Windows Defender MpCmdRun.exe not found and no custom antivirus path configured"
-                    .to_string(),
-            )
-        })?,
+        _ => tokio::task::spawn_blocking(discover_windows_defender)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                CoreError::Internal(
+                    "Windows Defender MpCmdRun.exe not found and no custom antivirus path configured"
+                        .to_string(),
+                )
+            })?,
     };
 
     validate_scanner_executable(&exe)?;
@@ -179,32 +185,58 @@ pub async fn scan_file(
             cmd.arg(arg);
         }
     }
-    cmd.kill_on_drop(true);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let (mut child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(CoreError::Io)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let mut stdout_task = tokio::spawn(async move {
+        if let Some(io) = stdout_pipe {
+            drain_stderr_tail(io, 16 * 1024).await
+        } else {
+            String::new()
+        }
+    });
+    let mut stderr_task = tokio::spawn(async move {
+        if let Some(io) = stderr_pipe {
+            drain_stderr_tail(io, 16 * 1024).await
+        } else {
+            String::new()
+        }
+    });
 
     let timeout = Duration::from_secs(config.timeout_secs.max(5));
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            CoreError::Internal(format!(
+    let (status, stdout_raw, stderr_raw) = match tokio::time::timeout(timeout, async {
+        let st = child.wait().await.map_err(CoreError::Io)?;
+        let out = (&mut stdout_task).await.unwrap_or_default();
+        let err = (&mut stderr_task).await.unwrap_or_default();
+        Ok::<_, CoreError>((st, out, err))
+    })
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            if let Some(job) = job_guard.take() {
+                job.terminate_and_wait(Duration::from_secs(2)).await;
+            }
+            return Err(CoreError::Internal(format!(
                 "antivirus scan timed out after {}s",
                 config.timeout_secs
-            ))
-        })?
-        .map_err(CoreError::Io)?;
+            )));
+        }
+    };
 
-    let exit_code = output.status.code().unwrap_or(-1);
+    let exit_code = status.code().unwrap_or(-1);
     if exit_code == DEFENDER_EXIT_CLEAN {
         return Ok(AntivirusScanOutcome::Clean);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = stdout_raw.trim().to_string();
+    let stderr = stderr_raw.trim().to_string();
     let details = match (stdout.is_empty(), stderr.is_empty()) {
         (false, false) => format!("{stdout} | {stderr}"),
         (false, true) => stdout,

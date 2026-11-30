@@ -27,7 +27,7 @@ use zing_ipc::{
 use crate::error::CoreError;
 use crate::media::ffmpeg::{
     resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, verify_ffmpeg_version,
-    verify_ffprobe_binary,
+    verify_ffprobe_binary, wait_with_bounded_output,
 };
 use crate::media::ytdlp::{resolve_ytdlp_binary_in, verify_ytdlp_binary};
 use crate::net::proxy::{
@@ -312,30 +312,27 @@ pub async fn verify_deno_binary(bin: &Path) -> Result<String, CoreError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let (child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
+    let (child, job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
         CoreError::InvalidUrl(format!("failed to execute deno at {}: {e}", bin.display()))
     })?;
-    let output = match tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await
-    {
-        Ok(res) => res
-            .map_err(|e| CoreError::InvalidUrl(format!("failed waiting for deno --version: {e}")))?,
-        Err(_) => {
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(Duration::from_secs(2)).await;
-            }
-            return Err(CoreError::InvalidUrl(
-                "timed out verifying deno --version".to_string(),
-            ));
-        }
-    };
+    let (status, stdout_bytes, _) = wait_with_bounded_output(
+        child,
+        job_guard,
+        64 * 1024,
+        0,
+        Duration::from_secs(8),
+        "deno --version",
+    )
+    .await
+    .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(CoreError::InvalidUrl(format!(
             "deno binary exited with status {}",
-            output.status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1)
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_deno_version_output(&stdout).ok_or_else(|| {
         CoreError::InvalidUrl(
             "binary returned invalid deno --version output (expected 'deno <version>')".to_string(),

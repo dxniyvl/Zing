@@ -106,14 +106,19 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         if (!cancelled) setIsMaximized(max);
       })
       .catch(() => {});
+    let resizeTimer: number | null = null;
     win
       .onResized(() => {
-        win
-          .isMaximized()
-          .then((max) => {
-            if (!cancelled) setIsMaximized(max);
-          })
-          .catch(() => {});
+        if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          resizeTimer = null;
+          win
+            .isMaximized()
+            .then((max) => {
+              if (!cancelled) setIsMaximized(max);
+            })
+            .catch(() => {});
+        }, 100);
       })
       .then((unlisten) => {
         if (cancelled) {
@@ -125,6 +130,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       .catch(() => {});
     return () => {
       cancelled = true;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       unlistenRef.current?.();
       unlistenRef.current = null;
     };

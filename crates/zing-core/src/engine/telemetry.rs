@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,37 @@ use zing_ipc::{
 
 use crate::engine::segment::SegmentPool;
 
+const ETA_NONE_SENTINEL: u64 = u64::MAX;
+const STAGE_PCT_NONE_BITS: u32 = u32::MAX;
+
+#[inline]
+fn encode_download_state(s: DownloadState) -> u8 {
+    match s {
+        DownloadState::Queued => 0,
+        DownloadState::Probing => 1,
+        DownloadState::Downloading => 2,
+        DownloadState::Paused => 3,
+        DownloadState::Error => 4,
+        DownloadState::Merging => 5,
+        DownloadState::Scanning => 6,
+        DownloadState::Completed => 7,
+    }
+}
+
+#[inline]
+fn decode_download_state(v: u8) -> DownloadState {
+    match v {
+        0 => DownloadState::Queued,
+        1 => DownloadState::Probing,
+        2 => DownloadState::Downloading,
+        3 => DownloadState::Paused,
+        4 => DownloadState::Error,
+        5 => DownloadState::Merging,
+        6 => DownloadState::Scanning,
+        _ => DownloadState::Completed,
+    }
+}
+
 /// Shared lock-free telemetry counters for one active download.
 #[derive(Debug)]
 pub struct ActiveTelemetry {
@@ -24,9 +55,9 @@ pub struct ActiveTelemetry {
     pub cached_bytes: AtomicU64,
     pub active_connections: AtomicU32,
     pub speed_bps: AtomicU64,
-    pub eta_seconds: Mutex<Option<u64>>,
-    pub state: Mutex<DownloadState>,
-    pub stage_pct: Mutex<Option<f32>>,
+    eta_seconds_raw: AtomicU64,
+    state_raw: AtomicU8,
+    stage_pct_raw: AtomicU32,
     pub segment_pool: Mutex<Option<Arc<SegmentPool>>>,
 }
 
@@ -40,9 +71,9 @@ impl ActiveTelemetry {
             cached_bytes: AtomicU64::new(0),
             active_connections: AtomicU32::new(0),
             speed_bps: AtomicU64::new(0),
-            eta_seconds: Mutex::new(None),
-            state: Mutex::new(state),
-            stage_pct: Mutex::new(None),
+            eta_seconds_raw: AtomicU64::new(ETA_NONE_SENTINEL),
+            state_raw: AtomicU8::new(encode_download_state(state)),
+            stage_pct_raw: AtomicU32::new(STAGE_PCT_NONE_BITS),
             segment_pool: Mutex::new(None),
         }
     }
@@ -63,9 +94,12 @@ impl ActiveTelemetry {
     }
 
     pub fn set_state(&self, state: DownloadState) {
-        if let Ok(mut g) = self.state.lock() {
-            *g = state;
-        }
+        self.state_raw
+            .store(encode_download_state(state), Ordering::Relaxed);
+    }
+
+    pub fn state(&self) -> DownloadState {
+        decode_download_state(self.state_raw.load(Ordering::Relaxed))
     }
 
     pub fn set_downloaded_bytes(&self, bytes: u64) {
@@ -77,19 +111,34 @@ impl ActiveTelemetry {
     }
 
     pub fn set_stage_pct(&self, pct: Option<f32>) {
-        if let Ok(mut g) = self.stage_pct.lock() {
-            *g = pct;
+        let bits = match pct {
+            Some(v) if v.is_finite() => v.to_bits(),
+            _ => STAGE_PCT_NONE_BITS,
+        };
+        self.stage_pct_raw.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn stage_pct(&self) -> Option<f32> {
+        let bits = self.stage_pct_raw.load(Ordering::Relaxed);
+        if bits == STAGE_PCT_NONE_BITS {
+            None
+        } else {
+            Some(f32::from_bits(bits))
         }
     }
 
     pub fn set_eta_seconds(&self, eta: Option<u64>) {
-        if let Ok(mut g) = self.eta_seconds.lock() {
-            *g = eta;
-        }
+        self.eta_seconds_raw
+            .store(eta.unwrap_or(ETA_NONE_SENTINEL), Ordering::Relaxed);
     }
 
     pub fn eta_seconds(&self) -> Option<u64> {
-        self.eta_seconds.lock().ok().and_then(|g| *g)
+        let raw = self.eta_seconds_raw.load(Ordering::Relaxed);
+        if raw == ETA_NONE_SENTINEL {
+            None
+        } else {
+            Some(raw)
+        }
     }
 }
 
@@ -156,6 +205,13 @@ impl TelemetryController {
             *g = id;
         }
         self.mode_wake.notify_one();
+    }
+
+    pub fn has_inspected_download(&self) -> bool {
+        self.inspected_id
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn notify_activity(&self) {
@@ -248,7 +304,7 @@ async fn run_telemetry_loop(
                 None
             };
             let conn = entry.active_connections.load(Ordering::Relaxed);
-            let stage_pct = entry.stage_pct.lock().ok().and_then(|g| *g);
+            let stage_pct = entry.stage_pct();
 
             if let Some(tot) = total_bytes
                 && tot > 0

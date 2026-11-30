@@ -371,7 +371,12 @@ pub async fn probe_url_with_context(
     // We explicitly sent `Range: bytes=0-0`; if the server returned 200 OK instead of 206,
     // it ignored Range requests even if it advertised `Accept-Ranges: bytes`.
     meta.resumable = is_partial;
-    drop(get_resp);
+    // Drain the 1-byte `206` probe body so hyper returns the warm keep-alive TCP+TLS socket to the pool.
+    if is_partial && get_resp.content_length().is_some_and(|len| len <= 64) {
+        let _ = get_resp.bytes().await;
+    } else {
+        drop(get_resp);
+    }
 
     if let Some(head) = head_meta {
         if meta.total_bytes.is_none() {

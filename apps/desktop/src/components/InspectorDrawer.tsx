@@ -47,15 +47,23 @@ interface InspectorDrawerProps {
  * 32+ rapidly mutating DOM nodes.
  */
 const MultiSegmentCanvas: React.FC<{
-  spans: SegmentSpan[];
+  itemId: string;
+  initialSpans: SegmentSpan[];
   totalBytes: number | null;
   completed: boolean;
   reduced: boolean;
-}> = ({ spans, totalBytes, completed, reduced }) => {
+}> = ({ itemId, initialSpans, totalBytes, completed, reduced }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const smoothRef = useRef<Map<number, number>>(new Map());
-  const spansRef = useRef(spans);
-  spansRef.current = spans;
+  const spansRef = useRef<SegmentSpan[]>(initialSpans);
+
+  useEffect(() => {
+    if (initialSpans.length > 0 && spansRef.current.length === 0) {
+      spansRef.current = initialSpans;
+    } else if (completed || initialSpans.length > 0) {
+      spansRef.current = initialSpans;
+    }
+  }, [initialSpans, completed]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -63,11 +71,37 @@ const MultiSegmentCanvas: React.FC<{
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const readPalette = () => {
+      const cs = getComputedStyle(document.documentElement);
+      return {
+        accent: cs.getPropertyValue("--accent").trim() || "#A1A1AA",
+        completedColor: cs.getPropertyValue("--state-completed").trim() || "#22C55E",
+        trackBg: cs.getPropertyValue("--border-subtle").trim() || "rgba(255,255,255,0.08)",
+      };
+    };
+    let palette = readPalette();
+    const themeObs = new MutationObserver(() => {
+      palette = readPalette();
+      schedule();
+    });
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "style"],
+    });
+
     let raf = 0;
     let lastMs = performance.now();
     let shimmerPhase = 0;
 
+    const schedule = () => {
+      if (raf === 0) {
+        lastMs = performance.now();
+        raf = requestAnimationFrame(render);
+      }
+    };
+
     const render = (now: number) => {
+      raf = 0;
       const dt = Math.max(0.001, (now - lastMs) / 1000);
       lastMs = now;
       const alpha = reduced ? 1 : computeLerpAlpha(dt, 18);
@@ -85,24 +119,19 @@ const MultiSegmentCanvas: React.FC<{
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, w, h);
 
-      const cs = getComputedStyle(document.documentElement);
-      const accent = cs.getPropertyValue("--accent").trim() || "#A1A1AA";
-      const completedColor = cs.getPropertyValue("--state-completed").trim() || "#22C55E";
-      const trackBg = cs.getPropertyValue("--border-subtle").trim() || "rgba(255,255,255,0.08)";
-
       // Outer rounded clip
       ctx.beginPath();
       ctx.roundRect(0, 0, w, h, 4);
       ctx.clip();
 
-      ctx.fillStyle = trackBg;
+      ctx.fillStyle = palette.trackBg;
       ctx.fillRect(0, 0, w, h);
 
       const list = spansRef.current;
       let anyAnimating = false;
 
       if (completed) {
-        ctx.fillStyle = completedColor;
+        ctx.fillStyle = palette.completedColor;
         ctx.fillRect(0, 0, w, h);
       } else if (list.length > 0 && totalBytes && totalBytes > 0) {
         const gap = list.length > 1 ? 1.5 : 0;
@@ -125,7 +154,7 @@ const MultiSegmentCanvas: React.FC<{
           ctx.fillRect(x0, 0, segW, h);
 
           // Filled portion
-          ctx.fillStyle = next >= 0.999 ? accent : accent;
+          ctx.fillStyle = palette.accent;
           ctx.globalAlpha = seg.active ? 1.0 : 0.72;
           ctx.fillRect(x0, 0, fillW, h);
 
@@ -150,9 +179,26 @@ const MultiSegmentCanvas: React.FC<{
       }
     };
 
-    raf = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(raf);
-  }, [spans, totalBytes, completed, reduced]);
+    const unsubSeg = telemetryStore.subscribeSegments((seg) => {
+      if (seg && seg.id === itemId) {
+        spansRef.current = seg.spans.map((tuple, idx) => ({
+          index: idx,
+          start_byte: tuple[0],
+          end_byte: tuple[1],
+          downloaded_bytes: tuple[2],
+          active: tuple[3] !== 0,
+        }));
+        schedule();
+      }
+    });
+
+    schedule();
+    return () => {
+      unsubSeg();
+      themeObs.disconnect();
+      if (raf !== 0) cancelAnimationFrame(raf);
+    };
+  }, [itemId, totalBytes, completed, reduced]);
 
   return (
     <canvas
@@ -163,8 +209,8 @@ const MultiSegmentCanvas: React.FC<{
   );
 };
 
-/** Compact HiDPI live speed sparkline canvas. */
-const SpeedSparkline: React.FC<{ history: number[] }> = ({ history }) => {
+/** Compact HiDPI live speed sparkline canvas painted imperatively from telemetryStore (zero React re-renders). */
+const SpeedSparkline: React.FC<{ itemId: string }> = ({ itemId }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -173,45 +219,80 @@ const SpeedSparkline: React.FC<{ history: number[] }> = ({ history }) => {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 160;
-    const h = canvas.clientHeight || 34;
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
+    const readPalette = () => {
+      const cs = getComputedStyle(document.documentElement);
+      return {
+        accent: cs.getPropertyValue("--accent").trim() || "#A1A1AA",
+        glow: cs.getPropertyValue("--accent-soft").trim() || "rgba(161,161,170,0.18)",
+      };
+    };
+    let palette = readPalette();
+    let raf = 0;
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, w, h);
+    const draw = () => {
+      raf = 0;
+      const history = telemetryStore.getSpeedHistory(itemId);
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth || 160;
+      const h = canvas.clientHeight || 34;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
 
-    const cs = getComputedStyle(document.documentElement);
-    const accent = cs.getPropertyValue("--accent").trim() || "#A1A1AA";
-    const glow = cs.getPropertyValue("--accent-soft").trim() || "rgba(161,161,170,0.18)";
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
 
-    const pts = history.length > 1 ? history : [0, 0];
-    const maxVal = Math.max(1024, ...pts);
-    const stepX = w / Math.max(1, pts.length - 1);
+      const pts = history.length > 1 ? history : [0, 0];
+      let maxVal = 1024;
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i] > maxVal) maxVal = pts[i];
+      }
+      const stepX = w / Math.max(1, pts.length - 1);
 
-    ctx.beginPath();
-    pts.forEach((v, i) => {
-      const x = i * stepX;
-      const y = h - 3 - (v / maxVal) * (h - 6);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const x = i * stepX;
+        const y = h - 3 - (pts[i] / maxVal) * (h - 6);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = palette.accent;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fillStyle = palette.glow;
+      ctx.fill();
+
+      ctx.restore();
+    };
+
+    const schedule = () => {
+      if (raf === 0) raf = requestAnimationFrame(draw);
+    };
+
+    const themeObs = new MutationObserver(() => {
+      palette = readPalette();
+      schedule();
     });
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "style"],
+    });
 
-    ctx.lineTo(w, h);
-    ctx.lineTo(0, h);
-    ctx.closePath();
-    ctx.fillStyle = glow;
-    ctx.fill();
+    const unsub = telemetryStore.subscribeItem(itemId, schedule);
+    draw();
 
-    ctx.restore();
-  }, [history]);
+    return () => {
+      unsub();
+      themeObs.disconnect();
+      if (raf !== 0) cancelAnimationFrame(raf);
+    };
+  }, [itemId]);
 
   return <canvas ref={canvasRef} className="h-[34px] w-[160px] shrink-0 rounded" />;
 };
@@ -230,12 +311,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const { t } = useI18n();
   const { snappy, silk, exit, reduced } = useZingMotion(reducedMotion);
   const [tab, setTab] = useState<InspectorTab>("segments");
+  const tabRef = useRef<InspectorTab>(tab);
+  tabRef.current = tab;
   const [detail, setDetail] = useState<DownloadInspectorDetail | null>(null);
   const [liveSpans, setLiveSpans] = useState<SegmentSpan[]>([]);
   const [liveMetrics, setLiveMetrics] = useState(() => telemetryStore.getItem(item.id));
-  const [sparkline, setSparkline] = useState<number[]>(() =>
-    telemetryStore.getSpeedHistory(item.id)
-  );
 
   // Live speed limiter & connections state
   const [limitKbps, setLimitKbps] = useState(
@@ -248,9 +328,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setMaxConns(item.max_connections);
   }, [item.id, item.speed_limit_bps, item.max_connections]);
 
-  // Fetch initial full inspector snapshot + tell engine which download is inspected
+  // Fetch initial full inspector snapshot; throttle React text/card re-renders to ~8 Hz
+  // while canvases paint at full frame rate directly from `telemetryStore`.
   useEffect(() => {
     let active = true;
+    let lastMetricsMs = 0;
+    let lastSpansMs = 0;
+
     api
       .inspectDownload(item.id)
       .then((d) => {
@@ -260,32 +344,33 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       })
       .catch(() => {});
 
-    api.setTelemetryMode("interactive_60hz", item.id).catch(() => {});
-
     const unsubItem = telemetryStore.subscribeItem(item.id, () => {
+      const now = performance.now();
+      if (now - lastMetricsMs < 125) return;
+      lastMetricsMs = now;
       setLiveMetrics(telemetryStore.getItem(item.id));
-      setSparkline([...telemetryStore.getSpeedHistory(item.id)]);
     });
 
     const unsubSeg = telemetryStore.subscribeSegments((seg) => {
-      if (seg && seg.id === item.id) {
-        setLiveSpans(
-          seg.spans.map((tuple, idx) => ({
-            index: idx,
-            start_byte: tuple[0],
-            end_byte: tuple[1],
-            downloaded_bytes: tuple[2],
-            active: tuple[3] !== 0,
-          }))
-        );
-      }
+      if (!seg || seg.id !== item.id || tabRef.current !== "segments") return;
+      const now = performance.now();
+      if (now - lastSpansMs < 125) return;
+      lastSpansMs = now;
+      setLiveSpans(
+        seg.spans.map((tuple, idx) => ({
+          index: idx,
+          start_byte: tuple[0],
+          end_byte: tuple[1],
+          downloaded_bytes: tuple[2],
+          active: tuple[3] !== 0,
+        }))
+      );
     });
 
     return () => {
       active = false;
       unsubItem();
       unsubSeg();
-      api.setTelemetryMode("balanced_30hz", null).catch(() => {});
     };
   }, [item.id]);
 
@@ -342,7 +427,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           </div>
           <div className="mt-1.5">
             <MultiSegmentCanvas
-              spans={liveSpans}
+              itemId={item.id}
+              initialSpans={liveSpans}
               totalBytes={totalBytes}
               completed={item.state === "completed"}
               reduced={reduced}
@@ -352,7 +438,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
         {/* Live Telemetry Block + Sparkline */}
         <div className="flex shrink-0 items-center gap-4">
-          <SpeedSparkline history={sparkline} />
+          <SpeedSparkline itemId={item.id} />
           <div className="font-telemetry text-right">
             <div className="text-[16px] font-semibold leading-tight text-[var(--text-primary)]">
               {formatPercent(dlBytes, totalBytes)}

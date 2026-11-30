@@ -1,0 +1,90 @@
+﻿<Window
+    x:Class="Zing.Desktop.DropBasketWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Zing Drop Basket">
+
+    <Grid x:ConnectionId='2'
+        x:Name="BasketRoot"
+        AllowDrop="True"
+                             
+                               
+                     
+                                     
+                                         
+        Background="Transparent">
+
+        <Grid.ContextFlyout>
+            <MenuFlyout>
+                <MenuFlyoutItem x:ConnectionId='3' Text="Open Zing"                           />
+                <MenuFlyoutItem x:ConnectionId='4' Text="Add Download…"                         />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem x:ConnectionId='5' Text="Pause All"                           />
+                <MenuFlyoutItem x:ConnectionId='6' Text="Resume All"                            />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem x:ConnectionId='7' Text="Hide Basket"                             />
+            </MenuFlyout>
+        </Grid.ContextFlyout>
+
+        <Border x:ConnectionId='8'
+            x:Name="PillBorder"
+            CornerRadius="12"
+            BorderThickness="1"
+            BorderBrush="{StaticResource ZingBorderStrongBrush}"
+            Background="{StaticResource ZingSurfaceSidebarBrush}"
+            Padding="10,0">
+            <Grid>
+                <!-- Subtle GPU-composited bottom progress fill -->
+                <Rectangle x:ConnectionId='9'
+                    x:Name="ProgressFillRect"
+                    Height="3"
+                    VerticalAlignment="Bottom"
+                    HorizontalAlignment="Stretch"
+                    Fill="{StaticResource ZingAccentBrush}"
+                    RenderTransformOrigin="0,0.5">
+                    <Rectangle.RenderTransform>
+                        <ScaleTransform x:ConnectionId='13' x:Name="ProgressScale" ScaleX="0" />
+                    </Rectangle.RenderTransform>
+                </Rectangle>
+
+                <Grid VerticalAlignment="Center" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border
+                        Grid.Column="0"
+                        Width="24"
+                        Height="24"
+                        CornerRadius="6"
+                        Background="{StaticResource ZingAccentSoftBrush}">
+                        <FontIcon x:ConnectionId='12'
+                            x:Name="DropGlyph"
+                            Glyph="&#xE896;"
+                            FontSize="12"
+                            Foreground="{StaticResource ZingAccentBrush}" />
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="0">
+                        <TextBlock x:ConnectionId='10'
+                            x:Name="PrimaryLabel"
+                            Text="Drop URL"
+                            Style="{StaticResource ZingTelemetryTextStyle}"
+                            FontSize="11.5"
+                            FontWeight="SemiBold"
+                            TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:ConnectionId='11'
+                            x:Name="SecondaryLabel"
+                            Text="Zing Idle"
+                            Style="{StaticResource ZingTelemetryTextStyle}"
+                            FontSize="10"
+                            Foreground="{StaticResource ZingTextSecondaryBrush}"
+                            TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Grid>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
+

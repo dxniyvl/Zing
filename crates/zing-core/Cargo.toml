@@ -36,6 +36,7 @@ url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 windows-sys.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

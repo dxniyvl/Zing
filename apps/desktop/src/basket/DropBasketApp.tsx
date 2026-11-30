@@ -22,6 +22,7 @@ const DropBasketInner: React.FC<{ reducedMotion: string }> = ({ reducedMotion })
   const [showMenu, setShowMenu] = useState(false);
   const fillRef = useRef<HTMLDivElement | null>(null);
   const speedAvgRef = useRef<SpeedAverager>(new SpeedAverager());
+  const pulseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -67,12 +68,22 @@ const DropBasketInner: React.FC<{ reducedMotion: string }> = ({ reducedMotion })
     return () => {
       cancelled = true;
       unlistenDrop?.();
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = null;
+      }
     };
   }, []);
 
   const triggerPulse = () => {
     setAcceptedPulse(true);
-    window.setTimeout(() => setAcceptedPulse(false), 550);
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+    }
+    pulseTimerRef.current = window.setTimeout(() => {
+      pulseTimerRef.current = null;
+      setAcceptedPulse(false);
+    }, 550);
   };
 
   const handleHtmlDragOver = (e: React.DragEvent) => {

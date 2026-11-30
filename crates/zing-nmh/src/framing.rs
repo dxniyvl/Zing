@@ -51,27 +51,42 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
     }
 
     let mut body = vec![0u8; frame_len];
-    reader.read_exact(&mut body).await?;
-    let val = serde_json::from_slice::<Value>(&body)?;
-    Ok(Some(val))
+    if let Err(e) = reader.read_exact(&mut body).await {
+        zeroize::Zeroize::zeroize(&mut body);
+        return Err(NativeFramingError::Io(e));
+    }
+    let val = serde_json::from_slice::<Value>(&body);
+    zeroize::Zeroize::zeroize(&mut body);
+    Ok(Some(val?))
 }
 
 /// Writes one WebExtension Native Messaging length-prefixed (`u32` little-endian) UTF-8 JSON
-/// message to `writer`, enforcing the strict 1 MiB browser outbound frame limit.
+/// message to `writer` in a single syscall, enforcing the strict 1 MiB browser outbound frame limit
+/// and zeroizing the transient buffer before drop.
 pub async fn write_native_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &Value,
 ) -> Result<(), NativeFramingError> {
-    let payload = serde_json::to_vec(msg)?;
-    if payload.len() > MAX_OUTBOUND_BROWSER_BYTES {
+    use zeroize::Zeroize;
+
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    if let Err(e) = serde_json::to_writer(&mut frame, msg) {
+        frame.zeroize();
+        return Err(NativeFramingError::Json(e));
+    }
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_OUTBOUND_BROWSER_BYTES {
+        frame.zeroize();
         return Err(NativeFramingError::MessageTooLarge {
-            len: payload.len(),
+            len: payload_len,
             limit: MAX_OUTBOUND_BROWSER_BYTES,
         });
     }
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(&payload).await?;
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let io_res = writer.write_all(&frame).await;
+    frame.zeroize();
+    io_res?;
     writer.flush().await?;
     Ok(())
 }

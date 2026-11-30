@@ -1,4 +1,3 @@
-import browser from "webextension-polyfill";
 import type { MediaManifestSummary, MediaSelection } from "@zing/protocol";
 import {
   formatMediaBytes,
@@ -6,6 +5,7 @@ import {
   inferProgressiveExtension,
 } from "../shared/media-sniffer";
 import type { ExtensionMessage } from "../shared/types";
+import { sendRuntimeMessage } from "./runtime";
 
 const HOST_ELEMENT_ID = "zing-media-pill-host";
 
@@ -378,16 +378,29 @@ export class ZingMediaPill {
     document.addEventListener("fullscreenchange", this.onViewportChange, { passive: true });
 
     if (typeof MutationObserver !== "undefined" && document.documentElement) {
+      const listHasMediaNode = (nodes: NodeList): boolean => {
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          if (node.nodeType !== 1) continue;
+          const el = node as HTMLElement;
+          const tag = el.tagName;
+          if (tag === "VIDEO" || tag === "AUDIO" || el.querySelector?.("video, audio")) {
+            return true;
+          }
+        }
+        return false;
+      };
       this.mutationObserver = new MutationObserver((mutations) => {
-        for (const m of mutations) {
-          for (const node of [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)]) {
-            if (node instanceof HTMLElement) {
-              const tag = node.tagName;
-              if (tag === "VIDEO" || tag === "AUDIO" || node.querySelector?.("video, audio")) {
-                this.scheduleReposition();
-                return;
-              }
-            }
+        // Fast path: if the current video anchor is still connected, ignore unrelated SPA churn
+        // (e.g. YouTube live chat messages, comments, recommendation cards).
+        if (this.observedAnchor && this.observedAnchor.isConnected) {
+          return;
+        }
+        for (let i = 0; i < mutations.length; i++) {
+          const m = mutations[i];
+          if (listHasMediaNode(m.addedNodes) || listHasMediaNode(m.removedNodes)) {
+            this.scheduleReposition();
+            return;
           }
         }
       });
@@ -422,7 +435,23 @@ export class ZingMediaPill {
     }
   }
 
-  private onViewportChange = () => {
+  private onViewportChange = (ev?: Event) => {
+    // Ignore scroll events from unrelated scrollable sub-containers (e.g. YouTube live chat).
+    if (ev && ev.type === "scroll") {
+      const target = ev.target;
+      if (
+        target &&
+        target !== document &&
+        target !== window &&
+        target !== document.documentElement &&
+        target !== document.body &&
+        (!this.observedAnchor ||
+          !(target instanceof Node) ||
+          !target.contains(this.observedAnchor))
+      ) {
+        return;
+      }
+    }
     this.scheduleReposition();
   };
 
@@ -435,26 +464,29 @@ export class ZingMediaPill {
     });
   }
 
-  private findAnchorMediaElement(): HTMLElement | null {
-    const videos = Array.from(document.querySelectorAll<HTMLVideoElement>("video"));
-    let best: HTMLElement | null = null;
+  private findAnchorMediaElement(): { el: HTMLElement; rect: DOMRect } | null {
+    const videos = document.querySelectorAll<HTMLVideoElement>("video");
+    let bestEl: HTMLElement | null = null;
+    let bestRect: DOMRect | null = null;
     let bestArea = 0;
-    for (const v of videos) {
+    for (let i = 0; i < videos.length; i++) {
+      const v = videos[i];
       const rect = v.getBoundingClientRect();
       if (rect.width >= 120 && rect.height >= 80 && rect.bottom > 0 && rect.top < window.innerHeight) {
         const area = rect.width * rect.height;
         if (area > bestArea) {
           bestArea = area;
-          best = v;
+          bestEl = v;
+          bestRect = rect;
         }
       }
     }
-    if (best) return best;
+    if (bestEl && bestRect) return { el: bestEl, rect: bestRect };
 
     const audio = document.querySelector<HTMLAudioElement>("audio[controls]");
     if (audio) {
       const rect = audio.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) return audio;
+      if (rect.width > 0 && rect.height > 0) return { el: audio, rect };
     }
     return null;
   }
@@ -467,7 +499,8 @@ export class ZingMediaPill {
     }
     this.wrap.classList.remove("hidden");
 
-    const anchor = this.findAnchorMediaElement();
+    const found = this.findAnchorMediaElement();
+    const anchor = found?.el ?? null;
     if (anchor !== this.observedAnchor) {
       if (this.observedAnchor && this.resizeObserver) {
         this.resizeObserver.unobserve(this.observedAnchor);
@@ -478,8 +511,8 @@ export class ZingMediaPill {
       }
     }
 
-    if (anchor) {
-      const rect = anchor.getBoundingClientRect();
+    if (found) {
+      const { rect } = found;
       const top = Math.max(12, Math.min(window.innerHeight - 48, rect.top + 10));
       const right = Math.max(12, window.innerWidth - rect.right + 10);
       this.host.style.top = `${Math.round(top)}px`;
@@ -646,12 +679,10 @@ export class ZingMediaPill {
     dismissSite.addEventListener("click", () => {
       this.dismissed = true;
       this.unmount();
-      void browser.runtime
-        .sendMessage({
-          type: "dismiss_media_pill_site",
-          host: window.location.hostname,
-        } satisfies ExtensionMessage)
-        .catch(() => {});
+      void sendRuntimeMessage({
+        type: "dismiss_media_pill_site",
+        host: window.location.hostname,
+      } satisfies ExtensionMessage);
     });
     footer.appendChild(dismissSite);
     pop.appendChild(footer);
@@ -692,7 +723,7 @@ export class ZingMediaPill {
   }
 
   private async triggerDownload(stream: MediaManifestSummary, selection: MediaSelection) {
-    await browser.runtime.sendMessage({
+    await sendRuntimeMessage({
       type: "download_media_stream",
       url: stream.manifest_url,
       title: stream.title,

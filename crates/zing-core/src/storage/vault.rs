@@ -162,26 +162,28 @@ fn find_credential_on_conn(
     let realm_exact = realm.unwrap_or("").trim();
 
     type VaultRow = (String, Option<String>, Option<String>, String, Vec<u8>);
-    let query_one = |r: &str| -> Result<Option<VaultRow>, CoreError> {
-        let row = conn
-            .query_row(
-                "SELECT realm, scheme, domain, username, secret_blob
-                 FROM credentials
-                 WHERE scope = ?1 AND host = ?2 AND realm = ?3",
-                params![scope.as_str(), host_norm, r],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()?;
-        Ok(row)
-    };
-
-    let found = if !realm_exact.is_empty() {
-        match query_one(realm_exact)? {
-            Some(row) => Some(row),
-            None => query_one("")?,
-        }
+    let found: Option<VaultRow> = if !realm_exact.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "SELECT realm, scheme, domain, username, secret_blob
+             FROM credentials
+             WHERE scope = ?1 AND host = ?2 AND realm IN (?3, '')
+             ORDER BY (realm = ?3) DESC
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![scope.as_str(), host_norm, realm_exact], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()?
     } else {
-        query_one("")?
+        let mut stmt = conn.prepare_cached(
+            "SELECT realm, scheme, domain, username, secret_blob
+             FROM credentials
+             WHERE scope = ?1 AND host = ?2 AND realm = ''",
+        )?;
+        stmt.query_row(params![scope.as_str(), host_norm], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()?
     };
 
     let Some((stored_realm, scheme_str, domain, username, blob)) = found else {
@@ -301,9 +303,7 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
                 let slice =
                     std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
                 let v = slice.to_vec();
-                for b in slice.iter_mut() {
-                    *b = 0;
-                }
+                zeroize::Zeroize::zeroize(slice);
                 v
             };
             if !out_blob.pbData.is_null() {

@@ -164,15 +164,16 @@ pub async fn verify_canary_integrity(
     segments: &[SegmentSpan],
     total_downloaded: u64,
 ) -> Result<(), CoreError> {
-    if !part_path.exists() {
-        return Ok(());
-    }
     let offsets = select_canary_offsets(segments, total_downloaded);
     if offsets.is_empty() {
         return Ok(());
     }
 
-    let file_len = tokio::fs::metadata(part_path).await?.len();
+    let file_len = match tokio::fs::metadata(part_path).await {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
     for offset in offsets {
         if offset + CANARY_LEN as u64 > file_len {
             continue;
@@ -198,7 +199,7 @@ pub async fn verify_canary_integrity(
                 .map_err(|e| CoreError::Internal(format!("invalid canary Range header: {e}")))?,
         );
 
-        let resp = send_http_with_auth(
+        let mut resp = send_http_with_auth(
             client,
             Method::GET,
             &parsed,
@@ -218,10 +219,21 @@ pub async fn verify_canary_integrity(
             });
         }
 
-        let remote_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
+        // Stream strictly up to `CANARY_LEN` bytes so a misbehaving server ignoring the Range end
+        // can never cause unbounded RAM allocation.
+        let mut remote_bytes = Vec::with_capacity(CANARY_LEN);
+        while remote_bytes.len() < CANARY_LEN {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (CANARY_LEN - remote_bytes.len()).min(chunk.len());
+                    remote_bytes.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(CoreError::Network(sanitize_error_text(&e.to_string())));
+                }
+            }
+        }
 
         if remote_bytes.len() < CANARY_LEN || remote_bytes[..CANARY_LEN] != disk_bytes[..] {
             return Err(CoreError::ChecksumMismatch {

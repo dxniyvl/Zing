@@ -19,16 +19,84 @@ use crate::storage::vault::{CredentialVault, dpapi_protect, dpapi_unprotect};
 
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const READ_POOL_MAX_CONNS: usize = 4;
+const SCHEMA_VERSION: i64 = 1;
 
-const DOWNLOAD_SELECT_COLS: &str = "
-    id, url, source_page_url, filename, save_dir, part_path,
-    category, queue_id, state, total_bytes, downloaded_bytes,
-    resumable, max_connections, speed_limit_bps, source_kind,
-    etag, last_modified, expected_checksum_json, error_json,
-    headers_json, cookies_json, link_refresh_armed,
-    created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
-    conflict_policy, explicit_save_dir,
-    headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+const SQL_SELECT_DOWNLOAD_BY_ID: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir, part_path,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        headers_json, cookies_json, link_refresh_armed,
+        created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
+        conflict_policy, explicit_save_dir,
+        headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+    FROM downloads WHERE id = ?1
+";
+
+const SQL_SELECT_ALL_DOWNLOADS: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir, part_path,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        headers_json, cookies_json, link_refresh_armed,
+        created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
+        conflict_policy, explicit_save_dir,
+        headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+    FROM downloads ORDER BY created_at_ms DESC, id DESC
+";
+
+const SQL_SELECT_ALL_DOWNLOAD_SUMMARIES: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        link_refresh_armed, created_at_ms, completed_at_ms
+    FROM downloads ORDER BY created_at_ms DESC, id DESC
+";
+
+const SQL_SELECT_QUEUED_IN_QUEUE: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir, part_path,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        headers_json, cookies_json, link_refresh_armed,
+        created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
+        conflict_policy, explicit_save_dir,
+        headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+    FROM downloads WHERE queue_id = ?1 AND state = 'queued' ORDER BY created_at_ms ASC, id ASC
+";
+
+const SQL_SELECT_QUEUED_IN_QUEUE_LIMITED: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir, part_path,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        headers_json, cookies_json, link_refresh_armed,
+        created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
+        conflict_policy, explicit_save_dir,
+        headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+    FROM downloads WHERE queue_id = ?1 AND state = 'queued' ORDER BY created_at_ms ASC, id ASC LIMIT ?2
+";
+
+const SQL_FIND_RESUMABLE_BY_PART_PATH: &str = "
+    SELECT
+        id, url, source_page_url, filename, save_dir, part_path,
+        category, queue_id, state, total_bytes, downloaded_bytes,
+        resumable, max_connections, speed_limit_bps, source_kind,
+        etag, last_modified, expected_checksum_json, error_json,
+        headers_json, cookies_json, link_refresh_armed,
+        created_at_ms, completed_at_ms, proxy_blob, ftp_mode,
+        conflict_policy, explicit_save_dir,
+        headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
+    FROM downloads
+    WHERE part_path = ?1 AND id != ?2 AND state != 'completed'
+    ORDER BY created_at_ms DESC
+    LIMIT 1
 ";
 
 /// Full persisted record for a download including request headers/cookies/proxy.
@@ -110,6 +178,9 @@ impl ReadConnPool {
             "
             PRAGMA busy_timeout = 5000;
             PRAGMA query_only = ON;
+            PRAGMA cache_size = -2000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 67108864;
             ",
         )?;
         Ok(conn)
@@ -180,6 +251,13 @@ impl DbActor {
 
                 while let Ok(job) = write_rx.recv() {
                     job(&mut conn);
+                }
+
+                // Cleanly truncate WAL and update planner stats on shutdown (skip for :memory:).
+                if !is_memory {
+                    let _ = conn.execute_batch(
+                        "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
+                    );
                 }
             })
             .map_err(|e| CoreError::Internal(format!("failed to spawn SQLite writer thread: {e}")))?;
@@ -329,6 +407,11 @@ fn init_write_connection(path: &Path) -> Result<Connection, CoreError> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
+        PRAGMA journal_size_limit = 8388608;
+        PRAGMA wal_autocheckpoint = 1000;
+        PRAGMA cache_size = -8000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA mmap_size = 67108864;
 
         CREATE TABLE IF NOT EXISTS downloads (
             id TEXT PRIMARY KEY,
@@ -424,38 +507,48 @@ fn init_write_connection(path: &Path) -> Result<Connection, CoreError> {
 
         CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
         CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+        CREATE INDEX IF NOT EXISTS idx_downloads_queue_state_created ON downloads(queue_id, state, created_at_ms ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_downloads_created_id ON downloads(created_at_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_downloads_url_created ON downloads(url, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_downloads_part_path ON downloads(part_path);
         CREATE INDEX IF NOT EXISTS idx_grabber_assets_project ON grabber_assets(project_id);
         ",
     )?;
 
-    // Backfill columns on pre-existing Phase 1/2/3 databases cleanly.
-    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN proxy_blob BLOB", []);
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN ftp_mode TEXT NOT NULL DEFAULT 'passive'",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'auto_rename'",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN explicit_save_dir INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN headers_blob BLOB", []);
-    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN cookies_blob BLOB", []);
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN ephemeral_session INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN explicit_category INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE downloads ADD COLUMN media_selection_json TEXT",
-        [],
-    );
+    // Backfill columns on pre-existing Phase 1/2/3 databases cleanly (gated by `user_version`).
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_version < SCHEMA_VERSION {
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN proxy_blob BLOB", []);
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN ftp_mode TEXT NOT NULL DEFAULT 'passive'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'auto_rename'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN explicit_save_dir INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN headers_blob BLOB", []);
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN cookies_blob BLOB", []);
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN ephemeral_session INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN explicit_category INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN media_selection_json TEXT",
+            [],
+        );
+        let _ = conn.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), []);
+    }
 
     Ok(conn)
 }
@@ -585,6 +678,37 @@ impl StateDb {
         self.actor
             .write_async(move |conn| {
                 update_download_state_on_conn(conn, id, state, error.as_ref(), completed_at_ms)
+            })
+            .await
+    }
+
+    /// Targeted terminal update on download completion — avoids re-encrypting DPAPI blobs
+    /// via a full 33-column upsert when only state, size, and completion timestamp change.
+    pub async fn mark_download_completed_async(
+        &self,
+        id: Uuid,
+        total_bytes: Option<u64>,
+        downloaded_bytes: u64,
+        completed_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.actor
+            .write_async(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "UPDATE downloads
+                     SET state = 'completed',
+                         total_bytes = COALESCE(?2, total_bytes),
+                         downloaded_bytes = ?3,
+                         error_json = NULL,
+                         completed_at_ms = ?4
+                     WHERE id = ?1",
+                )?;
+                stmt.execute(params![
+                    id.to_string(),
+                    total_bytes.map(|v| v as i64),
+                    downloaded_bytes as i64,
+                    completed_at_ms,
+                ])?;
+                Ok(())
             })
             .await
     }
@@ -761,11 +885,12 @@ impl StateDb {
     /// any interrupted `grabber_projects` back to `cancelled` so the UI unlocks cleanly.
     pub fn recover_interrupted_on_startup(&self) -> Result<usize, CoreError> {
         self.actor.write_sync(|conn| {
-            let changed = conn.execute(
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
                 "UPDATE downloads SET state = 'paused' WHERE state IN ('probing', 'downloading', 'merging', 'scanning')",
                 [],
             )?;
-            let projects = list_grabber_projects_on_conn(conn)?;
+            let projects = list_grabber_projects_on_conn(&tx)?;
             let mut recovered_grabbers = 0usize;
             for mut proj in projects {
                 if matches!(
@@ -778,10 +903,11 @@ impl StateDb {
                     if proj.last_error.is_none() {
                         proj.last_error = Some("Interrupted by unexpected shutdown".to_string());
                     }
-                    upsert_grabber_project_on_conn(conn, &proj)?;
+                    upsert_grabber_project_on_conn(&tx, &proj)?;
                     recovered_grabbers += 1;
                 }
             }
+            tx.commit()?;
             Ok(changed + recovered_grabbers)
         })
     }
@@ -818,14 +944,46 @@ impl StateDb {
         let safe_url = redact_url_userinfo(&url);
         self.actor
             .read_async(move |conn| {
-                let id_str: Option<String> = conn
-                    .query_row(
-                        "SELECT id FROM downloads WHERE url = ?1 ORDER BY created_at_ms DESC LIMIT 1",
-                        params![safe_url],
-                        |r| r.get(0),
-                    )
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id FROM downloads WHERE url = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                )?;
+                let id_str: Option<String> = stmt
+                    .query_row(params![safe_url], |r| r.get(0))
                     .optional()?;
                 Ok(id_str.and_then(|s| Uuid::parse_str(&s).ok()))
+            })
+            .await
+    }
+
+    /// Loads lightweight `DownloadSummary` records ordered by creation time descending
+    /// without decrypting DPAPI headers/cookies/proxy blobs.
+    pub fn load_all_download_summaries(&self) -> Result<Vec<DownloadSummary>, CoreError> {
+        self.actor.read_sync(load_all_download_summaries_on_conn)
+    }
+
+    /// Async counterpart of `load_all_download_summaries` (zero DPAPI IPC).
+    pub async fn load_all_download_summaries_async(
+        &self,
+    ) -> Result<Vec<DownloadSummary>, CoreError> {
+        self.actor
+            .read_async(load_all_download_summaries_on_conn)
+            .await
+    }
+
+    /// Loads IDs of downloads eligible for `resume_all_async` without decrypting blobs.
+    pub async fn load_resumable_download_ids_async(&self) -> Result<Vec<Uuid>, CoreError> {
+        self.actor
+            .read_async(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id FROM downloads
+                     WHERE state IN ('paused', 'error', 'queued')
+                     ORDER BY created_at_ms DESC, id DESC",
+                )?;
+                let ids = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok().and_then(|s| Uuid::parse_str(&s).ok()))
+                    .collect();
+                Ok(ids)
             })
             .await
     }
@@ -837,6 +995,39 @@ impl StateDb {
 
     pub async fn load_all_downloads_async(&self) -> Result<Vec<PersistedDownload>, CoreError> {
         self.actor.read_async(load_all_downloads_on_conn).await
+    }
+
+    /// Counts downloads in `queued` state belonging to `queue_id` (index-only scan, zero DPAPI).
+    pub async fn count_queued_in_queue_async(&self, queue_id: &str) -> Result<usize, CoreError> {
+        let qid = queue_id.to_string();
+        self.actor
+            .read_async(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT COUNT(*) FROM downloads WHERE queue_id = ?1 AND state = 'queued'",
+                )?;
+                let count: i64 = stmt.query_row(params![qid], |r| r.get(0))?;
+                Ok(count.max(0) as usize)
+            })
+            .await
+    }
+
+    /// Loads up to `limit` downloads in `queued` state belonging to `queue_id` (oldest first).
+    pub async fn load_queued_in_queue_limited_async(
+        &self,
+        queue_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PersistedDownload>, CoreError> {
+        let qid = queue_id.to_string();
+        let lim = limit.max(1) as i64;
+        self.actor
+            .read_async(move |conn| {
+                let mut stmt = conn.prepare_cached(SQL_SELECT_QUEUED_IN_QUEUE_LIMITED)?;
+                let rows = stmt
+                    .query_map(params![qid, lim], row_to_persisted_download)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
     }
 
     /// Loads all downloads in `queued` state belonging to `queue_id` (oldest first).
@@ -1112,7 +1303,7 @@ impl StateDb {
 }
 
 fn list_grabber_projects_on_conn(conn: &Connection) -> Result<Vec<GrabberProject>, CoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT config_json FROM grabber_projects ORDER BY updated_at_ms DESC, id ASC",
     )?;
     let rows = stmt
@@ -1203,8 +1394,8 @@ fn upsert_grabber_assets_on_conn(
 }
 
 fn list_sync_items_on_conn(conn: &Connection) -> Result<Vec<SyncTrackedUrl>, CoreError> {
-    let mut stmt =
-        conn.prepare("SELECT item_json FROM sync_items ORDER BY updated_at_ms DESC, id ASC")?;
+    let mut stmt = conn
+        .prepare_cached("SELECT item_json FROM sync_items ORDER BY updated_at_ms DESC, id ASC")?;
     let rows = stmt
         .query_map([], |r| {
             let s: String = r.get(0)?;
@@ -1276,9 +1467,9 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
             .transpose()
             .map_err(|e| CoreError::Internal(e.to_string()))?
     };
-    let state_str = enum_to_str(&s.state)?;
-    let cat_str = enum_to_str(&s.category)?;
-    let kind_str = enum_to_str(&s.source_kind)?;
+    let state_str = download_state_to_str(s.state);
+    let cat_str = category_kind_to_str(s.category);
+    let kind_str = source_kind_to_str(s.source_kind);
     let checksum_json = s
         .expected_checksum
         .as_ref()
@@ -1321,10 +1512,10 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
         }
         None => None,
     };
-    let ftp_mode_str = enum_to_str(&rec.ftp_mode)?;
-    let conflict_policy_str = enum_to_str(&rec.conflict_policy)?;
+    let ftp_mode_str = ftp_mode_to_str(rec.ftp_mode);
+    let conflict_policy_str = conflict_policy_to_str(rec.conflict_policy);
 
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "
         INSERT INTO downloads (
             id, url, source_page_url, filename, save_dir, part_path,
@@ -1378,42 +1569,42 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
             explicit_category = excluded.explicit_category,
             media_selection_json = excluded.media_selection_json
         ",
-        params![
-            s.id.to_string(),
-            safe_url,
-            safe_source_page_url,
-            s.filename,
-            s.save_dir,
-            rec.part_path,
-            cat_str,
-            s.queue_id,
-            state_str,
-            s.total_bytes.map(|v| v as i64),
-            s.downloaded_bytes as i64,
-            i32::from(s.resumable),
-            i64::from(s.max_connections),
-            s.speed_limit_bps.map(|v| v as i64),
-            kind_str,
-            s.etag,
-            s.last_modified,
-            checksum_json,
-            error_json,
-            headers_json,
-            cookies_json,
-            i32::from(s.link_refresh_armed),
-            s.created_at_ms,
-            s.completed_at_ms,
-            proxy_blob,
-            ftp_mode_str,
-            conflict_policy_str,
-            i32::from(rec.explicit_save_dir),
-            headers_blob,
-            cookies_blob,
-            i32::from(rec.ephemeral_session),
-            i32::from(rec.explicit_category),
-            safe_media_selection_json,
-        ],
     )?;
+    stmt.execute(params![
+        s.id.to_string(),
+        safe_url,
+        safe_source_page_url,
+        s.filename,
+        s.save_dir,
+        rec.part_path,
+        cat_str,
+        s.queue_id,
+        state_str,
+        s.total_bytes.map(|v| v as i64),
+        s.downloaded_bytes as i64,
+        i32::from(s.resumable),
+        i64::from(s.max_connections),
+        s.speed_limit_bps.map(|v| v as i64),
+        kind_str,
+        s.etag,
+        s.last_modified,
+        checksum_json,
+        error_json,
+        headers_json,
+        cookies_json,
+        i32::from(s.link_refresh_armed),
+        s.created_at_ms,
+        s.completed_at_ms,
+        proxy_blob,
+        ftp_mode_str,
+        conflict_policy_str,
+        i32::from(rec.explicit_save_dir),
+        headers_blob,
+        cookies_blob,
+        i32::from(rec.ephemeral_session),
+        i32::from(rec.explicit_category),
+        safe_media_selection_json,
+    ])?;
     Ok(())
 }
 
@@ -1439,16 +1630,16 @@ fn update_download_state_on_conn(
     error: Option<&DownloadErrorInfo>,
     completed_at_ms: Option<i64>,
 ) -> Result<(), CoreError> {
-    let state_str = enum_to_str(&state)?;
+    let state_str = download_state_to_str(state);
     let error_json = error
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| CoreError::Internal(e.to_string()))?;
 
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "UPDATE downloads SET state = ?2, error_json = ?3, completed_at_ms = COALESCE(?4, completed_at_ms) WHERE id = ?1",
-        params![id.to_string(), state_str, error_json, completed_at_ms],
     )?;
+    stmt.execute(params![id.to_string(), state_str, error_json, completed_at_ms])?;
     Ok(())
 }
 
@@ -1461,18 +1652,37 @@ fn checkpoint_segments_on_conn(
     let tx = conn.transaction()?;
     let id_str = id.to_string();
 
-    tx.execute(
-        "UPDATE downloads SET downloaded_bytes = ?2 WHERE id = ?1",
-        params![id_str, downloaded_bytes as i64],
-    )?;
-    tx.execute(
-        "DELETE FROM segments WHERE download_id = ?1",
-        params![id_str],
-    )?;
-
     {
+        let mut upd = tx.prepare_cached(
+            "UPDATE downloads SET downloaded_bytes = ?2 WHERE id = ?1",
+        )?;
+        upd.execute(params![id_str, downloaded_bytes as i64])?;
+    }
+
+    if spans.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM segments WHERE download_id = ?1")?;
+        del.execute(params![id_str])?;
+    } else {
+        let existing_count: i64 = {
+            let mut cnt = tx.prepare_cached(
+                "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+            )?;
+            cnt.query_row(params![id_str], |r| r.get(0))?
+        };
+        if existing_count as usize > spans.len() {
+            let mut del = tx.prepare_cached("DELETE FROM segments WHERE download_id = ?1")?;
+            del.execute(params![id_str])?;
+        }
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO segments (download_id, seg_index, start_byte, current_byte, end_byte) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO segments (download_id, seg_index, start_byte, current_byte, end_byte)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(download_id, seg_index) DO UPDATE SET
+                 start_byte = excluded.start_byte,
+                 current_byte = excluded.current_byte,
+                 end_byte = excluded.end_byte
+             WHERE start_byte != excluded.start_byte
+                OR current_byte != excluded.current_byte
+                OR end_byte != excluded.end_byte",
         )?;
         for span in spans {
             let current_byte = span.start_byte.saturating_add(span.downloaded_bytes);
@@ -1494,20 +1704,27 @@ fn load_download_on_conn(
     conn: &Connection,
     id: Uuid,
 ) -> Result<Option<PersistedDownload>, CoreError> {
-    let sql = format!("SELECT {DOWNLOAD_SELECT_COLS} FROM downloads WHERE id = ?1");
-    let row = conn
-        .query_row(&sql, params![id.to_string()], row_to_persisted_download)
+    let mut stmt = conn.prepare_cached(SQL_SELECT_DOWNLOAD_BY_ID)?;
+    let row = stmt
+        .query_row(params![id.to_string()], row_to_persisted_download)
         .optional()?;
     Ok(row)
 }
 
 fn load_all_downloads_on_conn(conn: &Connection) -> Result<Vec<PersistedDownload>, CoreError> {
-    let sql = format!(
-        "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads ORDER BY created_at_ms DESC, id DESC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(SQL_SELECT_ALL_DOWNLOADS)?;
     let rows = stmt
         .query_map([], row_to_persisted_download)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn load_all_download_summaries_on_conn(
+    conn: &Connection,
+) -> Result<Vec<DownloadSummary>, CoreError> {
+    let mut stmt = conn.prepare_cached(SQL_SELECT_ALL_DOWNLOAD_SUMMARIES)?;
+    let rows = stmt
+        .query_map([], row_to_download_summary)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -1516,10 +1733,7 @@ fn load_queued_in_queue_on_conn(
     conn: &Connection,
     queue_id: &str,
 ) -> Result<Vec<PersistedDownload>, CoreError> {
-    let sql = format!(
-        "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads WHERE queue_id = ?1 AND state = 'queued' ORDER BY created_at_ms ASC, id ASC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(SQL_SELECT_QUEUED_IN_QUEUE)?;
     let rows = stmt
         .query_map(params![queue_id], row_to_persisted_download)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1531,16 +1745,9 @@ fn find_resumable_by_part_path_on_conn(
     part_path: &str,
     exclude_id: Uuid,
 ) -> Result<Option<(PersistedDownload, Vec<SegmentSpan>)>, CoreError> {
-    let sql = format!(
-        "SELECT {DOWNLOAD_SELECT_COLS}
-         FROM downloads
-         WHERE part_path = ?1 AND id != ?2 AND state != 'completed'
-         ORDER BY created_at_ms DESC
-         LIMIT 1"
-    );
-    let prior = conn
+    let mut stmt = conn.prepare_cached(SQL_FIND_RESUMABLE_BY_PART_PATH)?;
+    let prior = stmt
         .query_row(
-            &sql,
             params![part_path, exclude_id.to_string()],
             row_to_persisted_download,
         )
@@ -1553,7 +1760,7 @@ fn find_resumable_by_part_path_on_conn(
 }
 
 fn load_segments_on_conn(conn: &Connection, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT seg_index, start_byte, current_byte, end_byte FROM segments WHERE download_id = ?1 ORDER BY seg_index ASC",
     )?;
     let rows = stmt
@@ -1605,7 +1812,7 @@ fn upsert_category_on_conn(conn: &Connection, rule: &CategoryRule) -> Result<(),
 }
 
 fn list_queues_on_conn(conn: &Connection) -> Result<Vec<QueueConfig>, CoreError> {
-    let mut stmt = conn.prepare("SELECT config_json FROM queues ORDER BY id ASC")?;
+    let mut stmt = conn.prepare_cached("SELECT config_json FROM queues ORDER BY id ASC")?;
     let rows = stmt
         .query_map([], |row| {
             let raw: String = row.get(0)?;
@@ -1622,21 +1829,18 @@ fn list_queues_on_conn(conn: &Connection) -> Result<Vec<QueueConfig>, CoreError>
 }
 
 fn get_queue_on_conn(conn: &Connection, id: &str) -> Result<Option<QueueConfig>, CoreError> {
-    let row = conn
-        .query_row(
-            "SELECT config_json FROM queues WHERE id = ?1",
-            params![id],
-            |row| {
-                let raw: String = row.get(0)?;
-                serde_json::from_str::<QueueConfig>(&raw).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })
-            },
-        )
+    let mut stmt = conn.prepare_cached("SELECT config_json FROM queues WHERE id = ?1")?;
+    let row = stmt
+        .query_row(params![id], |row| {
+            let raw: String = row.get(0)?;
+            serde_json::from_str::<QueueConfig>(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
         .optional()?;
     Ok(row)
 }
@@ -1691,7 +1895,7 @@ fn load_settings_on_conn(conn: &Connection) -> Result<Option<AppSettings>, CoreE
     }
 }
 
-fn save_settings_on_conn(conn: &Connection, settings: &AppSettings) -> Result<(), CoreError> {
+fn save_settings_on_conn(conn: &mut Connection, settings: &AppSettings) -> Result<(), CoreError> {
     let mut sanitized = settings.clone();
     let creds_to_protect = sanitized.default_proxy.as_mut().and_then(|proxy| {
         let username = proxy.username.take();
@@ -1705,30 +1909,101 @@ fn save_settings_on_conn(conn: &Connection, settings: &AppSettings) -> Result<()
 
     let json =
         serde_json::to_string(&sanitized).map_err(|e| CoreError::Internal(e.to_string()))?;
-    conn.execute(
+    let encrypted_hex = if let Some(creds) = creds_to_protect {
+        let plain =
+            serde_json::to_vec(&creds).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let enc = dpapi_protect(&plain)?;
+        Some(hex::encode(enc))
+    } else {
+        None
+    };
+
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
         params![json],
     )?;
 
-    if let Some(creds) = creds_to_protect {
-        let plain =
-            serde_json::to_vec(&creds).map_err(|e| CoreError::Internal(e.to_string()))?;
-        let enc = dpapi_protect(&plain)?;
-        let hex_blob = hex::encode(enc);
-        conn.execute(
+    if let Some(hex_blob) = encrypted_hex {
+        tx.execute(
             "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![SETTINGS_PROXY_CREDS_DPAPI_KEY, hex_blob],
         )?;
     } else {
-        conn.execute(
+        tx.execute(
             "DELETE FROM settings WHERE key = ?1",
             params![SETTINGS_PROXY_CREDS_DPAPI_KEY],
         )?;
     }
+    tx.commit()?;
 
     Ok(())
+}
+
+fn row_to_download_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadSummary> {
+    let id_str: String = row.get(0)?;
+    let id = Uuid::parse_str(&id_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    let category_str: String = row.get(5)?;
+    let state_str: String = row.get(7)?;
+    let source_kind_str: String = row.get(13)?;
+    let checksum_json: Option<String> = row.get(16)?;
+    let error_json: Option<String> = row.get(17)?;
+
+    let category = str_to_category_kind(&category_str)?;
+    let state = str_to_download_state(&state_str)?;
+    let source_kind = str_to_source_kind(&source_kind_str)?;
+
+    let expected_checksum: Option<ChecksumSpec> = checksum_json
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(16, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let error: Option<DownloadErrorInfo> = error_json
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    let total_bytes: Option<i64> = row.get(8)?;
+    let downloaded_bytes: i64 = row.get(9)?;
+    let resumable: i32 = row.get(10)?;
+    let max_connections: i64 = row.get(11)?;
+    let speed_limit_bps: Option<i64> = row.get(12)?;
+    let link_refresh_armed: i32 = row.get(18)?;
+
+    Ok(DownloadSummary {
+        id,
+        url: row.get(1)?,
+        source_page_url: row.get(2)?,
+        filename: row.get(3)?,
+        save_dir: row.get(4)?,
+        category,
+        queue_id: row.get(6)?,
+        state,
+        total_bytes: total_bytes.map(|v| v.max(0) as u64),
+        downloaded_bytes: downloaded_bytes.max(0) as u64,
+        resumable: resumable != 0,
+        max_connections: max_connections.clamp(1, 32) as u32,
+        active_connections: 0,
+        speed_bps: 0,
+        eta_seconds: None,
+        speed_limit_bps: speed_limit_bps.map(|v| v.max(0) as u64),
+        source_kind,
+        etag: row.get(14)?,
+        last_modified: row.get(15)?,
+        expected_checksum,
+        error,
+        link_refresh_armed: link_refresh_armed != 0,
+        created_at_ms: row.get(19)?,
+        completed_at_ms: row.get(20)?,
+    })
 }
 
 fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedDownload> {
@@ -1745,9 +2020,9 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     let headers_json: String = row.get(19)?;
     let cookies_json: String = row.get(20)?;
 
-    let category: CategoryKind = str_to_enum(&category_str)?;
-    let state: DownloadState = str_to_enum(&state_str)?;
-    let source_kind: SourceKind = str_to_enum(&source_kind_str)?;
+    let category = str_to_category_kind(&category_str)?;
+    let state = str_to_download_state(&state_str)?;
+    let source_kind = str_to_source_kind(&source_kind_str)?;
 
     let expected_checksum: Option<ChecksumSpec> = checksum_json
         .map(|s| serde_json::from_str(&s))
@@ -1802,12 +2077,11 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     let ftp_mode_str: String = row
         .get::<_, Option<String>>(25)?
         .unwrap_or_else(|| "passive".to_string());
-    let ftp_mode: FtpMode = str_to_enum(&ftp_mode_str).unwrap_or(FtpMode::Passive);
+    let ftp_mode = str_to_ftp_mode(&ftp_mode_str).unwrap_or(FtpMode::Passive);
     let conflict_str: String = row
         .get::<_, Option<String>>(26)?
         .unwrap_or_else(|| "auto_rename".to_string());
-    let conflict_policy: ConflictPolicy =
-        str_to_enum(&conflict_str).unwrap_or(ConflictPolicy::AutoRename);
+    let conflict_policy = str_to_conflict_policy(&conflict_str).unwrap_or(ConflictPolicy::AutoRename);
     let explicit_save_dir: i32 = row.get::<_, Option<i32>>(27)?.unwrap_or(0);
 
     let proxy = match proxy_blob {
@@ -1873,14 +2147,130 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     })
 }
 
-fn enum_to_str<T: serde::Serialize>(val: &T) -> Result<String, CoreError> {
-    let s = serde_json::to_string(val).map_err(|e| CoreError::Internal(e.to_string()))?;
-    Ok(s.trim_matches('"').to_string())
+fn download_state_to_str(v: DownloadState) -> &'static str {
+    match v {
+        DownloadState::Queued => "queued",
+        DownloadState::Probing => "probing",
+        DownloadState::Downloading => "downloading",
+        DownloadState::Paused => "paused",
+        DownloadState::Error => "error",
+        DownloadState::Merging => "merging",
+        DownloadState::Scanning => "scanning",
+        DownloadState::Completed => "completed",
+    }
 }
 
-fn str_to_enum<T: serde::de::DeserializeOwned>(s: &str) -> rusqlite::Result<T> {
-    let quoted = format!("\"{s}\"");
-    serde_json::from_str(&quoted).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })
+fn str_to_download_state(s: &str) -> rusqlite::Result<DownloadState> {
+    match s {
+        "queued" => Ok(DownloadState::Queued),
+        "probing" => Ok(DownloadState::Probing),
+        "downloading" => Ok(DownloadState::Downloading),
+        "paused" => Ok(DownloadState::Paused),
+        "error" => Ok(DownloadState::Error),
+        "merging" => Ok(DownloadState::Merging),
+        "scanning" => Ok(DownloadState::Scanning),
+        "completed" => Ok(DownloadState::Completed),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown download state '{other}'"),
+            )),
+        )),
+    }
+}
+
+fn category_kind_to_str(v: CategoryKind) -> &'static str {
+    match v {
+        CategoryKind::Compressed => "compressed",
+        CategoryKind::Documents => "documents",
+        CategoryKind::Music => "music",
+        CategoryKind::Programs => "programs",
+        CategoryKind::Video => "video",
+        CategoryKind::General => "general",
+    }
+}
+
+fn str_to_category_kind(s: &str) -> rusqlite::Result<CategoryKind> {
+    match s {
+        "compressed" => Ok(CategoryKind::Compressed),
+        "documents" => Ok(CategoryKind::Documents),
+        "music" => Ok(CategoryKind::Music),
+        "programs" => Ok(CategoryKind::Programs),
+        "video" => Ok(CategoryKind::Video),
+        "general" => Ok(CategoryKind::General),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown category kind '{other}'"),
+            )),
+        )),
+    }
+}
+
+fn source_kind_to_str(v: SourceKind) -> &'static str {
+    match v {
+        SourceKind::Http => "http",
+        SourceKind::Ftp => "ftp",
+        SourceKind::Hls => "hls",
+        SourceKind::Dash => "dash",
+        SourceKind::Batch => "batch",
+        SourceKind::YtDlp => "yt_dlp",
+    }
+}
+
+fn str_to_source_kind(s: &str) -> rusqlite::Result<SourceKind> {
+    match s {
+        "http" => Ok(SourceKind::Http),
+        "ftp" => Ok(SourceKind::Ftp),
+        "hls" => Ok(SourceKind::Hls),
+        "dash" => Ok(SourceKind::Dash),
+        "batch" => Ok(SourceKind::Batch),
+        "yt_dlp" => Ok(SourceKind::YtDlp),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown source kind '{other}'"),
+            )),
+        )),
+    }
+}
+
+fn ftp_mode_to_str(v: FtpMode) -> &'static str {
+    match v {
+        FtpMode::Passive => "passive",
+        FtpMode::Active => "active",
+    }
+}
+
+fn str_to_ftp_mode(s: &str) -> Option<FtpMode> {
+    match s {
+        "passive" => Some(FtpMode::Passive),
+        "active" => Some(FtpMode::Active),
+        _ => None,
+    }
+}
+
+fn conflict_policy_to_str(v: ConflictPolicy) -> &'static str {
+    match v {
+        ConflictPolicy::AutoRename => "auto_rename",
+        ConflictPolicy::Overwrite => "overwrite",
+        ConflictPolicy::Prompt => "prompt",
+        ConflictPolicy::ResumeExisting => "resume_existing",
+    }
+}
+
+fn str_to_conflict_policy(s: &str) -> Option<ConflictPolicy> {
+    match s {
+        "auto_rename" => Some(ConflictPolicy::AutoRename),
+        "overwrite" => Some(ConflictPolicy::Overwrite),
+        "prompt" => Some(ConflictPolicy::Prompt),
+        "resume_existing" => Some(ConflictPolicy::ResumeExisting),
+        _ => None,
+    }
 }

@@ -1,0 +1,764 @@
+﻿<Window
+    x:Class="Zing.Desktop.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Zing.Desktop.Controls"
+    xmlns:models="using:Zing.Desktop.Models"
+    xmlns:vm="using:Zing.Desktop.ViewModels"
+    Title="Zing">
+
+    <Grid x:ConnectionId='2'
+        x:Name="RootGrid"
+        Background="{StaticResource ZingCanvasBrush}"
+        AllowDrop="True"
+                                   
+                           
+                               >
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="44" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- ================================================================ -->
+        <!-- SECTION 1A: Custom Frameless Mica Titlebar                       -->
+        <!-- ================================================================ -->
+        <Grid x:ConnectionId='3'
+            x:Name="AppTitleBar"
+            Grid.Row="0"
+            Background="{StaticResource ZingSurfaceTitlebarBrush}"
+            BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+            BorderThickness="0,0,0,1"
+            Padding="12,0,148,0"
+                                               >
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Brand Identity -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Border
+                    Width="22"
+                    Height="22"
+                    CornerRadius="6"
+                    Background="{StaticResource ZingAccentSoftBrush}"
+                    BorderBrush="{StaticResource ZingAccentBrush}"
+                    BorderThickness="1">
+                    <TextBlock
+                        Text="Z"
+                        FontFamily="{StaticResource ZingSansFont}"
+                        FontSize="12"
+                        FontWeight="Bold"
+                        Foreground="{StaticResource ZingAccentBrush}"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center" />
+                </Border>
+                <TextBlock
+                    Text="Zing"
+                    Style="{StaticResource ZingBodyTextStyle}"
+                    FontSize="13.5"
+                    FontWeight="SemiBold"
+                    VerticalAlignment="Center" />
+            </StackPanel>
+
+            <!-- Centered Drag Region + Live 150ms Debounced Search -->
+            <Grid Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="16,0">
+                <TextBox x:ConnectionId='99'
+                    x:Name="SearchBox"
+                    Width="300"
+                    Height="30"
+                    PlaceholderText="Search downloads, URLs, domains… (Ctrl+F)"
+                    FontSize="12"
+                    Padding="10,4,10,4"
+                                                      />
+            </Grid>
+
+            <!-- Interactive Right Chrome Controls -->
+            <StackPanel x:ConnectionId='73'
+                x:Name="TitlebarRightControls"
+                Grid.Column="2"
+                Orientation="Horizontal"
+                Spacing="6"
+                VerticalAlignment="Center">
+
+                <!-- Global Speed Limit Pill + Flyout -->
+                <Button x:ConnectionId='74'
+                    x:Name="SpeedLimitButton"
+                    Height="28"
+                    Padding="10,0"
+                    Background="{StaticResource ZingSurfaceCardBrush}"
+                    BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                    ToolTipService.ToolTip="Global Speed Limit">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xEC4A;" FontSize="11" Foreground="{StaticResource ZingAccentBrush}" />
+                        <TextBlock x:ConnectionId='90'
+                            x:Name="GlobalLimiterPillText"
+                            Text="Unlimited"
+                            Style="{StaticResource ZingTelemetryTextStyle}"
+                            FontSize="11" />
+                    </StackPanel>
+                    <Button.Flyout>
+                        <Flyout Placement="BottomEdgeAlignedRight">
+                            <StackPanel Width="220" Spacing="8">
+                                <TextBlock Text="Global Speed Limit" FontWeight="SemiBold" FontSize="12.5" />
+                                <StackPanel Spacing="4">
+                                    <Button x:ConnectionId='94' Content="Unlimited" Tag="0"                                    HorizontalAlignment="Stretch" />
+                                    <Button x:ConnectionId='95' Content="512 KB/s" Tag="524288"                                    HorizontalAlignment="Stretch" />
+                                    <Button x:ConnectionId='96' Content="2 MB/s" Tag="2097152"                                    HorizontalAlignment="Stretch" />
+                                    <Button x:ConnectionId='97' Content="10 MB/s" Tag="10485760"                                    HorizontalAlignment="Stretch" />
+                                    <Button x:ConnectionId='98' Content="25 MB/s" Tag="26214400"                                    HorizontalAlignment="Stretch" />
+                                </StackPanel>
+                                <Grid ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:ConnectionId='91' x:Name="CustomLimitBox" Grid.Column="0" PlaceholderText="Value" FontSize="12" />
+                                    <ComboBox x:ConnectionId='92' x:Name="CustomLimitUnit" Grid.Column="1" SelectedIndex="1" Width="72">
+                                        <ComboBoxItem Content="KB/s" Tag="1024" />
+                                        <ComboBoxItem Content="MB/s" Tag="1048576" />
+                                    </ComboBox>
+                                    <Button x:ConnectionId='93' Grid.Column="2" Content="Set"                                  />
+                                </Grid>
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+
+                <!-- Appearance Popover -->
+                <Button x:ConnectionId='75'
+                    x:Name="AppearanceButton"
+                    Height="28"
+                    Padding="8,0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    ToolTipService.ToolTip="Appearance (Theme, Material, Accent, Language)">
+                    <FontIcon Glyph="&#xE790;" FontSize="13" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                    <Button.Flyout>
+                        <Flyout Placement="BottomEdgeAlignedRight">
+                            <StackPanel Width="280" Spacing="10">
+                                <TextBlock Text="Appearance" FontWeight="SemiBold" FontSize="13" />
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Theme" FontSize="11" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                                    <ComboBox x:ConnectionId='89' x:Name="ThemeSelector" HorizontalAlignment="Stretch"                                              >
+                                        <ComboBoxItem Content="System" Tag="system" />
+                                        <ComboBoxItem Content="Dark" Tag="dark" />
+                                        <ComboBoxItem Content="Light" Tag="light" />
+                                    </ComboBox>
+                                </StackPanel>
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Window Material" FontSize="11" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                                    <ComboBox x:ConnectionId='88' x:Name="BackdropSelector" HorizontalAlignment="Stretch"                                              >
+                                        <ComboBoxItem Content="Auto (Mica)" Tag="auto" />
+                                        <ComboBoxItem Content="Mica" Tag="mica" />
+                                        <ComboBoxItem Content="Acrylic" Tag="acrylic" />
+                                        <ComboBoxItem Content="Solid" Tag="solid" />
+                                    </ComboBox>
+                                </StackPanel>
+
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="Accent (OKLCH)" FontSize="11" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <Button x:ConnectionId='81' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#71717A" Tag="#71717A"                               ToolTipService.ToolTip="Graphite Grey" />
+                                        <Button x:ConnectionId='82' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#64748B" Tag="#64748B"                               ToolTipService.ToolTip="Slate Ice" />
+                                        <Button x:ConnectionId='83' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#3B82F6" Tag="#3B82F6"                               ToolTipService.ToolTip="Cobalt" />
+                                        <Button x:ConnectionId='84' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#8B5CF6" Tag="#8B5CF6"                               ToolTipService.ToolTip="Violet" />
+                                        <Button x:ConnectionId='85' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#10B981" Tag="#10B981"                               ToolTipService.ToolTip="Emerald" />
+                                        <Button x:ConnectionId='86' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#F59E0B" Tag="#F59E0B"                               ToolTipService.ToolTip="Amber" />
+                                        <Button x:ConnectionId='87' Width="24" Height="24" CornerRadius="12" Padding="0" Background="#E11D48" Tag="#E11D48"                               ToolTipService.ToolTip="Crimson" />
+                                    </StackPanel>
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:ConnectionId='79' x:Name="CustomAccentHexBox" Grid.Column="0" PlaceholderText="#71717A" MaxLength="7" FontFamily="{StaticResource ZingMonoFont}" FontSize="12" />
+                                        <Button x:ConnectionId='80' Grid.Column="1" Content="Apply"                                    />
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Language &amp; Direction" FontSize="11" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                                    <ComboBox x:ConnectionId='78' x:Name="LocaleSelector" HorizontalAlignment="Stretch"                                   >
+                                        <ComboBoxItem Content="English (en)" Tag="en" />
+                                        <ComboBoxItem Content="Español (es)" Tag="es" />
+                                        <ComboBoxItem Content="Français (fr)" Tag="fr" />
+                                        <ComboBoxItem Content="اردو (ur · RTL)" Tag="ur" />
+                                    </ComboBox>
+                                </StackPanel>
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+
+                <!-- Floating Drop Basket Toggle -->
+                <ToggleButton x:ConnectionId='76'
+                    x:Name="BasketToggleButton"
+                    Height="28"
+                    Padding="8,0"
+                                                 
+                    ToolTipService.ToolTip="Toggle Floating Drop Basket">
+                    <FontIcon Glyph="&#xE8A7;" FontSize="13" />
+                </ToggleButton>
+
+                <!-- Settings Button -->
+                <Button x:ConnectionId='77'
+                    x:Name="SettingsButton"
+                    Height="28"
+                    Padding="8,0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                                             
+                    ToolTipService.ToolTip="Settings">
+                    <FontIcon Glyph="&#xE713;" FontSize="13" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Post-Queue Power Action Countdown Banner -->
+        <Border x:ConnectionId='4'
+            x:Name="PostActionBannerBorder"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Background="#2EEAB308"
+            BorderBrush="{StaticResource ZingStateWarningBrush}"
+            BorderThickness="0,0,0,1"
+            Padding="14,8">
+            <Grid>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE7BA;" FontSize="14" Foreground="{StaticResource ZingStateWarningBrush}" />
+                    <TextBlock x:ConnectionId='72' x:Name="PostActionBannerText" Style="{StaticResource ZingBodyTextStyle}" FontWeight="SemiBold" />
+                </StackPanel>
+                <Button x:ConnectionId='71'
+                    Content="Cancel Action"
+                                                     
+                    HorizontalAlignment="Right"
+                    Background="{StaticResource ZingStateWarningBrush}"
+                    Foreground="#09090B"
+                    FontWeight="SemiBold"
+                    Padding="12,4" />
+            </Grid>
+        </Border>
+
+        <!-- ================================================================ -->
+        <!-- Main Split: Sidebar | Workspace (Toolbar + Table) | Inspector    -->
+        <!-- ================================================================ -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="228" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- SECTION 1B: Frosted Sidebar -->
+            <Grid
+                Grid.Column="0"
+                Background="{StaticResource ZingSurfaceSidebarBrush}"
+                BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                BorderThickness="0,0,1,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="10,10">
+                    <StackPanel Spacing="14">
+                        <!-- Status Filters -->
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="TRANSFERS" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" Margin="8,0,0,4" />
+                            <Button x:ConnectionId='59' Tag="all"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE896;" FontSize="12" />
+                                        <TextBlock Text="All Downloads" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='70' x:Name="BadgeAll" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingTextMutedBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                            <Button x:ConnectionId='60' Tag="active"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE768;" FontSize="12" Foreground="{StaticResource ZingAccentBrush}" />
+                                        <TextBlock Text="Active" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='69' x:Name="BadgeActive" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingAccentBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                            <Button x:ConnectionId='61' Tag="completed"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE73E;" FontSize="12" Foreground="{StaticResource ZingStateCompletedBrush}" />
+                                        <TextBlock Text="Completed" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='68' x:Name="BadgeCompleted" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingTextMutedBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                            <Button x:ConnectionId='62' Tag="queued"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE823;" FontSize="12" Foreground="{StaticResource ZingStateWarningBrush}" />
+                                        <TextBlock Text="Queued" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='67' x:Name="BadgeQueued" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingTextMutedBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                            <Button x:ConnectionId='63' Tag="paused"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE769;" FontSize="12" Foreground="{StaticResource ZingStatePausedBrush}" />
+                                        <TextBlock Text="Paused" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='66' x:Name="BadgePaused" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingTextMutedBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                            <Button x:ConnectionId='64' Tag="error"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE783;" FontSize="12" Foreground="{StaticResource ZingStateErrorBrush}" />
+                                        <TextBlock Text="Errors" Style="{StaticResource ZingBodyTextStyle}" />
+                                    </StackPanel>
+                                    <TextBlock x:ConnectionId='65' x:Name="BadgeError" Text="0" Style="{StaticResource ZingTelemetryTextStyle}" Foreground="{StaticResource ZingStateErrorBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                        </StackPanel>
+
+                        <!-- Categories -->
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="CATEGORIES" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" Margin="8,0,0,4" />
+                            <ItemsRepeater x:ConnectionId='55' x:Name="CategoriesRepeater">
+                                <ItemsRepeater.ItemTemplate>
+                                    <DataTemplate                                 >
+                                        <Button x:ConnectionId='57'
+                                                               
+                                                                        
+                                            HorizontalAlignment="Stretch"
+                                            HorizontalContentAlignment="Left"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Padding="8,5">
+                                            <TextBlock x:ConnectionId='58'                      Style="{StaticResource ZingBodyTextStyle}" FontSize="12.5" />
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsRepeater.ItemTemplate>
+                            </ItemsRepeater>
+                        </StackPanel>
+
+                        <!-- Queues with running indicator & quick Start/Stop -->
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="QUEUES" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" Margin="8,0,0,4" />
+                            <ItemsRepeater x:ConnectionId='49' x:Name="QueuesRepeater">
+                                <ItemsRepeater.ItemTemplate>
+                                    <DataTemplate                                >
+                                        <Grid x:ConnectionId='51' Padding="4,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <Button x:ConnectionId='52'
+                                                Grid.Column="0"
+                                                                 
+                                                                         
+                                                HorizontalAlignment="Stretch"
+                                                HorizontalContentAlignment="Left"
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4">
+                                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                                    <Ellipse Width="7" Height="7" Fill="{StaticResource ZingAccentBrush}" />
+                                                    <TextBlock x:ConnectionId='54'                      Style="{StaticResource ZingBodyTextStyle}" FontSize="12.5" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button x:ConnectionId='53'
+                                                Grid.Column="1"
+                                                                 
+                                                                                     
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4"
+                                                ToolTipService.ToolTip="Start / Stop Queue">
+                                                <FontIcon Glyph="&#xE768;" FontSize="10" Foreground="{StaticResource ZingTextSecondaryBrush}" />
+                                            </Button>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsRepeater.ItemTemplate>
+                            </ItemsRepeater>
+                        </StackPanel>
+
+                        <!-- Phase 3 Views Switcher -->
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="TOOLS" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" Margin="8,0,0,4" />
+                            <Button x:ConnectionId='47' Tag="view:grabber"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE774;" FontSize="12" />
+                                    <TextBlock Text="Site Grabber" Style="{StaticResource ZingBodyTextStyle}" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:ConnectionId='48' Tag="view:sync"                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Padding="8,6">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE895;" FontSize="12" />
+                                    <TextBlock Text="Periodic Sync" Style="{StaticResource ZingBodyTextStyle}" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- Sidebar Footer Status Bar -->
+                <Border
+                    Grid.Row="1"
+                    Background="{StaticResource ZingSurfaceToolbarBrush}"
+                    BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="12,10">
+                    <StackPanel Spacing="4">
+                        <Grid>
+                            <TextBlock x:ConnectionId='45' x:Name="FooterSpeedText" Text="0 B/s" Style="{StaticResource ZingTelemetryTextStyle}" FontSize="14" FontWeight="SemiBold" />
+                            <TextBlock x:ConnectionId='46' x:Name="FooterConnsText" Text="0 conns" Style="{StaticResource ZingTelemetryTextStyle}" FontSize="11" Foreground="{StaticResource ZingTextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:ConnectionId='44' x:Name="FooterLimiterText" Text="Cap: Unlimited" Style="{StaticResource ZingTelemetryTextStyle}" FontSize="10.5" Foreground="{StaticResource ZingTextMutedBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Center Workspace: Toolbar + Virtualized Table / Stub Views -->
+            <Grid Grid.Column="1" Background="{StaticResource ZingSurfaceMainBrush}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="46" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- SECTION 1C: Action Toolbar -->
+                <Grid
+                    Grid.Row="0"
+                    Background="{StaticResource ZingSurfaceToolbarBrush}"
+                    BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                    BorderThickness="0,0,0,1"
+                    Padding="12,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Button x:ConnectionId='32'
+                                                   
+                            Background="{StaticResource ZingAccentBrush}"
+                            Foreground="{StaticResource ZingAccentContrastBrush}"
+                            FontWeight="SemiBold"
+                            Padding="12,5"
+                            ToolTipService.ToolTip="Add Download (Ctrl+N)">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE710;" FontSize="11" />
+                                <TextBlock Text="Add URL" FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:ConnectionId='33' Content="Batch"                        Padding="9,5" FontSize="12" />
+                        <Button x:ConnectionId='34' Content="Remote ZIP"                            Padding="9,5" FontSize="12" />
+                        <Button x:ConnectionId='35' Content="Scheduler"                            Padding="9,5" FontSize="12" />
+
+                        <Rectangle Width="1" Height="18" Fill="{StaticResource ZingBorderSubtleBrush}" Margin="4,0" />
+
+                        <Button x:ConnectionId='36'                                Padding="8,5" ToolTipService.ToolTip="Pause Selected (Space)">
+                            <FontIcon Glyph="&#xE769;" FontSize="12" />
+                        </Button>
+                        <Button x:ConnectionId='37'                                 Padding="8,5" ToolTipService.ToolTip="Resume Selected (Space)">
+                            <FontIcon Glyph="&#xE768;" FontSize="12" />
+                        </Button>
+                        <Button x:ConnectionId='38'                                Padding="8,5" ToolTipService.ToolTip="Retry Selected">
+                            <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                        </Button>
+
+                        <DropDownButton Padding="8,5" ToolTipService.ToolTip="Remove Selected (Del / Shift+Del)">
+                            <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                            <DropDownButton.Flyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem x:ConnectionId='42' Text="Remove from List (Del)"                                 />
+                                    <MenuFlyoutItem x:ConnectionId='43' Text="Remove + Delete Files (Shift+Del)"                                  />
+                                </MenuFlyout>
+                            </DropDownButton.Flyout>
+                        </DropDownButton>
+
+                        <Rectangle Width="1" Height="18" Fill="{StaticResource ZingBorderSubtleBrush}" Margin="4,0" />
+
+                        <Button x:ConnectionId='39' Content="Pause All"                           Padding="9,5" FontSize="12" />
+                        <Button x:ConnectionId='40' Content="Resume All"                            Padding="9,5" FontSize="12" />
+
+                        <DropDownButton Content="Move to Queue" Padding="9,5" FontSize="12">
+                            <DropDownButton.Flyout>
+                                <MenuFlyout x:ConnectionId='41' x:Name="MoveToQueueFlyout"                                      />
+                            </DropDownButton.Flyout>
+                        </DropDownButton>
+                    </StackPanel>
+
+                    <ToggleButton x:ConnectionId='31'
+                        x:Name="InspectorToggleButton"
+                        Grid.Column="1"
+                                                        
+                        Padding="10,5"
+                        VerticalAlignment="Center"
+                        ToolTipService.ToolTip="Toggle Live 32-Segment Inspector">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE9D9;" FontSize="12" />
+                            <TextBlock Text="Inspector" FontSize="12" />
+                        </StackPanel>
+                    </ToggleButton>
+                </Grid>
+
+                <!-- SECTION 2: Virtualized DownloadTable -->
+                <Grid x:ConnectionId='6' x:Name="DownloadsViewPanel" Grid.Row="1">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="30" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Column Header Bar -->
+                    <Grid
+                        Grid.Row="0"
+                        BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="14,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="3*" MinWidth="220" />
+                            <ColumnDefinition Width="136" />
+                            <ColumnDefinition Width="136" />
+                            <ColumnDefinition Width="90" />
+                            <ColumnDefinition Width="64" />
+                            <ColumnDefinition Width="46" />
+                            <ColumnDefinition Width="72" />
+                            <ColumnDefinition Width="68" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="NAME" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="SIZE" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="PROGRESS" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="3" Text="SPEED" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="4" Text="ETA" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="5" Text="CONN" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="6" Text="QUEUE" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                        <TextBlock Grid.Column="7" Text="ADDED" FontFamily="{StaticResource ZingMonoFont}" FontSize="10" Foreground="{StaticResource ZingTextMutedBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" />
+                    </Grid>
+
+                    <!-- Virtualized ListView (Fixed 48px Row Height) -->
+                    <ListView x:ConnectionId='14'
+                        x:Name="DownloadsListView"
+                        Grid.Row="1"
+                        SelectionMode="Extended"
+                                                                      
+                                                              
+                                                            
+                        Padding="0,2">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="Height" Value="48" />
+                                <Setter Property="MinHeight" Value="48" />
+                                <Setter Property="MaxHeight" Value="48" />
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
+                        <ListView.ItemTemplate>
+                            <DataTemplate                                      >
+                                <Grid x:ConnectionId='16'
+                                    Height="48"
+                                    Padding="14,0"
+                                    BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                                    BorderThickness="0,0,0,1">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="3*" MinWidth="220" />
+                                        <ColumnDefinition Width="136" />
+                                        <ColumnDefinition Width="136" />
+                                        <ColumnDefinition Width="90" />
+                                        <ColumnDefinition Width="64" />
+                                        <ColumnDefinition Width="46" />
+                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="68" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Status + File Icon + Name + Domain + Badges -->
+                                    <Grid Grid.Column="0" ColumnSpacing="10" VerticalAlignment="Center" Padding="0,0,8,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Width="28" Height="28" CornerRadius="6" Background="{StaticResource ZingSurfaceCardBrush}">
+                                            <FontIcon x:ConnectionId='30'                                          FontSize="12"                                               />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <TextBlock x:ConnectionId='26'
+                                                                                         
+                                                    Style="{StaticResource ZingBodyTextStyle}"
+                                                    FontWeight="Medium"
+                                                    TextTrimming="CharacterEllipsis" />
+                                                <Border x:ConnectionId='27'
+                                                                                                            
+                                                    Background="{StaticResource ZingAccentSoftBrush}"
+                                                    CornerRadius="4"
+                                                    Padding="4,1">
+                                                    <TextBlock x:ConnectionId='29'                                          FontFamily="{StaticResource ZingMonoFont}" FontSize="9.5" Foreground="{StaticResource ZingAccentBrush}" />
+                                                </Border>
+                                                <FontIcon x:ConnectionId='28'
+                                                                                                          
+                                                    Glyph="&#xEA18;"
+                                                    FontSize="11"
+                                                    Foreground="{StaticResource ZingTextMutedBrush}"
+                                                    ToolTipService.ToolTip="Incognito / RAM-only session" />
+                                            </StackPanel>
+                                            <TextBlock x:ConnectionId='25'
+                                                                                   
+                                                FontSize="11"
+                                                Foreground="{StaticResource ZingTextMutedBrush}"
+                                                TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- Size / Downloaded -->
+                                    <TextBlock x:ConnectionId='17'
+                                        Grid.Column="1"
+                                                                                
+                                        Style="{StaticResource ZingTelemetryTextStyle}"
+                                        FontSize="11.5"
+                                        Foreground="{StaticResource ZingTextSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+
+                                    <!-- Hardware-Composited ScaleTransform Progress Bar -->
+                                    <Grid Grid.Column="2" VerticalAlignment="Center" Margin="0,0,10,0">
+                                        <Border Height="6" CornerRadius="3" Background="{StaticResource ZingBorderSubtleBrush}" />
+                                        <Rectangle x:ConnectionId='23'
+                                            Height="6"
+                                            RadiusX="3"
+                                            RadiusY="3"
+                                            HorizontalAlignment="Stretch"
+                                                                                   
+                                            RenderTransformOrigin="0,0.5">
+                                            <Rectangle.RenderTransform>
+                                                <ScaleTransform x:ConnectionId='24'                                              />
+                                            </Rectangle.RenderTransform>
+                                        </Rectangle>
+                                    </Grid>
+
+                                    <!-- Speed -->
+                                    <TextBlock x:ConnectionId='18'
+                                        Grid.Column="3"
+                                                                                 
+                                        Style="{StaticResource ZingTelemetryTextStyle}"
+                                        FontSize="11.5"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center" />
+
+                                    <!-- ETA -->
+                                    <TextBlock x:ConnectionId='19'
+                                        Grid.Column="4"
+                                                                               
+                                        Style="{StaticResource ZingTelemetryTextStyle}"
+                                        FontSize="11.5"
+                                        Foreground="{StaticResource ZingTextSecondaryBrush}"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center" />
+
+                                    <!-- Connections -->
+                                    <TextBlock x:ConnectionId='20'
+                                        Grid.Column="5"
+                                                                                       
+                                        Style="{StaticResource ZingTelemetryTextStyle}"
+                                        FontSize="11.5"
+                                        Foreground="{StaticResource ZingTextSecondaryBrush}"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center" />
+
+                                    <!-- Queue Pill -->
+                                    <Border
+                                        Grid.Column="6"
+                                        Background="{StaticResource ZingSurfaceCardBrush}"
+                                        BorderBrush="{StaticResource ZingBorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="6,2"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center">
+                                        <TextBlock x:ConnectionId='22'
+                                                                                
+                                            FontFamily="{StaticResource ZingMonoFont}"
+                                            FontSize="10"
+                                            Foreground="{StaticResource ZingTextSecondaryBrush}"
+                                            TextTrimming="CharacterEllipsis" />
+                                    </Border>
+
+                                    <!-- Created Date -->
+                                    <TextBlock x:ConnectionId='21'
+                                        Grid.Column="7"
+                                                                                   
+                                        Style="{StaticResource ZingTelemetryTextStyle}"
+                                        FontSize="11"
+                                        Foreground="{StaticResource ZingTextMutedBrush}"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Grid>
+
+                <!-- Phase 3 Site Grabber & Periodic Sync Workspace Host (lazy-instantiated) -->
+                <ContentPresenter x:ConnectionId='7'
+                    x:Name="GrabberSyncHost"
+                    Grid.Row="1"
+                    Visibility="Collapsed" />
+
+                <!-- Non-Blocking Toast Stack Overlay -->
+                <ItemsRepeater x:ConnectionId='8'
+                    x:Name="ToastStack"
+                    Grid.Row="1"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="16">
+                    <ItemsRepeater.Layout>
+                        <StackLayout Spacing="8" />
+                    </ItemsRepeater.Layout>
+                    <ItemsRepeater.ItemTemplate>
+                        <DataTemplate                                  >
+                            <Border x:ConnectionId='10'
+                                Width="320"
+                                Background="{StaticResource ZingSurfaceElevatedBrush}"
+                                BorderBrush="{StaticResource ZingBorderStrongBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="12">
+                                <StackPanel Spacing="6">
+                                    <Grid>
+                                        <TextBlock x:ConnectionId='12'                       FontWeight="SemiBold" FontSize="12.5" />
+                                        <Button x:ConnectionId='13'
+                                                             
+                                                                         
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Padding="4"
+                                            HorizontalAlignment="Right">
+                                            <FontIcon Glyph="&#xE711;" FontSize="10" />
+                                        </Button>
+                                    </Grid>
+                                    <TextBlock x:ConnectionId='11'                         FontSize="11.5" Foreground="{StaticResource ZingTextSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
+            </Grid>
+
+            <!-- SECTION 3: Slide-In 60 Hz Live Inspector Drawer -->
+            <controls:InspectorDrawer x:ConnectionId='5'
+                x:Name="InspectorDrawerControl"
+                Grid.Column="2"
+                Visibility="Collapsed"
+                                                          
+                                                         />
+        </Grid>
+    </Grid>
+</Window>
+

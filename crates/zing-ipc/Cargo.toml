@@ -7,18 +7,24 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bytes.workspace = true
-chrono.workspace = true
-futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
+tokio = { version = "1.44", default-features = false, features = ["io-util", "net", "time"] }
 url.workspace = true
 uuid.workspace = true
-windows-sys.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { version = "1.44", default-features = false, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

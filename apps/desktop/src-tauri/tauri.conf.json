@@ -27,23 +27,6 @@
         "shadow": true,
         "visible": false,
         "dragDropEnabled": true
-      },
-      {
-        "label": "basket",
-        "title": "Zing Drop Basket",
-        "url": "index.html#basket",
-        "width": 148,
-        "height": 50,
-        "resizable": false,
-        "maximizable": false,
-        "minimizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": true,
-        "visible": false,
-        "dragDropEnabled": true
       }
     ],
     "security": {

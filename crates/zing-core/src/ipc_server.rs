@@ -48,8 +48,16 @@ pub async fn serve_named_pipe_with_timeout(
 ) -> std::io::Result<()> {
     let mut server = PipeServer::bind(pipe_name)?;
     let started_at = Instant::now();
+    let client_permits = Arc::new(tokio::sync::Semaphore::new(64));
 
     loop {
+        let permit = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = client_permits.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
         let conn = tokio::select! {
             _ = shutdown.cancelled() => break,
             res = server.accept() => res?,
@@ -58,6 +66,7 @@ pub async fn serve_named_pipe_with_timeout(
         let engine = engine.clone();
         let shutdown_clone = shutdown.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = conn;
             loop {
                 let read_res = tokio::select! {

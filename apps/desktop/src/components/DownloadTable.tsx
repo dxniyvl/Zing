@@ -187,7 +187,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         ? "var(--state-paused)"
         : "var(--accent)";
 
-    const domain = extractDomain(item.url);
+    const domain = useMemo(() => extractDomain(item.url), [item.url]);
 
     return (
       <div
@@ -246,7 +246,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     className="relative h-full w-full overflow-hidden rounded-full"
                     style={{
                       transformOrigin: "0 50%",
-                      willChange: "transform",
+                      willChange: isActive ? "transform" : undefined,
                       backgroundColor: barColor,
                     }}
                   >
@@ -472,21 +472,28 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
   const handleSelect = useCallback(
     (e: React.MouseEvent, id: string) => {
+      const curItems = itemsRef.current;
+      const curSelected = selectedIdsRef.current;
       if (e.shiftKey && lastClickedRef.current) {
-        const startIdx = items.findIndex((x) => x.id === lastClickedRef.current);
-        const endIdx = items.findIndex((x) => x.id === id);
+        const startIdx = curItems.findIndex((x) => x.id === lastClickedRef.current);
+        const endIdx = curItems.findIndex((x) => x.id === id);
         if (startIdx >= 0 && endIdx >= 0) {
           const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-          const next = new Set(e.ctrlKey || e.metaKey ? selectedIds : []);
-          for (let i = lo; i <= hi; i++) next.add(items[i].id);
+          const next = new Set(e.ctrlKey || e.metaKey ? curSelected : []);
+          for (let i = lo; i <= hi; i++) next.add(curItems[i].id);
           onSelectionChange(next);
           return;
         }
       }
       if (e.ctrlKey || e.metaKey) {
-        const next = new Set(selectedIds);
+        const next = new Set(curSelected);
         if (next.has(id)) next.delete(id);
         else next.add(id);
         onSelectionChange(next);
@@ -495,19 +502,19 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       }
       lastClickedRef.current = id;
     },
-    [items, selectedIds, onSelectionChange]
+    [onSelectionChange]
   );
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent, item: DownloadSummary) => {
       e.preventDefault();
-      if (!selectedIds.has(item.id)) {
+      if (!selectedIdsRef.current.has(item.id)) {
         onSelectionChange(new Set([item.id]));
         lastClickedRef.current = item.id;
       }
       setCtxMenu({ x: e.clientX, y: e.clientY, item });
     },
-    [selectedIds, onSelectionChange]
+    [onSelectionChange]
   );
 
   // Virtualized slice bounds
@@ -585,7 +592,10 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           ref={scrollRef}
           role="grid"
           aria-rowcount={items.length}
-          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          onScroll={(e) => {
+            const quantized = Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT) * ROW_HEIGHT;
+            setScrollTop((prev) => (prev === quantized ? prev : quantized));
+          }}
           className="zing-table-viewport relative flex-1 overflow-y-auto"
         >
           <div style={{ height: totalHeight, position: "relative" }}>

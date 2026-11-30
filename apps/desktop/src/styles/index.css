@@ -118,7 +118,6 @@ body,
   font-size: 13px;
   line-height: 18px;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
   user-select: none;
 }
 

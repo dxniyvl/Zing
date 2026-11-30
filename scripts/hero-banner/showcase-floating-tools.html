@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, initial-scale=1.0" />
+<title>Zing — Floating Video Pill & Drop Basket</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1080px;
+    height: 500px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+  }
+  .canvas-root {
+    position: relative;
+    width: 1080px;
+    height: 500px;
+    background:
+      radial-gradient(540px 300px at 30% 25%, rgba(124, 131, 247, 0.16), transparent 72%),
+      radial-gradient(460px 280px at 76% 65%, rgba(56, 189, 248, 0.12), transparent 72%),
+      #08080B;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  #fx-canvas {
+    position: absolute;
+    inset: 0;
+    width: 1080px;
+    height: 500px;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(ellipse 78% 72% at 50% 42%, rgba(0,0,0,0.9) 10%, transparent 86%);
+    mask-image: radial-gradient(ellipse 78% 72% at 50% 42%, rgba(0,0,0,0.9) 10%, transparent 86%);
+  }
+  .header {
+    position: relative;
+    z-index: 5;
+    padding-top: 26px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+  .title {
+    margin-top: 10px;
+    font-size: 32px;
+    font-weight: 750;
+    letter-spacing: -0.032em;
+    line-height: 1.12;
+  }
+  .title-accent {
+    background: linear-gradient(90deg, #E4E4E7 0%, #818CF8 35%, #38BDF8 68%, #E4E4E7 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .cards-row {
+    position: relative;
+    z-index: 5;
+    margin-top: 32px;
+    width: 960px;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 56px;
+    align-items: center;
+  }
+  /* Left Panel: Shadow DOM Floating Video Pill on Web Video */
+  .panel-card {
+    border-radius: 16px;
+    background: rgba(18, 18, 22, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255,255,255,0.08);
+    padding: 18px 20px;
+  }
+  .panel-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .panel-kicker {
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #71717A;
+  }
+  .panel-chip {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    color: #A5B4FC;
+    background: rgba(124, 131, 247, 0.14);
+    border: 1px solid rgba(124, 131, 247, 0.28);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .yt-pill-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: #121216;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    margin-bottom: 10px;
+  }
+  .yt-pill-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .yt-pill-left img {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+  }
+  .yt-pill-title {
+    font-size: 12.5px;
+    font-weight: 620;
+    color: #FAFAFA;
+  }
+  .yt-pill-sub {
+    font-size: 10px;
+    color: #71717A;
+  }
+  .yt-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    color: #22C55E;
+  }
+  .g-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #22C55E;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.85);
+  }
+  .fmt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .fmt-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .fmt-row.selected {
+    background: rgba(124, 131, 247, 0.14);
+    border-color: rgba(124, 131, 247, 0.42);
+  }
+  .fmt-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #FAFAFA;
+  }
+  .fmt-meta {
+    font-size: 10px;
+    color: #A1A1AA;
+  }
+  .fmt-tag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: #C7D2FE;
+    background: rgba(255, 255, 255, 0.06);
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  /* Right Panel: Always-on-Top Floating Drop Basket */
+  .basket-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    padding: 24px 20px;
+  }
+  .drag-url-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px dashed rgba(56, 189, 248, 0.45);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    color: #7DD3FC;
+  }
+  .real-basket {
+    width: 248px;
+    border-radius: 14px;
+    background: #141418;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.75), 0 0 28px rgba(124, 131, 247, 0.16);
+    padding: 13px 16px 15px;
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    position: relative;
+    overflow: hidden;
+  }
+  .real-basket img {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+  }
+  .rb-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .rb-speed {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 18px;
+    font-weight: 700;
+    color: #FAFAFA;
+  }
+  .rb-sub {
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+  .rb-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .rb-shimmer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 55%;
+    background: linear-gradient(90deg, transparent 0%, #818CF8 45%, #38BDF8 65%, transparent 100%);
+  }
+  .basket-hints {
+    font-size: 10.5px;
+    color: #71717A;
+    text-align: center;
+    line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+<div class="canvas-root">
+  <canvas id="fx-canvas" width="2160" height="1000"></canvas>
+  <div class="dot-grid"></div>
+
+  <div class="header">
+    <div class="pill-badge">Browser Extension &amp; Desktop Pill &middot; &lt; 5 ms Native Host</div>
+    <h1 class="title">Catch 4K videos &amp; <span class="title-accent" id="title-accent">drag links anywhere.</span></h1>
+  </div>
+
+  <div class="cards-row">
+    <!-- Left: Floating Video Pill -->
+    <div class="panel-card" id="card-left">
+      <div class="panel-top">
+        <span class="panel-kicker">Shadow DOM Video Pill</span>
+        <span class="panel-chip">yt-dlp + FFmpeg</span>
+      </div>
+      <div class="yt-pill-hdr">
+        <div class="yt-pill-left">
+          <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="" />
+          <div>
+            <div class="yt-pill-title">Download with Zing</div>
+            <div class="yt-pill-sub">YouTube &middot; HLS &middot; DASH &middot; 1,000+ sites</div>
+          </div>
+        </div>
+        <span class="yt-live"><span class="g-dot" id="g-dot"></span>Connected</span>
+      </div>
+      <div class="fmt-list">
+        <div class="fmt-row selected" id="fmt-0">
+          <div>
+            <div class="fmt-name">2160p60 4K HDR</div>
+            <div class="fmt-meta">Lossless FFmpeg mux &middot; Subtitles</div>
+          </div>
+          <span class="fmt-tag">MP4</span>
+        </div>
+        <div class="fmt-row" id="fmt-1">
+          <div>
+            <div class="fmt-name">1080p60 Full HD</div>
+            <div class="fmt-meta">VP9 / AV1 + Opus audio</div>
+          </div>
+          <span class="fmt-tag">MKV</span>
+        </div>
+        <div class="fmt-row" id="fmt-2">
+          <div>
+            <div class="fmt-name">Audio Only Extract</div>
+            <div class="fmt-meta">Best bitrate &middot; Instant tags</div>
+          </div>
+          <span class="fmt-tag">MP3 / M4A</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Always-on-Top Floating Drop Basket -->
+    <div class="panel-card basket-stage" id="card-right">
+      <div class="panel-top" style="width:100%; margin-bottom:2px;">
+        <span class="panel-kicker">Floating Drop Basket</span>
+        <span class="panel-chip">Always on top</span>
+      </div>
+
+      <div class="drag-url-pill" id="drag-pill">
+        <span>&#8627;</span>
+        <span>https://releases.ubuntu.com/...iso</span>
+      </div>
+
+      <div class="real-basket">
+        <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="" />
+        <div class="rb-text">
+          <span class="rb-speed">44.2 MB/s</span>
+          <span class="rb-sub">1 active &middot; 8 streams</span>
+        </div>
+        <div class="rb-bar"><div class="rb-shimmer" id="rb-shimmer"></div></div>
+      </div>
+
+      <div class="basket-hints">
+        Drop any URL, <code>.txt</code>, or <code>.ef2</code> batch list.<br />
+        Double-click to open Zing &middot; Right-click for quick actions.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const fx = document.getElementById('fx-canvas').getContext('2d');
+  const titleAccent = document.getElementById('title-accent');
+  const gDot = document.getElementById('g-dot');
+  const cardLeft = document.getElementById('card-left');
+  const cardRight = document.getElementById('card-right');
+  const dragPill = document.getElementById('drag-pill');
+  const rbShimmer = document.getElementById('rb-shimmer');
+  const fmts = [0, 1, 2].map(i => document.getElementById(`fmt-${i}`));
+
+  window.renderFrame = function(t) {
+    const a = t * Math.PI * 2;
+    titleAccent.style.backgroundPosition = `${(50 + 45 * Math.sin(a)).toFixed(2)}% 50%`;
+    gDot.style.opacity = (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(a * 2))).toFixed(3);
+
+    cardLeft.style.transform = `translate3d(0, ${(Math.sin(a) * 2.5).toFixed(2)}px, 0)`;
+    cardRight.style.transform = `translate3d(0, ${(Math.sin(a + 2.2) * 2.5).toFixed(2)}px, 0)`;
+
+    // Gentle hover bob on dragged URL pill
+    dragPill.style.transform = `translate3d(0, ${(Math.sin(a * 2) * 3.5).toFixed(2)}px, 0)`;
+
+    // Forward-only shimmer across Drop Basket hairline
+    const sx = -60 + ((t * 2) % 1) * 220;
+    rbShimmer.style.left = `${sx.toFixed(1)}%`;
+
+    // Cycle highlighted format option cleanly
+    const fIdx = Math.floor(t * 3) % 3;
+    fmts.forEach((el, idx) => {
+      el.className = idx === fIdx ? 'fmt-row selected' : 'fmt-row';
+    });
+
+    // Animated native IPC pulse bridge between left & right cards
+    fx.save();
+    fx.setTransform(2, 0, 0, 2, 0, 0);
+    fx.clearRect(0, 0, 1080, 500);
+    fx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+    fx.lineWidth = 1.4;
+    fx.setLineDash([4, 5]);
+    fx.lineDashOffset = -t * 36;
+    fx.beginPath();
+    fx.moveTo(576, 290);
+    fx.lineTo(632, 290);
+    fx.stroke();
+
+    const u = (t * 2) % 1;
+    const px = 576 + 56 * u;
+    fx.setLineDash([]);
+    fx.fillStyle = '#38BDF8';
+    fx.globalAlpha = Math.sin(u * Math.PI);
+    fx.beginPath();
+    fx.arc(px, 290, 2.8, 0, Math.PI * 2);
+    fx.fill();
+    fx.restore();
+  };
+  window.renderFrame(0);
+})();
+</script>
+</body>
+</html>

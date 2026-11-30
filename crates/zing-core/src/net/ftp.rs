@@ -790,9 +790,26 @@ enum DataChannelOpener {
     Active(TcpListener),
 }
 
-/// Builds a `rustls` TLS connector loading Windows/OS native root certificates
+/// Builds (or returns a cached) `rustls` TLS connector loading Windows/OS native root certificates
 /// (`rustls-native-certs`), bundled `webpki-roots`, and any optional extra DER roots.
 pub fn build_tls_connector_with_roots(extra_ca_der: &[Vec<u8>]) -> Result<TlsConnector, CoreError> {
+    if extra_ca_der.is_empty() {
+        static DEFAULT_TLS: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
+        let connector = DEFAULT_TLS.get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = root_store.add(cert);
+            }
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            TlsConnector::from(Arc::new(cfg))
+        });
+        return Ok(connector.clone());
+    }
+
     let mut root_store = rustls::RootCertStore::empty();
 
     let native = rustls_native_certs::load_native_certs();
@@ -980,62 +997,91 @@ pub async fn download_ftp_with_options(
     let _conn_guard = ActiveConnGuard(telemetry);
     telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
 
-    let mut buf = vec![0u8; FTP_BUF_BYTES];
+    const FTP_WRITE_SLAB_BYTES: usize = 256 * 1024;
+    let mut read_buf = vec![0u8; FTP_BUF_BYTES];
+    let mut write_slab = Vec::with_capacity(FTP_WRITE_SLAB_BYTES);
     let mut last_checkpoint = Instant::now();
     let mut last_checkpointed_offset = offset;
+
+    let flush_ftp_slab = async |slab: &mut Vec<u8>, off: &mut u64| -> Result<(), CoreError> {
+        if slab.is_empty() {
+            return Ok(());
+        }
+        let len = slab.len();
+        let f_write = file.clone();
+        let write_buf = std::mem::take(slab);
+        let write_off = *off;
+        let (write_res, mut returned_buf) = tokio::task::spawn_blocking(move || {
+            let r = write_all_at(&f_write, write_off, &write_buf);
+            (r, write_buf)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))?;
+        returned_buf.clear();
+        *slab = returned_buf;
+        write_res.map_err(CoreError::Io)?;
+        *off += len as u64;
+        telemetry.downloaded_bytes.store(*off, Ordering::Relaxed);
+        Ok(())
+    };
 
     let transfer_res: Result<(), CoreError> = loop {
         let read_res = run_cancellable_io(
             cancel,
             opts.io_timeout,
             "FTP data stream read failed",
-            data_stream.read(&mut buf),
+            data_stream.read(&mut read_buf),
         )
         .await;
 
         match read_res {
-            Ok(0) => break Ok(()),
+            Ok(0) => {
+                if let Err(err) = flush_ftp_slab(&mut write_slab, &mut offset).await {
+                    break Err(err);
+                }
+                break Ok(());
+            }
             Ok(n) => {
                 if let Err(err) = limiter.acquire(n, cancel).await {
                     break Err(err);
                 }
-                let f_write = file.clone();
-                let write_buf = std::mem::take(&mut buf);
-                let write_off = offset;
-                let (write_res, returned_buf) = match tokio::task::spawn_blocking(move || {
-                    let r = write_all_at(&f_write, write_off, &write_buf[..n]);
-                    (r, write_buf)
-                })
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(e) => break Err(CoreError::Internal(e.to_string())),
-                };
-                buf = returned_buf;
-                if let Err(io_err) = write_res {
-                    break Err(CoreError::Io(io_err));
+                let mut slice = &read_buf[..n];
+                let mut flush_err = None;
+                while !slice.is_empty() {
+                    let room = FTP_WRITE_SLAB_BYTES.saturating_sub(write_slab.len());
+                    let take = slice.len().min(room);
+                    write_slab.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    if write_slab.len() >= FTP_WRITE_SLAB_BYTES
+                        && let Err(err) = flush_ftp_slab(&mut write_slab, &mut offset).await
+                    {
+                        flush_err = Some(err);
+                        break;
+                    }
                 }
-                offset += n as u64;
-                telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+                if let Some(err) = flush_err {
+                    break Err(err);
+                }
+                telemetry
+                    .downloaded_bytes
+                    .store(offset + write_slab.len() as u64, Ordering::Relaxed);
 
                 if let Some(ref cp) = checkpoint
                     && last_checkpoint.elapsed() >= cp.interval
-                    && offset > last_checkpointed_offset
+                    && (offset + write_slab.len() as u64) > last_checkpointed_offset
                 {
-                    let f_clone = file.clone();
-                    let synced = tokio::task::spawn_blocking(move || f_clone.sync_data())
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .is_some();
-                    if synced {
-                        let _ = cp.db.update_downloaded_bytes_async(cp.download_id, offset).await;
-                        last_checkpointed_offset = offset;
+                    if let Err(err) = flush_ftp_slab(&mut write_slab, &mut offset).await {
+                        break Err(err);
                     }
+                    let _ = cp.db.update_downloaded_bytes_async(cp.download_id, offset).await;
+                    last_checkpointed_offset = offset;
                     last_checkpoint = Instant::now();
                 }
             }
-            Err(err) => break Err(err),
+            Err(err) => {
+                let _ = flush_ftp_slab(&mut write_slab, &mut offset).await;
+                break Err(err);
+            }
         }
     };
 

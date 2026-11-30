@@ -356,6 +356,7 @@ fn finalize_representation(
     mpd_base: Option<&str>,
     period_base: Option<&str>,
     eff_dur: Option<f64>,
+    expand_segments: bool,
     video_variants: &mut Vec<(MediaVideoVariant, DashRepresentation)>,
     audio_tracks: &mut Vec<(MediaAudioTrack, DashRepresentation)>,
     subtitle_tracks: &mut Vec<(MediaSubtitleTrack, DashRepresentation)>,
@@ -391,16 +392,21 @@ fn finalize_representation(
         "audio".to_string()
     };
 
-    let merged_tmpl = merge_segment_template(rep.seg_template.as_ref(), adapt.seg_template.as_ref());
-    let (init_url, segments) = resolve_rep_segments(
-        &rep_url_base,
-        &rep.id,
-        rep.bandwidth,
-        eff_dur,
-        merged_tmpl.as_ref(),
-        rep.seg_list.as_ref().or(adapt.seg_list.as_ref()),
-        rep.base_url.as_deref(),
-    )?;
+    let (init_url, segments) = if expand_segments {
+        let merged_tmpl =
+            merge_segment_template(rep.seg_template.as_ref(), adapt.seg_template.as_ref());
+        resolve_rep_segments(
+            &rep_url_base,
+            &rep.id,
+            rep.bandwidth,
+            eff_dur,
+            merged_tmpl.as_ref(),
+            rep.seg_list.as_ref().or(adapt.seg_list.as_ref()),
+            rep.base_url.as_deref(),
+        )?
+    } else {
+        (None, Vec::new())
+    };
 
     let dash_rep = DashRepresentation {
         id: rep.id.clone(),
@@ -468,8 +474,22 @@ fn finalize_representation(
     Ok(())
 }
 
-/// Parses an MPEG-DASH `.mpd` XML manifest.
+/// Parses an MPEG-DASH `.mpd` XML manifest, expanding all segment URLs.
 pub fn parse_mpd(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
+    parse_mpd_inner(base_url, xml, true)
+}
+
+/// Parses an MPEG-DASH `.mpd` XML manifest for track/variant metadata only,
+/// skipping full segment URL expansion (avoids allocating up to 1M URLs during probe).
+pub fn parse_mpd_metadata_only(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
+    parse_mpd_inner(base_url, xml, false)
+}
+
+fn parse_mpd_inner(
+    base_url: &str,
+    xml: &str,
+    expand_segments: bool,
+) -> Result<DashManifest, CoreError> {
     let root_url = Url::parse(base_url)
         .map_err(|e| CoreError::Media(format!("invalid DASH URL '{base_url}': {e}")))?;
 
@@ -606,6 +626,7 @@ pub fn parse_mpd(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
                             mpd_base.as_deref(),
                             period_base.as_deref(),
                             eff_dur,
+                            expand_segments,
                             &mut video_variants,
                             &mut audio_tracks,
                             &mut subtitle_tracks,
@@ -728,6 +749,7 @@ pub fn parse_mpd(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
                             mpd_base.as_deref(),
                             period_base.as_deref(),
                             eff_dur,
+                            expand_segments,
                             &mut video_variants,
                             &mut audio_tracks,
                             &mut subtitle_tracks,

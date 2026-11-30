@@ -149,8 +149,13 @@ pub fn is_cold_start_allowed(method: &str) -> bool {
     )
 }
 
+const MAX_IN_FLIGHT_RPCS: usize = 16;
+
 /// Runs the Native Messaging Host relay loop over arbitrary `AsyncRead`/`AsyncWrite` streams
 /// (real `stdin`/`stdout` in production, or in-memory `tokio::io::duplex` in tests).
+///
+/// Dispatches up to `MAX_IN_FLIGHT_RPCS` Named Pipe calls concurrently so slow media probes
+/// (e.g. `yt-dlp` on YouTube) never head-of-line block concurrent `ext.intercept_download` calls.
 pub async fn run_relay<R, W>(
     mut reader: R,
     mut writer: W,
@@ -160,113 +165,195 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    #[cfg(windows)]
-    let client = PipeClient::new(cfg.pipe_name.clone());
-    let mut last_cold_start: Option<Instant> = None;
+    let last_cold_start = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let mut in_flight: tokio::task::JoinSet<Value> = tokio::task::JoinSet::new();
+    let mut stdin_eof = false;
 
-    while let Some(raw_msg) = read_native_message(&mut reader).await? {
-        let (req_id, client_kind, method, params) =
-            match parse_browser_request(&raw_msg, cfg.default_client) {
-                Ok(parsed) => parsed,
-                Err((id, err)) => {
-                    write_native_message(&mut writer, &err_envelope(id, err)).await?;
-                    continue;
+    while !stdin_eof || !in_flight.is_empty() {
+        if !stdin_eof && in_flight.len() < MAX_IN_FLIGHT_RPCS {
+            tokio::select! {
+                msg_res = read_native_message(&mut reader) => {
+                    match msg_res? {
+                        Some(raw_msg) => {
+                            let (req_id, client_kind, method, params) =
+                                match parse_browser_request(&raw_msg, cfg.default_client) {
+                                    Ok(parsed) => parsed,
+                                    Err((id, err)) => {
+                                        write_native_message(&mut writer, &err_envelope(id, err)).await?;
+                                        continue;
+                                    }
+                                };
+                            let pipe_name = cfg.pipe_name.clone();
+                            let desktop_exe = cfg.desktop_exe_path.clone();
+                            let cold_start_timeout = cfg.cold_start_timeout;
+                            let cold_start_guard = last_cold_start.clone();
+                            in_flight.spawn(async move {
+                                dispatch_relay_rpc(
+                                    pipe_name,
+                                    desktop_exe,
+                                    cold_start_timeout,
+                                    cold_start_guard,
+                                    req_id,
+                                    client_kind,
+                                    method,
+                                    params,
+                                )
+                                .await
+                            });
+                        }
+                        None => {
+                            stdin_eof = true;
+                        }
+                    }
                 }
-            };
+                Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Ok(response) = done {
+                        write_native_message(&mut writer, &response).await?;
+                    }
+                }
+            }
+        } else if let Some(done) = in_flight.join_next().await {
+            if let Ok(response) = done {
+                write_native_message(&mut writer, &response).await?;
+            }
+        }
+    }
 
-        let response = {
-            #[cfg(windows)]
-            {
-                let first = client
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_relay_rpc(
+    pipe_name: String,
+    desktop_exe_path: Option<PathBuf>,
+    cold_start_timeout: Duration,
+    last_cold_start: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+    req_id: String,
+    client_kind: ClientKind,
+    method: String,
+    params: Value,
+) -> Value {
+    #[cfg(windows)]
+    {
+        let client = PipeClient::new(pipe_name);
+        let may_cold_start = is_cold_start_allowed(&method) && desktop_exe_path.is_some();
+        let retry_params = if may_cold_start {
+            Some(params.clone())
+        } else {
+            None
+        };
+
+        let first = client
+            .call_with_timeout(
+                client_kind,
+                method.clone(),
+                params,
+                Duration::from_millis(300),
+            )
+            .await;
+
+        match first {
+            Ok(val) => {
+                if let Ok(mut g) = last_cold_start.lock() {
+                    *g = None;
+                }
+                ok_envelope(req_id, val)
+            }
+            Err(IpcError::Rpc(rpc_err)) => {
+                if let Ok(mut g) = last_cold_start.lock() {
+                    *g = None;
+                }
+                err_envelope(req_id, rpc_err)
+            }
+            Err(IpcError::Io(io_err)) if io_err.raw_os_error() == Some(2) && may_cold_start => {
+                let should_spawn = last_cold_start
+                    .lock()
+                    .map(|mut g| {
+                        let ready = g
+                            .map(|t| t.elapsed() >= COLD_START_COOLDOWN)
+                            .unwrap_or(true);
+                        if ready {
+                            *g = Some(Instant::now());
+                        }
+                        ready
+                    })
+                    .unwrap_or(false);
+
+                if !should_spawn {
+                    return err_envelope(
+                        req_id,
+                        RpcError::new(
+                            ErrorCode::InternalError,
+                            format!("Zing desktop app is not reachable: {io_err}"),
+                            true,
+                        ),
+                    );
+                }
+
+                if let Some(ref exe) = desktop_exe_path {
+                    let _ = spawn_desktop_background(exe);
+                }
+                match client
                     .call_with_timeout(
                         client_kind,
-                        method.clone(),
-                        params.clone(),
-                        Duration::from_millis(300),
+                        method,
+                        retry_params.unwrap_or(Value::Null),
+                        cold_start_timeout,
                     )
-                    .await;
-
-                let cold_start_ready = last_cold_start
-                    .map(|t| t.elapsed() >= COLD_START_COOLDOWN)
-                    .unwrap_or(true);
-
-                match first {
+                    .await
+                {
                     Ok(val) => {
-                        // Reset cold-start guard once the desktop pipe is healthy so a future
-                        // handoff after the user quits Zing can cold-start cleanly again.
-                        last_cold_start = None;
+                        if let Ok(mut g) = last_cold_start.lock() {
+                            *g = None;
+                        }
                         ok_envelope(req_id, val)
                     }
                     Err(IpcError::Rpc(rpc_err)) => {
-                        last_cold_start = None;
+                        if let Ok(mut g) = last_cold_start.lock() {
+                            *g = None;
+                        }
                         err_envelope(req_id, rpc_err)
-                    }
-                    Err(IpcError::Io(io_err))
-                        if io_err.raw_os_error() == Some(2)
-                            && is_cold_start_allowed(&method)
-                            && cold_start_ready
-                            && cfg.desktop_exe_path.is_some() =>
-                    {
-                        // ERROR_FILE_NOT_FOUND on an active handoff RPC -> cold-start Zing minimized
-                        last_cold_start = Some(Instant::now());
-                        if let Some(ref exe) = cfg.desktop_exe_path {
-                            let _ = spawn_desktop_background(exe);
-                        }
-                        match client
-                            .call_with_timeout(
-                                client_kind,
-                                method,
-                                params,
-                                cfg.cold_start_timeout,
-                            )
-                            .await
-                        {
-                            Ok(val) => {
-                                last_cold_start = None;
-                                ok_envelope(req_id, val)
-                            }
-                            Err(IpcError::Rpc(rpc_err)) => {
-                                last_cold_start = None;
-                                err_envelope(req_id, rpc_err)
-                            }
-                            Err(e) => err_envelope(
-                                req_id,
-                                RpcError::new(
-                                    ErrorCode::InternalError,
-                                    format!("failed to connect to Zing engine after cold start: {e}"),
-                                    true,
-                                ),
-                            ),
-                        }
                     }
                     Err(e) => err_envelope(
                         req_id,
                         RpcError::new(
                             ErrorCode::InternalError,
-                            format!("Zing desktop app is not reachable: {e}"),
+                            format!("failed to connect to Zing engine after cold start: {e}"),
                             true,
                         ),
                     ),
                 }
             }
-            #[cfg(not(windows))]
-            {
-                let _ = (client_kind, method, params, &mut last_cold_start);
-                err_envelope(
-                    req_id,
-                    RpcError::new(
-                        ErrorCode::InternalError,
-                        "Named Pipe relay is only supported on Windows",
-                        false,
-                    ),
-                )
-            }
-        };
-
-        write_native_message(&mut writer, &response).await?;
+            Err(e) => err_envelope(
+                req_id,
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    format!("Zing desktop app is not reachable: {e}"),
+                    true,
+                ),
+            ),
+        }
     }
-
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            pipe_name,
+            desktop_exe_path,
+            cold_start_timeout,
+            last_cold_start,
+            client_kind,
+            method,
+            params,
+        );
+        err_envelope(
+            req_id,
+            RpcError::new(
+                ErrorCode::InternalError,
+                "Named Pipe relay is only supported on Windows",
+                false,
+            ),
+        )
+    }
 }
 
 /// Entrypoint shared by both `zing-nmh.exe` and `idm-native-host.exe`.

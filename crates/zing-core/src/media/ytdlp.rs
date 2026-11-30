@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
 use crate::media::downloader::compute_stream_key;
 use crate::media::ffmpeg::{
-    JobObjectGuard, drain_stderr_tail, resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job,
+    JobObjectGuard, resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, wait_with_bounded_output,
 };
 use crate::media::tools_manager::{
     default_managed_tools_dir, managed_ytdlp_path, resolve_deno_binary_in,
@@ -876,67 +876,13 @@ fn apply_common_ytdlp_args(
 /// unbounded memory) and rolling-tail `stderr` from a spawned `yt-dlp` child process with a
 /// timeout and guaranteed Job Object teardown on overflow or timeout.
 async fn read_bounded_child_output(
-    mut child: Child,
-    mut job_guard: Option<JobObjectGuard>,
+    child: Child,
+    job_guard: Option<JobObjectGuard>,
     max_stdout: usize,
     max_stderr: usize,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, String), CoreError> {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let stdout_task = tokio::spawn(async move {
-        let mut out = Vec::new();
-        if let Some(out_io) = stdout {
-            let mut limited = out_io.take((max_stdout as u64).saturating_add(1));
-            limited.read_to_end(&mut out).await?;
-        }
-        Ok::<Vec<u8>, std::io::Error>(out)
-    });
-
-    let stderr_task = tokio::spawn(async move {
-        if let Some(err_io) = stderr {
-            drain_stderr_tail(err_io, max_stderr).await
-        } else {
-            String::new()
-        }
-    });
-
-    let io_future = async {
-        let out_res = stdout_task
-            .await
-            .map_err(|e| CoreError::Media(format!("yt-dlp stdout task error: {e}")))?
-            .map_err(|e| CoreError::Media(format!("yt-dlp stdout read error: {e}")))?;
-        if out_res.len() > max_stdout {
-            let _ = child.kill().await;
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(Duration::from_secs(2)).await;
-            }
-            stderr_task.abort();
-            return Err(CoreError::Media(format!(
-                "yt-dlp output exceeded {} MiB safety limit",
-                (max_stdout / (1024 * 1024)).max(1)
-            )));
-        }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| CoreError::Media(format!("yt-dlp wait error: {e}")))?;
-        let stderr_str = stderr_task.await.unwrap_or_default();
-        Ok((status, out_res, stderr_str))
-    };
-
-    match tokio::time::timeout(timeout, io_future).await {
-        Ok(res) => res,
-        Err(_) => {
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(Duration::from_secs(2)).await;
-            }
-            Err(CoreError::Media(
-                "timed out waiting for yt-dlp subprocess".to_string(),
-            ))
-        }
-    }
+    wait_with_bounded_output(child, job_guard, max_stdout, max_stderr, timeout, "yt-dlp").await
 }
 
 fn stderr_indicates_js_runtime_issue(stderr: &str) -> bool {
@@ -1102,15 +1048,15 @@ pub fn parse_ytdlp_manifest_json(
     let formats = json
         .get("formats")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut video_variants: Vec<MediaVideoVariant> = Vec::new();
     let mut audio_tracks: Vec<MediaAudioTrack> = Vec::new();
     let mut any_non_drm_format = false;
     let mut any_drm_format = root_drm;
 
-    for fmt in &formats {
+    for fmt in formats {
         let fmt_drm = fmt
             .get("has_drm")
             .or_else(|| fmt.get("_has_drm"))
@@ -1440,8 +1386,8 @@ pub fn parse_ytdlp_playlist_json(
     let raw_entries = json
         .get("entries")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut entries = Vec::with_capacity(raw_entries.len().min(MAX_PLAYLIST_ENTRIES));
     for (idx, item) in raw_entries.iter().take(MAX_PLAYLIST_ENTRIES).enumerate() {
@@ -1852,24 +1798,35 @@ pub async fn run_ytdlp_download(
                 match reader.read_until(b'\n', &mut raw).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let line = String::from_utf8_lossy(&raw).into_owned();
+                        let mut line = String::from_utf8_lossy(&raw).into_owned();
                         if let Some(parsed) = parse_ytdlp_stdout_line(&line) {
                             let _ = stderr_progress_tx.try_send(parsed);
                             continue;
                         }
+                        if line.len() > MAX_YTDLP_STDERR_BYTES {
+                            // Keep trailing end of an oversized single line without wiping diagnostics.
+                            let mut start = line.len().saturating_sub(MAX_YTDLP_STDERR_BYTES);
+                            while start < line.len() && !line.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            line = line[start..].to_string();
+                        }
                         total_bytes = total_bytes.saturating_add(line.len());
                         tail_lines.push_back(line);
-                        while total_bytes > MAX_YTDLP_STDERR_BYTES {
+                        while total_bytes > MAX_YTDLP_STDERR_BYTES && tail_lines.len() > 1 {
                             if let Some(front) = tail_lines.pop_front() {
                                 total_bytes = total_bytes.saturating_sub(front.len());
                             } else {
                                 break;
                             }
                         }
+                        if raw.capacity() > 16 * 1024 {
+                            raw = Vec::with_capacity(256);
+                        }
                     }
                 }
             }
-            let mut out = String::with_capacity(total_bytes);
+            let mut out = String::with_capacity(total_bytes.min(MAX_YTDLP_STDERR_BYTES));
             for line in tail_lines {
                 out.push_str(&line);
             }
@@ -1880,6 +1837,7 @@ pub async fn run_ytdlp_download(
         rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate first tick
         rate_tick.tick().await;
+        let mut pending_rate_change: Option<(Option<u64>, Instant)> = None;
 
         let mut stdout_reader = stdout.map(BufReader::new);
         let mut raw_line = Vec::with_capacity(256);
@@ -1903,13 +1861,27 @@ pub async fn run_ytdlp_download(
                     return Err(CoreError::Cancelled);
                 }
                 _ = rate_tick.tick(), if current_state == DownloadState::Downloading => {
-                    if rate_budget.effective_limit_bps() != spawned_limit_bps {
-                        let _ = child.kill().await;
-                        if let Some(job) = job_guard.take() {
-                            job.terminate_and_wait(Duration::from_secs(2)).await;
+                    let cur_limit = rate_budget.effective_limit_bps();
+                    if cur_limit == spawned_limit_bps {
+                        pending_rate_change = None;
+                    } else {
+                        let now = Instant::now();
+                        match pending_rate_change {
+                            Some((prev_target, since)) if prev_target == cur_limit => {
+                                // Coalesce rapid slider drags / concurrent job churn with 750ms debounce.
+                                if now.duration_since(since) >= Duration::from_millis(750) {
+                                    let _ = child.kill().await;
+                                    if let Some(job) = job_guard.take() {
+                                        job.terminate_and_wait(Duration::from_secs(2)).await;
+                                    }
+                                    stderr_task.abort();
+                                    continue 'spawn_loop;
+                                }
+                            }
+                            _ => {
+                                pending_rate_change = Some((cur_limit, now));
+                            }
                         }
-                        stderr_task.abort();
-                        continue 'spawn_loop;
                     }
                     continue;
                 }

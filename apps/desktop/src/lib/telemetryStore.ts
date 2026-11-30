@@ -329,13 +329,20 @@ class TelemetryStore {
   /** Snaps an item's metrics & progress bar immediately on discrete state transition. */
   snapItem(id: string, ratio: number, dlBytes: number, totalBytes: number | null, bps = 0) {
     const clamped = Math.max(0, Math.min(1, ratio));
-    const avg = this.itemSpeedAvg.get(id);
-    if (avg) {
-      avg.reset(bps);
-    }
-    const etaEst = this.itemEtaEst.get(id);
-    if (etaEst) {
-      etaEst.reset();
+    if (clamped >= 1 && bps === 0) {
+      // Completed download no longer needs rolling speed/ETA estimators or sparkline ring buffer.
+      this.itemSpeedAvg.delete(id);
+      this.itemEtaEst.delete(id);
+      this.speedHistory.delete(id);
+    } else {
+      const avg = this.itemSpeedAvg.get(id);
+      if (avg) {
+        avg.reset(bps);
+      }
+      const etaEst = this.itemEtaEst.get(id);
+      if (etaEst) {
+        etaEst.reset();
+      }
     }
     this.items.set(id, {
       dlBytes,

@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+const MAX_CLIPBOARD_SCAN_BYTES: usize = 512 * 1024;
 
 /// Deduplicated bounded ring buffer for previously observed clipboard URLs so the same
 /// clipboard content never triggers duplicate capture prompts.
@@ -43,9 +46,20 @@ impl ClipboardDeduplicator {
     }
 }
 
+fn has_supported_scheme_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"ftp://"))
+        || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"ftps://"))
+}
+
 /// Extracts clean, valid downloadable URLs (`http`, `https`, `ftp`, `ftps`) from arbitrary
 /// clipboard or dropped text (plain URLs, newline lists, or HTML anchor text).
 pub fn extract_download_urls(text: &str) -> Vec<String> {
+    if text.len() > MAX_CLIPBOARD_SCAN_BYTES {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut local_seen = HashSet::new();
 
@@ -53,15 +67,7 @@ pub fn extract_download_urls(text: &str) -> Vec<String> {
         let candidate = raw_token
             .trim_start_matches(['(', '[', '{', ',', ';'])
             .trim_end_matches([')', ']', '}', ',', ';', '!', '.', ':']);
-        if candidate.is_empty() {
-            continue;
-        }
-        let lower = candidate.to_ascii_lowercase();
-        if !(lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ftp://")
-            || lower.starts_with("ftps://"))
-        {
+        if candidate.is_empty() || !has_supported_scheme_prefix(candidate) {
             continue;
         }
         if let Ok(parsed) = url::Url::parse(candidate)
@@ -92,10 +98,12 @@ pub fn clipboard_sequence_number() -> u32 {
 }
 
 /// Spawns a lightweight background clipboard URL watcher that emits `"zing://clipboard-urls"`
-/// to the desktop UI when enabled and new downloadable URLs are copied.
+/// to the `main` window when enabled and new downloadable URLs are copied.
+/// Parks at 0 Hz on `wake` whenever disabled.
 pub fn spawn_clipboard_watcher(
     app: AppHandle,
     enabled: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     shutdown: CancellationToken,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -103,9 +111,26 @@ pub fn spawn_clipboard_watcher(
         let mut dedup = ClipboardDeduplicator::new(256);
 
         loop {
+            if !enabled.load(Ordering::Relaxed) {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = wake.notified() => {
+                        // Snapshot current sequence when re-enabled so stale pre-enable clipboard
+                        // contents are not retroactively captured.
+                        last_seq = clipboard_sequence_number();
+                        continue;
+                    }
+                }
+            }
+
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = wake.notified() => continue,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+
+            if !enabled.load(Ordering::Relaxed) {
+                continue;
             }
 
             let seq = clipboard_sequence_number();
@@ -114,16 +139,15 @@ pub fn spawn_clipboard_watcher(
             }
             last_seq = seq;
 
-            if !enabled.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            if let Ok(text) = app.clipboard().read_text() {
+            let app_clone = app.clone();
+            let text_res =
+                tokio::task::spawn_blocking(move || app_clone.clipboard().read_text()).await;
+            if let Ok(Ok(text)) = text_res {
                 let urls = extract_download_urls(&text);
                 if !urls.is_empty() {
                     let fresh = dedup.filter_new(urls);
                     if !fresh.is_empty() {
-                        let _ = app.emit("zing://clipboard-urls", fresh);
+                        let _ = app.emit_to("main", "zing://clipboard-urls", fresh);
                     }
                 }
             }

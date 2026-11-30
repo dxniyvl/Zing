@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -32,7 +32,7 @@ import type {
   ThemeMode,
   ToolsInstallProgressEvent,
 } from "@zing/protocol";
-import { ACCENT_PRESETS, computeAccentTokens, normalizeHex } from "../lib/accent";
+import { ACCENT_PRESETS, applyAccentToDocument, computeAccentTokens, normalizeHex } from "../lib/accent";
 import { formatBytes } from "../lib/format";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
 import { api, isTauriRuntime } from "../lib/ipc";
@@ -75,8 +75,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { t } = useI18n();
   const { snappy, silk, exit, reduced } = useZingMotion(settings.reduced_motion);
   const [tab, setTab] = useState<SettingsTab>("appearance");
-  const [draft, setDraft] = useState<AppSettings>(structuredClone(settings));
+  const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [hexInput, setHexInput] = useState(settings.accent_hex);
+  const accentTimerRef = useRef<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [systemPing, setSystemPing] = useState<SystemPingResult | null>(null);
@@ -93,21 +94,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let cancelled = false;
     api
       .getBrowserIntegrationStatus()
-      .then(setBrowserStatus)
+      .then((s) => {
+        if (!cancelled) setBrowserStatus(s);
+      })
       .catch(() => {});
     api
       .ping()
-      .then(setSystemPing)
+      .then((p) => {
+        if (!cancelled) setSystemPing(p);
+      })
       .catch(() => {});
     setCheckingToolsUpdates(true);
     const checkPromise = onRefreshToolsStatus
       ? onRefreshToolsStatus(true)
-      : api.getToolsStatus(true).then(setLocalToolsStatus);
+      : api.getToolsStatus(true).then((s) => {
+          if (!cancelled) setLocalToolsStatus(s);
+        });
     checkPromise
       .catch(() => {})
-      .finally(() => setCheckingToolsUpdates(false));
+      .finally(() => {
+        if (!cancelled) setCheckingToolsUpdates(false);
+      });
+    return () => {
+      cancelled = true;
+      if (accentTimerRef.current !== null) {
+        window.clearTimeout(accentTimerRef.current);
+        accentTimerRef.current = null;
+      }
+    };
   }, [onRefreshToolsStatus]);
 
   const handleInstallBrowsers = async () => {
@@ -155,7 +172,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setHexInput(raw);
     const norm = normalizeHex(raw);
     if (norm) {
-      applyImmediateAppearance({ accent_hex: norm });
+      setDraft((d) => ({ ...d, accent_hex: norm }));
+      // Live preview in CSS at 60fps; debounce SQLite persistence to avoid RPC storms while dragging.
+      applyAccentToDocument(norm, effectiveTheme);
+      if (accentTimerRef.current !== null) {
+        window.clearTimeout(accentTimerRef.current);
+      }
+      accentTimerRef.current = window.setTimeout(() => {
+        accentTimerRef.current = null;
+        onUpdateSettings({ accent_hex: norm }).catch(() => {});
+      }, 200);
     }
   };
 

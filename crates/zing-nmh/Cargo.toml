@@ -22,13 +22,12 @@ path = "src/bin/idm_native_host.rs"
 zing-ipc.workspace = true
 
 anyhow.workspace = true
-bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "io-std", "io-util", "net", "process", "time"] }
+tokio = { version = "1.44", default-features = false, features = ["rt", "io-std", "io-util", "net", "time", "macros"] }
 uuid.workspace = true
-windows-sys.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 zing-core.workspace = true

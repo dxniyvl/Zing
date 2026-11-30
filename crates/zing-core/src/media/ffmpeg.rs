@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use zing_ipc::MediaToolSource;
@@ -156,35 +156,27 @@ pub async fn verify_ffmpeg_version(bin: &Path) -> Result<String, CoreError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let (child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
+    let (child, job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
         CoreError::InvalidUrl(format!("failed to execute ffmpeg at {}: {e}", bin.display()))
     })?;
-    let output = match tokio::time::timeout(
+    let (status, stdout_bytes, _) = wait_with_bounded_output(
+        child,
+        job_guard,
+        64 * 1024,
+        0,
         std::time::Duration::from_secs(8),
-        child.wait_with_output(),
+        "ffmpeg -version",
     )
     .await
-    {
-        Ok(res) => res.map_err(|e| {
-            CoreError::InvalidUrl(format!("failed waiting for ffmpeg -version: {e}"))
-        })?,
-        Err(_) => {
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(std::time::Duration::from_secs(2)).await;
-            }
-            return Err(CoreError::InvalidUrl(
-                "timed out verifying ffmpeg -version".to_string(),
-            ));
-        }
-    };
+    .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(CoreError::InvalidUrl(format!(
             "configured ffmpeg binary exited with status {}",
-            output.status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1)
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_ffmpeg_version_banner(&stdout, "ffmpeg").ok_or_else(|| {
         CoreError::InvalidUrl(
             "configured binary does not appear to be ffmpeg (missing 'ffmpeg version' output)"
@@ -202,35 +194,27 @@ pub async fn verify_ffprobe_binary(bin: &Path) -> Result<String, CoreError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let (child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
+    let (child, job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
         CoreError::InvalidUrl(format!("failed to execute ffprobe at {}: {e}", bin.display()))
     })?;
-    let output = match tokio::time::timeout(
+    let (status, stdout_bytes, _) = wait_with_bounded_output(
+        child,
+        job_guard,
+        64 * 1024,
+        0,
         std::time::Duration::from_secs(8),
-        child.wait_with_output(),
+        "ffprobe -version",
     )
     .await
-    {
-        Ok(res) => res.map_err(|e| {
-            CoreError::InvalidUrl(format!("failed waiting for ffprobe -version: {e}"))
-        })?,
-        Err(_) => {
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(std::time::Duration::from_secs(2)).await;
-            }
-            return Err(CoreError::InvalidUrl(
-                "timed out verifying ffprobe -version".to_string(),
-            ));
-        }
-    };
+    .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(CoreError::InvalidUrl(format!(
             "ffprobe binary exited with status {}",
-            output.status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1)
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_ffmpeg_version_banner(&stdout, "ffprobe").ok_or_else(|| {
         CoreError::InvalidUrl(
             "binary does not appear to be ffprobe (missing 'ffprobe version' output)".to_string(),
@@ -490,6 +474,7 @@ fn resume_process_threads(pid: u32) {
 pub(crate) fn spawn_in_kill_on_close_job(
     cmd: &mut Command,
 ) -> std::io::Result<(Child, Option<JobObjectGuard>)> {
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -507,49 +492,112 @@ pub(crate) fn spawn_in_kill_on_close_job(
     }
 }
 
-/// Drains a byte stream line-by-line using lossy UTF-8 decoding (never aborting on non-UTF-8
-/// Windows OEM/metadata bytes) and retains a rolling tail of up to `max_bytes` so trailing fatal
-/// `ERROR:` / DRM diagnostics are always preserved.
+/// Drains a byte stream in fixed 4 KiB chunks into a bounded ring buffer (`max_bytes`) and
+/// decodes lossy UTF-8 once at EOF. Guarantees strictly O(1) memory even when a subprocess
+/// emits gigabytes of `\r`-delimited progress lines without newlines or non-UTF-8 OEM bytes.
 pub(crate) async fn drain_stderr_tail<R: AsyncRead + Unpin>(
-    err_io: R,
+    mut err_io: R,
     max_bytes: usize,
 ) -> String {
-    let mut reader = BufReader::new(err_io);
-    let mut raw = Vec::with_capacity(256);
-    let mut tail_lines: VecDeque<String> = VecDeque::new();
-    let mut total_bytes = 0usize;
+    let mut ring: VecDeque<u8> = VecDeque::with_capacity(max_bytes.min(16 * 1024));
+    let mut chunk = [0u8; 4096];
 
     loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let mut line = String::from_utf8_lossy(&raw).into_owned();
-                if line.len() > max_bytes {
-                    // Keep the trailing end of an oversized single line
-                    let mut start = line.len().saturating_sub(max_bytes);
-                    while start < line.len() && !line.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    line = line[start..].to_string();
+        match err_io.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if max_bytes == 0 {
+                    continue;
                 }
-                total_bytes += line.len();
-                tail_lines.push_back(line);
-                while total_bytes > max_bytes && tail_lines.len() > 1 {
-                    if let Some(front) = tail_lines.pop_front() {
-                        total_bytes = total_bytes.saturating_sub(front.len());
+                let slice = if n >= max_bytes {
+                    ring.clear();
+                    &chunk[n - max_bytes..n]
+                } else {
+                    let overflow = ring.len().saturating_add(n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        ring.drain(..overflow);
                     }
-                }
+                    &chunk[..n]
+                };
+                ring.extend(slice.iter().copied());
             }
-            Err(_) => break,
         }
     }
 
-    let mut out = String::with_capacity(total_bytes.min(max_bytes));
-    for l in tail_lines {
-        out.push_str(&l);
+    let bytes: Vec<u8> = ring.into_iter().collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Concurrently drains bounded `stdout` (strictly capped at `max_stdout` bytes) and rolling-tail
+/// `stderr` (`max_stderr` bytes) from a spawned child process with timeout and guaranteed
+/// child + Job Object + reader-task cleanup on timeout or overflow.
+pub(crate) async fn wait_with_bounded_output(
+    mut child: Child,
+    mut job_guard: Option<JobObjectGuard>,
+    max_stdout: usize,
+    max_stderr: usize,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, String), CoreError> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(out_io) = stdout {
+            let mut limited = out_io.take((max_stdout as u64).saturating_add(1));
+            limited.read_to_end(&mut out).await?;
+        }
+        Ok::<Vec<u8>, std::io::Error>(out)
+    });
+
+    let mut stderr_task = tokio::spawn(async move {
+        if let Some(err_io) = stderr {
+            drain_stderr_tail(err_io, max_stderr).await
+        } else {
+            String::new()
+        }
+    });
+
+    let wait_res = tokio::time::timeout(timeout, async {
+        let out_res = (&mut stdout_task)
+            .await
+            .map_err(|e| CoreError::Media(format!("{label} stdout task error: {e}")))?
+            .map_err(|e| CoreError::Media(format!("{label} stdout read error: {e}")))?;
+        if out_res.len() > max_stdout {
+            let _ = child.kill().await;
+            if let Some(job) = job_guard.take() {
+                job.terminate_and_wait(std::time::Duration::from_secs(2)).await;
+            }
+            stderr_task.abort();
+            return Err(CoreError::Media(format!(
+                "{label} output exceeded {} KiB safety limit",
+                (max_stdout / 1024).max(1)
+            )));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| CoreError::Media(format!("{label} wait error: {e}")))?;
+        let stderr_str = (&mut stderr_task).await.unwrap_or_default();
+        Ok((status, out_res, stderr_str))
+    })
+    .await;
+
+    match wait_res {
+        Ok(res) => res,
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            if let Some(job) = job_guard.take() {
+                job.terminate_and_wait(std::time::Duration::from_secs(2)).await;
+            }
+            Err(CoreError::Media(format!(
+                "timed out waiting for {label} subprocess"
+            )))
+        }
     }
-    out
 }
 
 #[cfg(not(windows))]
@@ -895,27 +943,25 @@ pub async fn probe_with_ffprobe(
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
 
-    let (child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
+    let (child, job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
         CoreError::Media(format!("failed to spawn ffprobe at {}: {e}", ffprobe_bin.display()))
     })?;
-    let output = tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-            if let Some(job) = job_guard.take() {
-                job.terminate_and_wait(std::time::Duration::from_secs(2)).await;
-            }
-            return Err(CoreError::Media("ffprobe timed out after 30s".to_string()));
-        }
-        res = child.wait_with_output() => {
-            res.map_err(|e| CoreError::Media(format!("ffprobe failed: {e}")))?
-        }
-    };
-    if !output.status.success() {
+    let (status, stdout_bytes, _) = wait_with_bounded_output(
+        child,
+        job_guard,
+        4 * 1024 * 1024,
+        0,
+        std::time::Duration::from_secs(30),
+        "ffprobe",
+    )
+    .await?;
+    if !status.success() {
         return Err(CoreError::Media(format!(
             "ffprobe exited with status {}",
-            output.status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1)
         )));
     }
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let json: serde_json::Value = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| CoreError::Media(format!("invalid ffprobe JSON: {e}")))?;
 
     let duration_seconds = json
@@ -927,8 +973,8 @@ pub async fn probe_with_ffprobe(
     let streams = json
         .get("streams")
         .and_then(|s| s.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let has_video = streams
         .iter()
         .any(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("video"));

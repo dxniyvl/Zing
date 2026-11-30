@@ -1,43 +1,78 @@
-import browser from "webextension-polyfill";
 import { isExtractorWatchUrl } from "../shared/media-sniffer";
 import { deduplicatePageLinks } from "../shared/rules";
-import type { BypassModifier, ExtensionMessage } from "../shared/types";
+import type { BypassModifier, ExtensionConfig, ExtensionMessage } from "../shared/types";
 import { ZingMediaPill } from "./media-pill";
+import {
+  addRuntimeMessageListener,
+  getLocalStorageKey,
+  onLocalStorageChanged,
+  sendRuntimeMessage,
+} from "./runtime";
 
+const CONFIG_STORAGE_KEY = "zing.ext.config";
 const mediaPill = new ZingMediaPill();
 
+let configuredBypassModifier: BypassModifier = "alt";
 let lastHeld = false;
 let lastMod: BypassModifier = "alt";
+
+void getLocalStorageKey(CONFIG_STORAGE_KEY).then((raw) => {
+  const cfg = raw as Partial<ExtensionConfig> | undefined;
+  if (cfg?.bypassModifier) configuredBypassModifier = cfg.bypassModifier;
+});
+onLocalStorageChanged(CONFIG_STORAGE_KEY, (raw) => {
+  const cfg = raw as Partial<ExtensionConfig> | undefined;
+  if (cfg?.bypassModifier) {
+    configuredBypassModifier = cfg.bypassModifier;
+    if (configuredBypassModifier === "none" && lastHeld) {
+      reportModifier(false, lastMod);
+    }
+  }
+});
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
 
 function reportModifier(held: boolean, modifier: BypassModifier) {
   if (held === lastHeld && modifier === lastMod) return;
   lastHeld = held;
   lastMod = modifier;
-  try {
-    void browser.runtime
-      .sendMessage({
-        type: "modifier_state",
-        held,
-        modifier,
-      } satisfies ExtensionMessage)
-      .catch(() => {});
-  } catch {
-    // Ignore when extension context reloads
-  }
+  void sendRuntimeMessage({
+    type: "modifier_state",
+    held,
+    modifier,
+  } satisfies ExtensionMessage);
 }
 
-function activeModifierFromEvent(e: KeyboardEvent): { held: boolean; mod: BypassModifier } {
-  if (e.ctrlKey && e.altKey) return { held: true, mod: "ctrl_alt" };
-  if (e.altKey) return { held: true, mod: "alt" };
-  if (e.shiftKey) return { held: true, mod: "shift" };
-  return { held: false, mod: lastMod };
+function isConfiguredModifierHeld(e: KeyboardEvent): boolean {
+  switch (configuredBypassModifier) {
+    case "ctrl_alt":
+      return e.ctrlKey && e.altKey;
+    case "alt":
+      return e.altKey && !e.ctrlKey;
+    case "shift":
+      return e.shiftKey;
+    case "none":
+    default:
+      return false;
+  }
 }
 
 window.addEventListener(
   "keydown",
   (e) => {
-    const { held, mod } = activeModifierFromEvent(e);
-    if (held) reportModifier(true, mod);
+    if (configuredBypassModifier === "none" || isEditableTarget(e.target)) return;
+    if (isConfiguredModifierHeld(e)) {
+      reportModifier(true, configuredBypassModifier);
+    }
   },
   { passive: true }
 );
@@ -45,8 +80,10 @@ window.addEventListener(
 window.addEventListener(
   "keyup",
   (e) => {
-    const { held, mod } = activeModifierFromEvent(e);
-    reportModifier(held, mod);
+    if (!lastHeld) return;
+    if (!isConfiguredModifierHeld(e)) {
+      reportModifier(false, lastMod);
+    }
   },
   { passive: true }
 );
@@ -59,7 +96,7 @@ window.addEventListener(
   { passive: true }
 );
 
-browser.runtime.onMessage.addListener((raw: unknown) => {
+addRuntimeMessageListener((raw: unknown) => {
   const msg = raw as ExtensionMessage;
   if (!msg) return undefined;
 
@@ -100,17 +137,11 @@ function notifyPageUrlIfChanged() {
   const prevWasExtractor = lastReportedPageUrl !== "" && isExtractorWatchUrl(lastReportedPageUrl);
   lastReportedPageUrl = href;
   if (isExtractorWatchUrl(href) || prevWasExtractor) {
-    try {
-      void browser.runtime
-        .sendMessage({
-          type: "page_url_changed",
-          url: href,
-          title: document.title || undefined,
-        } satisfies ExtensionMessage)
-        .catch(() => {});
-    } catch {
-      // Ignore when extension context reloads
-    }
+    void sendRuntimeMessage({
+      type: "page_url_changed",
+      url: href,
+      title: document.title || undefined,
+    } satisfies ExtensionMessage);
   }
 }
 
@@ -118,24 +149,42 @@ window.addEventListener("yt-navigate-finish", notifyPageUrlIfChanged, { passive:
 window.addEventListener("popstate", notifyPageUrlIfChanged, { passive: true });
 window.addEventListener("hashchange", notifyPageUrlIfChanged, { passive: true });
 
-if (typeof MutationObserver !== "undefined") {
-  const titleTarget = document.querySelector("title") ?? document.head ?? document.documentElement;
-  if (titleTarget) {
-    const navObserver = new MutationObserver(() => {
-      if (window.location.href !== lastReportedPageUrl) {
-        notifyPageUrlIfChanged();
-      }
-    });
-    navObserver.observe(titleTarget, { childList: true, subtree: true, characterData: true });
-  }
+// Never attach a MutationObserver to `document.documentElement` at `document_start`:
+// wait until `<title>` exists and observe strictly `<title>` (no `subtree: true`).
+let navObserver: MutationObserver | null = null;
+function attachTitleNavObserver() {
+  if (navObserver || typeof MutationObserver === "undefined") return;
+  const titleEl = document.querySelector("title");
+  if (!titleEl) return;
+  navObserver = new MutationObserver(() => {
+    if (window.location.href !== lastReportedPageUrl) {
+      notifyPageUrlIfChanged();
+    }
+  });
+  navObserver.observe(titleEl, { childList: true, characterData: true });
 }
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", attachTitleNavObserver, { once: true });
+} else {
+  attachTitleNavObserver();
+}
+
+window.addEventListener(
+  "pagehide",
+  () => {
+    navObserver?.disconnect();
+    navObserver = null;
+    mediaPill.destroy();
+  },
+  { passive: true }
+);
 
 notifyPageUrlIfChanged();
 
 // Hydrate any streams already detected before content script finished loading
-void browser.runtime
-  .sendMessage({ type: "get_tab_media_streams" } satisfies ExtensionMessage)
-  .then((res) => {
+void sendRuntimeMessage({ type: "get_tab_media_streams" } satisfies ExtensionMessage).then(
+  (res) => {
     const data = res as
       | {
           streams?: Parameters<ZingMediaPill["update"]>[0];
