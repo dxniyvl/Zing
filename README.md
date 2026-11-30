@@ -10,8 +10,9 @@
 [![Platform: Windows 10/11 x64][platform-badge]][release-url]
 [![License: MIT][license-badge]][license-url]
 
-[Download](#installation-windows-1011-x64) &nbsp;&middot;&nbsp;
+[Download](#download) &nbsp;&middot;&nbsp;
 [Features](#features) &nbsp;&middot;&nbsp;
+[Compare](#how-zing-compares) &nbsp;&middot;&nbsp;
 [UI &amp; Themes](#interface--themes) &nbsp;&middot;&nbsp;
 [Media Tools](#first-run-media-tools-yt-dlp-ffmpeg-deno) &nbsp;&middot;&nbsp;
 [Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
@@ -58,50 +59,40 @@
 - **Batch downloads and site grabber:** Download numbered link series, mirror websites offline, and keep tracked files updated.
 - **Floating Drop Basket and CLI:** Drag links onto a small floating pill or automate downloads from the command line.
 
-### Under the Hood
+---
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <b>Zero-Freeze Segmented Engine</b><br />
-      Up to 32 parallel HTTP/HTTPS/FTP connections with dynamic work-stealing and direct offset writes into sparse <code>.zingpart</code> files. No end-of-download merge stalls.
-    </td>
-    <td width="50%" valign="top">
-      <b>Crash-Safe Resume &amp; Link Refresh</b><br />
-      Progress checkpoints to SQLite WAL every second. Expired <code>401</code>/<code>403</code>/<code>410</code> links recover safely using a 64-byte canary integrity check.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <b>YouTube, HLS &amp; DASH Video Grabber</b><br />
-      Pick 4K/1080p60 video, playlists, subtitles, or M4A/MP3 audio from the floating in-page pill or <b>Add URL</b>, backed by <code>yt-dlp</code> and lossless <code>ffmpeg</code> muxing.
-    </td>
-    <td width="50%" valign="top">
-      <b>Instant Browser Integration</b><br />
-      Chrome, Edge, Brave, and Firefox extensions hand off cookies and headers over a <code>&lt; 5 ms</code> native host, keeping Incognito sessions strictly in RAM.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <b>Remote ZIP / ZIP64 Preview</b><br />
-      Inspect files inside remote <code>.zip</code> archives over HTTP Range requests (<code>&lt; 5%</code> fetched) and extract only the entries you check.
-    </td>
-    <td width="50%" valign="top">
-      <b>Queues, Scheduler &amp; Power Actions</b><br />
-      Run custom queues on daily or weekday windows with speed caps and automatic sleep, hibernate, or shutdown (with a cancellable 30s countdown).
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <b>Batch Wildcards, .ef2 &amp; Site Grabber</b><br />
-      Expand <code>[001..050]</code> and <code>[a..z]</code> templates, import/export IDM <code>.ef2</code> lists, mirror sites offline, and run Hourly/Daily/Weekly <code>ETag</code> syncs.
-    </td>
-    <td width="50%" valign="top">
-      <b>Native Windows 11 Feel + IDM CLI</b><br />
-      System WebView2 (no bundled Chromium), Mica dark/light themes, custom accent hex, Floating Drop Basket, and full <code>idmctl</code> <code>/d /p /f /n /q /s /a</code> CLI flags.
-    </td>
-  </tr>
-</table>
+<div align="center">
+
+### Download
+
+<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64-setup.exe">
+  <img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" />
+</a>
+&nbsp;&nbsp;
+<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.0-windows-x64-portable.zip">
+  <img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" />
+</a>
+
+<br />
+
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Also available as <a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.0_x64_en-US.msi">.msi installer</a>, browser extensions, and <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
+
+</div>
+
+---
+
+## How Zing Compares
+
+| | **Zing** | **IDM** | **FDM** | **JDownloader 2** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Free & Open Source** | Yes (MIT) | Paid (Closed) | Free (Closed) | Free (Adware installer) |
+| **Modern Windows 11 UI** | Native Mica / Acrylic | Legacy Win32 | Modern (Qt) | Legacy Java Swing |
+| **Multi-Threaded Engine** | Up to 32 (zero-merge) | Up to 32 | Yes | Yes |
+| **Browser Extension & Video Pill** | Chrome, Edge, Brave, Firefox | Yes | Yes | LinkGrabber / MyJD |
+| **YouTube / HLS / DASH** | Built-in (`yt-dlp` + FFmpeg) | Built-in | Limited / Add-on | Built-in |
+| **Remote ZIP Preview** | Yes (HTTP Range) | Yes | No | No |
+| **Site Grabber & CLI** | Built-in + IDM CLI | Built-in + CLI | No | Link crawler |
+| **Lightweight Stack** | Rust + System WebView2 | Native C++ | C++ / Qt | Heavy Java JVM |
 
 ---
 
@@ -264,6 +255,53 @@ idmctl remove <DOWNLOAD_UUID> --delete-file
 | `list`, `pause`, `resume`, `remove [--delete-file]`, `zip-preview`, `daemon` | Management and utility subcommands |
 
 </details>
+
+---
+
+## Under the Hood
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Zero-Freeze Segmented Engine</b><br />
+      Up to 32 parallel HTTP/HTTPS/FTP connections with dynamic work-stealing and direct offset writes into sparse <code>.zingpart</code> files. No end-of-download merge stalls.
+    </td>
+    <td width="50%" valign="top">
+      <b>Crash-Safe Resume &amp; Link Refresh</b><br />
+      Progress checkpoints to SQLite WAL every second. Expired <code>401</code>/<code>403</code>/<code>410</code> links recover safely using a 64-byte canary integrity check.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>YouTube, HLS &amp; DASH Video Grabber</b><br />
+      Pick 4K/1080p60 video, playlists, subtitles, or M4A/MP3 audio from the floating in-page pill or <b>Add URL</b>, backed by <code>yt-dlp</code> and lossless <code>ffmpeg</code> muxing.
+    </td>
+    <td width="50%" valign="top">
+      <b>Instant Browser Integration</b><br />
+      Chrome, Edge, Brave, and Firefox extensions hand off cookies and headers over a <code>&lt; 5 ms</code> native host, keeping Incognito sessions strictly in RAM.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Remote ZIP / ZIP64 Preview</b><br />
+      Inspect files inside remote <code>.zip</code> archives over HTTP Range requests (<code>&lt; 5%</code> fetched) and extract only the entries you check.
+    </td>
+    <td width="50%" valign="top">
+      <b>Queues, Scheduler &amp; Power Actions</b><br />
+      Run custom queues on daily or weekday windows with speed caps and automatic sleep, hibernate, or shutdown (with a cancellable 30s countdown).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Batch Wildcards, .ef2 &amp; Site Grabber</b><br />
+      Expand <code>[001..050]</code> and <code>[a..z]</code> templates, import/export IDM <code>.ef2</code> lists, mirror sites offline, and run Hourly/Daily/Weekly <code>ETag</code> syncs.
+    </td>
+    <td width="50%" valign="top">
+      <b>Native Windows 11 Feel + IDM CLI</b><br />
+      System WebView2 (no bundled Chromium), Mica dark/light themes, custom accent hex, Floating Drop Basket, and full <code>idmctl</code> <code>/d /p /f /n /q /s /a</code> CLI flags.
+    </td>
+  </tr>
+</table>
 
 ---
 
