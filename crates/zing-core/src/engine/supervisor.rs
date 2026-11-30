@@ -1,0 +1,2184 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use http::{HeaderMap, HeaderValue};
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
+use reqwest::{Client, Method, StatusCode};
+use tokio::sync::{Notify, broadcast};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use url::Url;
+use uuid::Uuid;
+use zing_ipc::{
+    AntivirusConfig, AntivirusScanOutcome, ChecksumAlgo, CookieSpec, DownloadState,
+    DownloadSummary, FtpMode, ProxyConfig, SegmentSpan, ServerEvent, SourceKind,
+    redact_url_userinfo, sanitize_error_text,
+};
+
+use crate::antivirus::scan_file;
+use crate::categories::{claim_target_path, match_category, resolve_category_save_dir};
+use crate::engine::segment::{
+    ActiveSegment, MIN_SPLIT_BYTES, SegmentPool, validate_persisted_segments,
+};
+use crate::engine::telemetry::ActiveTelemetry;
+use crate::error::CoreError;
+use crate::limiter::HierarchicalLimiter;
+use crate::net::ftp::{FtpCheckpoint, download_ftp};
+use crate::net::probe::{
+    apply_request_headers, parse_content_range, probe_url_with_context, send_http_with_auth,
+};
+use crate::net::proxy::{build_http_client_with_proxy, expand_proxy_candidates};
+use crate::storage::db::{PersistedDownload, StateDb};
+use crate::storage::file::{
+    compute_md5_file, compute_sha256_file, configure_part_file, finalize_part_file,
+    free_disk_space_bytes, prepare_part_file, to_windows_extended_path, write_all_at,
+};
+use crate::storage::vault::CredentialVault;
+
+const WRITE_SLAB_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSyncCommit {
+    pub sync_item_id: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_length: Option<u64>,
+}
+
+pub struct SupervisorConfig {
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    pub checkpoint_interval_ms: u64,
+    pub auto_route_categories: bool,
+    pub antivirus: AntivirusConfig,
+    pub ffmpeg_path: Option<String>,
+    pub ytdlp_path: Option<String>,
+    pub deno_path: Option<String>,
+    pub managed_tools_dir: Option<PathBuf>,
+    pub active_ytdlp_global: Arc<AtomicU32>,
+    pub active_ytdlp_queue: Arc<AtomicU32>,
+    pub(crate) pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
+}
+
+/// Returns true when a transport/proxy failure should trigger automatic failover to the next
+/// configured proxy candidate or direct fallback.
+fn is_proxy_failover_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Network(_)
+            | CoreError::Proxy(_)
+            | CoreError::HttpStatus {
+                status: 502 | 503 | 504,
+                ..
+            }
+    )
+}
+
+async fn build_proxy_candidate_client(
+    cand_idx: usize,
+    primary_client: &Client,
+    cand_proxy: Option<&ProxyConfig>,
+    shared_client: &Client,
+) -> Result<Client, CoreError> {
+    if cand_idx == 0 {
+        return Ok(primary_client.clone());
+    }
+    match cand_proxy {
+        Some(p) => build_http_client_with_proxy(Some(p)),
+        None => Ok(shared_client.clone()),
+    }
+}
+
+/// Drives a download from `Probing` -> `Downloading` -> `Scanning` -> `Completed` (or `Paused`/`Error`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_download_supervisor(
+    rec: PersistedDownload,
+    is_resume: bool,
+    shared_client: Client,
+    default_proxy: Option<ProxyConfig>,
+    db: StateDb,
+    vault: CredentialVault,
+    limiter: HierarchicalLimiter,
+    max_connections_live: Arc<AtomicU32>,
+    max_connections_notify: Arc<Notify>,
+    telemetry: Arc<ActiveTelemetry>,
+    events_tx: broadcast::Sender<ServerEvent>,
+    cancel: CancellationToken,
+    cfg: SupervisorConfig,
+) -> DownloadSummary {
+    let pending_commits = cfg.pending_sync_commits.clone();
+    let db_c = db.clone();
+    let tx_c = events_tx.clone();
+    let (summary, prev_state) = run_download_supervisor_impl(
+        rec,
+        is_resume,
+        shared_client,
+        default_proxy,
+        db,
+        vault,
+        limiter,
+        max_connections_live,
+        max_connections_notify,
+        telemetry,
+        events_tx,
+        cancel,
+        cfg,
+    )
+    .await;
+
+    if matches!(summary.state, DownloadState::Completed | DownloadState::Error)
+        && let Some(pending) = pending_commits
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&summary.id))
+    {
+        finalize_pending_sync_commit(&db_c, &tx_c, &summary, pending).await;
+    }
+
+    let _ = tx_c.send(ServerEvent::StateChanged {
+        id: summary.id,
+        prev_state,
+        item: summary.clone(),
+    });
+    summary
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download_supervisor_impl(
+    mut rec: PersistedDownload,
+    is_resume: bool,
+    shared_client: Client,
+    default_proxy: Option<ProxyConfig>,
+    db: StateDb,
+    vault: CredentialVault,
+    limiter: HierarchicalLimiter,
+    max_connections_live: Arc<AtomicU32>,
+    max_connections_notify: Arc<Notify>,
+    telemetry: Arc<ActiveTelemetry>,
+    events_tx: broadcast::Sender<ServerEvent>,
+    cancel: CancellationToken,
+    cfg: SupervisorConfig,
+) -> (DownloadSummary, DownloadState) {
+    let id = rec.summary.id;
+    let prev_state = rec.summary.state;
+
+    // 1. Transition -> Probing
+    rec.summary.state = DownloadState::Probing;
+    rec.summary.error = None;
+    telemetry.set_state(DownloadState::Probing);
+    let _ = db
+        .update_download_state_async(id, DownloadState::Probing, None, None)
+        .await;
+    let _ = events_tx.send(ServerEvent::StateChanged {
+        id,
+        prev_state,
+        item: rec.summary.clone(),
+    });
+
+    // Build proxy-configured client when per-download or default proxy is active.
+    let eff_proxy_cfg = rec.proxy.as_ref().or(default_proxy.as_ref());
+    let mut active_proxy_owned: Option<ProxyConfig> = eff_proxy_cfg.cloned();
+    let mut client = match eff_proxy_cfg {
+        Some(p) => match build_http_client_with_proxy(Some(p)) {
+            Ok(c) => c,
+            Err(err) => return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await,
+        },
+        None => shared_client.clone(),
+    };
+
+    // 2. Branch to yt-dlp or HLS/DASH pipeline when applicable, otherwise HTTP/FTP probe + transfer
+    let (pre_scanning_state, part_path) = if rec.summary.source_kind == SourceKind::YtDlp {
+        let mut claimed_fresh = false;
+        if !is_resume {
+            if cfg.auto_route_categories
+                && !rec.explicit_save_dir
+                && let Ok(rules) = db.list_categories_async().await
+            {
+                if rec.explicit_category {
+                    if let Some(dir) = resolve_category_save_dir(&rules, rec.summary.category) {
+                        rec.summary.save_dir = dir;
+                    }
+                } else if let Some(matched) =
+                    match_category(&rules, &rec.summary.url, &rec.summary.filename, None)
+                {
+                    rec.summary.category = matched.kind;
+                    if !matched.save_dir.is_empty() {
+                        rec.summary.save_dir = matched.save_dir;
+                    }
+                } else if let Some(dir) = resolve_category_save_dir(&rules, rec.summary.category) {
+                    rec.summary.save_dir = dir;
+                }
+            }
+
+            let target_dir = PathBuf::from(&rec.summary.save_dir);
+            let desired_name = rec.summary.filename.clone();
+            let policy = rec.conflict_policy;
+            let claimed = match tokio::task::spawn_blocking(move || {
+                claim_target_path(&target_dir, &desired_name, policy)
+            })
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
+                Err(e) => {
+                    return transition_error(
+                        rec,
+                        &CoreError::Internal(e.to_string()),
+                        1,
+                        &db,
+                        &telemetry,
+                        &events_tx,
+                    )
+                    .await;
+                }
+            };
+            rec.summary.filename = claimed
+                .final_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rec.summary.filename)
+                .to_string();
+            rec.part_path = claimed.part_path.to_string_lossy().into_owned();
+            claimed_fresh = !claimed.resume_existing_part;
+            // Close handle so yt-dlp's output can replace `.zingpart` cleanly on Windows.
+            drop(claimed.file);
+
+            let new_scratch =
+                PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id));
+            if claimed.resume_existing_part
+                && let Ok(Some((prior, _))) = db
+                    .find_resumable_by_part_path_async(rec.part_path.clone(), id)
+                    .await
+                && prior.summary.id != id
+            {
+                let prior_scratch = PathBuf::from(&prior.summary.save_dir)
+                    .join(format!(".zing_{}", prior.summary.id));
+                let _ = adopt_media_scratch_dir(&prior_scratch, &new_scratch).await;
+                if prior.summary.downloaded_bytes > 0 {
+                    rec.summary.downloaded_bytes = prior.summary.downloaded_bytes;
+                    telemetry
+                        .downloaded_bytes
+                        .store(prior.summary.downloaded_bytes, Ordering::Relaxed);
+                }
+                if rec.summary.total_bytes.is_none() {
+                    rec.summary.total_bytes = prior.summary.total_bytes;
+                }
+            }
+            let _ = tokio::fs::create_dir_all(to_windows_extended_path(&new_scratch)).await;
+            let _ = db.upsert_download_async(rec.clone()).await;
+        }
+
+        let part_path = PathBuf::from(&rec.part_path);
+        let rate_budget = crate::media::YtDlpRateBudget {
+            limiter: limiter.clone(),
+            active_global: cfg.active_ytdlp_global.clone(),
+            active_queue: cfg.active_ytdlp_queue.clone(),
+        };
+        match crate::media::run_ytdlp_download(
+            &mut rec.summary,
+            &part_path,
+            rec.media_selection.as_ref(),
+            cfg.ytdlp_path.as_deref(),
+            cfg.ffmpeg_path.as_deref(),
+            cfg.deno_path.as_deref(),
+            cfg.managed_tools_dir.as_deref(),
+            active_proxy_owned.as_ref(),
+            &rec.headers,
+            &rec.cookies,
+            rec.ephemeral_session,
+            &rate_budget,
+            &db,
+            cfg.checkpoint_interval_ms,
+            &telemetry,
+            &events_tx,
+            &cancel,
+        )
+        .await
+        {
+            Ok(pre_state) => (pre_state, part_path),
+            Err(CoreError::Cancelled) => {
+                return transition_paused(rec, &db, &telemetry, &events_tx).await;
+            }
+            Err(err) => {
+                // Only remove the 0-byte `.zingpart` and empty scratch dir when no `.part` or
+                // partial files were written yet; if partial files exist, preserve `.zingpart`
+                // so `retry()` recognizes `media_scratch_exists && part_exists` (`is_resume = true`).
+                let scratch_dir = PathBuf::from(&rec.summary.save_dir)
+                    .join(format!(".zing_{}", rec.summary.id));
+                let has_partial_files =
+                    std::fs::read_dir(to_windows_extended_path(&scratch_dir))
+                        .ok()
+                        .is_some_and(|mut it| {
+                            it.any(|entry| {
+                                entry
+                                    .ok()
+                                    .and_then(|e| e.file_name().into_string().ok())
+                                    .is_some_and(|name| !name.starts_with(".zing_cookies_"))
+                            })
+                        });
+                if !has_partial_files {
+                    if claimed_fresh
+                        && tokio::fs::metadata(to_windows_extended_path(&part_path))
+                            .await
+                            .is_ok_and(|m| m.len() == 0)
+                    {
+                        let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                    }
+                    let _ = tokio::fs::remove_dir_all(to_windows_extended_path(&scratch_dir)).await;
+                }
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+        }
+    } else if matches!(rec.summary.source_kind, SourceKind::Hls | SourceKind::Dash)
+        || rec.media_selection.is_some()
+    {
+            let mut claimed_fresh = false;
+            if !is_resume {
+                if cfg.auto_route_categories
+                    && !rec.explicit_save_dir
+                    && let Ok(rules) = db.list_categories_async().await
+                {
+                    if rec.explicit_category {
+                        if let Some(dir) = resolve_category_save_dir(&rules, rec.summary.category) {
+                            rec.summary.save_dir = dir;
+                        }
+                    } else if let Some(matched) = match_category(
+                        &rules,
+                        &rec.summary.url,
+                        &rec.summary.filename,
+                        None,
+                    ) {
+                        rec.summary.category = matched.kind;
+                        if !matched.save_dir.is_empty() {
+                            rec.summary.save_dir = matched.save_dir;
+                        }
+                    }
+                }
+
+                let target_dir = PathBuf::from(&rec.summary.save_dir);
+                let desired_name = rec.summary.filename.clone();
+                let policy = rec.conflict_policy;
+                let claimed = match tokio::task::spawn_blocking(move || {
+                    claim_target_path(&target_dir, &desired_name, policy)
+                })
+                .await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err)) => {
+                        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                    }
+                    Err(e) => {
+                        return transition_error(
+                            rec,
+                            &CoreError::Internal(e.to_string()),
+                            1,
+                            &db,
+                            &telemetry,
+                            &events_tx,
+                        )
+                        .await;
+                    }
+                };
+                rec.summary.filename = claimed
+                    .final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rec.summary.filename)
+                    .to_string();
+                rec.part_path = claimed.part_path.to_string_lossy().into_owned();
+                claimed_fresh = !claimed.resume_existing_part;
+                // Close handle so ffmpeg can write directly to `.zingpart` on Windows.
+                drop(claimed.file);
+                // Create the per-item scratch dir immediately after claiming `.zingpart` so a
+                // pause before the first segment checkpoint still recognizes this item as resumable
+                // without triggering self-conflict under Prompt/AutoRename.
+                let scratch_dir =
+                    PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id));
+                if claimed.resume_existing_part
+                    && let Ok(Some((prior, _))) = db
+                        .find_resumable_by_part_path_async(rec.part_path.clone(), id)
+                        .await
+                    && prior.summary.id != id
+                {
+                    let prior_scratch = PathBuf::from(&prior.summary.save_dir)
+                        .join(format!(".zing_{}", prior.summary.id));
+                    let _ = adopt_media_scratch_dir(&prior_scratch, &scratch_dir).await;
+                    if prior.summary.downloaded_bytes > 0 {
+                        rec.summary.downloaded_bytes = prior.summary.downloaded_bytes;
+                        telemetry
+                            .downloaded_bytes
+                            .store(prior.summary.downloaded_bytes, Ordering::Relaxed);
+                    }
+                    if rec.summary.total_bytes.is_none() {
+                        rec.summary.total_bytes = prior.summary.total_bytes;
+                    }
+                }
+                let _ = tokio::fs::create_dir_all(
+                    crate::storage::file::to_windows_extended_path(&scratch_dir),
+                )
+                .await;
+                let _ = db.upsert_download_async(rec.clone()).await;
+            }
+
+            let part_path = PathBuf::from(&rec.part_path);
+            let proxy_candidates = expand_proxy_candidates(eff_proxy_cfg);
+            let mut hls_res: Option<Result<(), CoreError>> = None;
+            let mut last_failover_err: Option<CoreError> = None;
+
+            for (cand_idx, cand_proxy) in proxy_candidates.iter().enumerate() {
+                let is_last_candidate = cand_idx + 1 == proxy_candidates.len();
+                let cand_client = match build_proxy_candidate_client(
+                    cand_idx,
+                    &client,
+                    cand_proxy.as_ref(),
+                    &shared_client,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        last_failover_err = Some(err);
+                        continue;
+                    }
+                };
+                let cand_retries = if is_last_candidate { cfg.max_retries } else { 1 };
+
+                match crate::media::run_hls_dash_download(
+                    &mut rec.summary,
+                    &part_path,
+                    rec.media_selection.as_ref(),
+                    cfg.ffmpeg_path.as_deref(),
+                    &cand_client,
+                    cand_proxy.as_ref(),
+                    &rec.headers,
+                    &rec.cookies,
+                    &db,
+                    &vault,
+                    &limiter,
+                    &max_connections_live,
+                    &max_connections_notify,
+                    cfg.checkpoint_interval_ms,
+                    &telemetry,
+                    &events_tx,
+                    &cancel,
+                    cand_retries,
+                    cfg.retry_base_delay_ms,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        hls_res = Some(Ok(()));
+                        break;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        hls_res = Some(Err(CoreError::Cancelled));
+                        break;
+                    }
+                    Err(err) if !is_last_candidate && is_proxy_failover_error(&err) => {
+                        tracing::warn!(
+                            download_id = %id,
+                            candidate_idx = cand_idx,
+                            error = %err,
+                            "proxy unreachable during HLS/DASH transfer; failing over to next proxy candidate"
+                        );
+                        last_failover_err = Some(err);
+                        continue;
+                    }
+                    Err(err) => {
+                        hls_res = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+
+            let outcome = hls_res.unwrap_or_else(|| {
+                Err(last_failover_err.unwrap_or_else(|| {
+                    CoreError::Proxy("all configured proxy candidates failed".to_string())
+                }))
+            });
+
+            match outcome {
+                Ok(()) => (DownloadState::Merging, part_path),
+                Err(CoreError::Cancelled) => {
+                    return transition_paused(rec, &db, &telemetry, &events_tx).await;
+                }
+                Err(err) => {
+                    // Always remove `.zing_<id>` and empty `.zingpart` on non-resumable errors
+                    // (DRM / missing ffmpeg) or when zero non-empty media segments were downloaded.
+                    let scratch_dir = PathBuf::from(&rec.summary.save_dir)
+                        .join(format!(".zing_{}", rec.summary.id));
+                    let non_resumable_err = matches!(
+                        err,
+                        CoreError::DrmProtected(_)
+                            | CoreError::FfmpegMissing(_)
+                            | CoreError::InvalidUrl(_)
+                            | CoreError::FileConflict { .. }
+                    );
+                    let has_cached_segments = !non_resumable_err
+                        && std::fs::read_dir(
+                            crate::storage::file::to_windows_extended_path(&scratch_dir),
+                        )
+                        .ok()
+                        .is_some_and(|mut it| {
+                            it.any(|entry| {
+                                entry.ok().is_some_and(|e| {
+                                    let is_seg = e
+                                        .file_name()
+                                        .to_str()
+                                        .is_some_and(|n| {
+                                            n.ends_with(".bin") || n.ends_with(".tmp")
+                                        });
+                                    is_seg && e.metadata().is_ok_and(|m| m.len() > 0)
+                                })
+                            })
+                        });
+                    if !has_cached_segments {
+                        if claimed_fresh
+                            && tokio::fs::metadata(
+                                crate::storage::file::to_windows_extended_path(&part_path),
+                            )
+                            .await
+                            .is_ok_and(|m| m.len() == 0)
+                        {
+                            let _ = tokio::fs::remove_file(
+                                crate::storage::file::to_windows_extended_path(&part_path),
+                            )
+                            .await;
+                        }
+                        let _ = tokio::fs::remove_dir_all(
+                            crate::storage::file::to_windows_extended_path(&scratch_dir),
+                        )
+                        .await;
+                    }
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
+            }
+        } else {
+    // 2. Probe remote URL (with automatic proxy failover & retry on transient errors)
+    let proxy_candidates = expand_proxy_candidates(eff_proxy_cfg);
+    let mut probe_opt = None;
+    let mut last_probe_err: Option<CoreError> = None;
+
+    for (cand_idx, cand_proxy) in proxy_candidates.iter().enumerate() {
+        let is_last_candidate = cand_idx + 1 == proxy_candidates.len();
+        let cand_client = match build_proxy_candidate_client(
+            cand_idx,
+            &client,
+            cand_proxy.as_ref(),
+            &shared_client,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                last_probe_err = Some(err);
+                continue;
+            }
+        };
+
+        let cand_retries = if is_last_candidate {
+            cfg.max_retries
+        } else {
+            // Fast failover on dead/unreachable primary proxy before moving to backup
+            1
+        };
+
+        match probe_with_retry(
+            &cand_client,
+            &rec.summary.url,
+            &rec.headers,
+            &rec.cookies,
+            rec.ftp_mode,
+            cand_proxy.as_ref(),
+            &vault,
+            &cancel,
+            cand_retries,
+            cfg.retry_base_delay_ms,
+        )
+        .await
+        {
+            Ok(p) => {
+                client = cand_client;
+                active_proxy_owned = cand_proxy.clone();
+                probe_opt = Some(p);
+                break;
+            }
+            Err(CoreError::Cancelled) => {
+                return transition_paused(rec, &db, &telemetry, &events_tx).await;
+            }
+            Err(err) => {
+                if !is_last_candidate && is_proxy_failover_error(&err) {
+                    tracing::warn!(
+                        download_id = %id,
+                        candidate_idx = cand_idx,
+                        error = %err,
+                        "proxy unreachable during probe; failing over to next proxy candidate"
+                    );
+                    last_probe_err = Some(err);
+                    continue;
+                }
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+        }
+    }
+
+    let probe = match probe_opt {
+        Some(p) => p,
+        None => {
+            let err = last_probe_err
+                .unwrap_or_else(|| CoreError::Proxy("all configured proxy candidates failed".to_string()));
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+    };
+    let eff_proxy = active_proxy_owned.as_ref();
+
+    // Validate resume invariants before touching `.zingpart`
+    if is_resume && rec.summary.downloaded_bytes > 0 {
+        if let Err(err) = validate_resume_metadata(&rec.summary, &probe) {
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+        if !probe.resumable {
+            let err = CoreError::RemoteFileChanged {
+                expected: "Accept-Ranges: bytes".to_string(),
+                actual: "non-resumable endpoint".to_string(),
+            };
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+    }
+
+    // Populate probed metadata on fresh start (while respecting explicit filename/category overrides)
+    rec.summary.url = redact_url_userinfo(&probe.final_url);
+    rec.summary.total_bytes = probe.total_bytes;
+    rec.summary.resumable = probe.resumable;
+    rec.summary.etag = probe.etag.clone();
+    rec.summary.last_modified = probe.last_modified.clone();
+    telemetry.set_total_bytes(probe.total_bytes);
+
+    let mut effective_resume = is_resume;
+    let mut claimed_file: Option<std::fs::File> = None;
+    let mut claimed_fresh = false;
+    let mut existing_part_len: u64 = 0;
+    let mut adopted_segments: Option<Vec<SegmentSpan>> = None;
+
+    if !is_resume {
+        if rec.summary.filename.is_empty() {
+            rec.summary.filename = probe.filename.clone();
+        }
+        if cfg.auto_route_categories
+            && !rec.explicit_save_dir
+            && let Ok(rules) = db.list_categories_async().await
+        {
+            if rec.explicit_category {
+                // Explicit category override must NEVER be overwritten by auto-routing;
+                // resolve default save_dir from the overridden category's configured folder.
+                if let Some(dir) = resolve_category_save_dir(&rules, rec.summary.category) {
+                    rec.summary.save_dir = dir;
+                }
+            } else if let Some(matched) = match_category(
+                &rules,
+                &rec.summary.url,
+                &rec.summary.filename,
+                probe.content_type.as_deref(),
+            ) {
+                rec.summary.category = matched.kind;
+                if !matched.save_dir.is_empty() {
+                    rec.summary.save_dir = matched.save_dir;
+                }
+            }
+        }
+
+        let target_dir = PathBuf::from(&rec.summary.save_dir);
+        let desired_name = rec.summary.filename.clone();
+        let policy = rec.conflict_policy;
+        let claimed = match tokio::task::spawn_blocking(move || {
+            claim_target_path(&target_dir, &desired_name, policy)
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(e) => {
+                return transition_error(
+                    rec,
+                    &CoreError::Internal(e.to_string()),
+                    1,
+                    &db,
+                    &telemetry,
+                    &events_tx,
+                )
+                .await;
+            }
+        };
+        rec.summary.filename = claimed
+            .final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rec.summary.filename)
+            .to_string();
+        rec.part_path = claimed.part_path.to_string_lossy().into_owned();
+        effective_resume = claimed.resume_existing_part;
+        existing_part_len = claimed.existing_part_len;
+        claimed_fresh = !claimed.resume_existing_part;
+        claimed_file = Some(claimed.file);
+
+        if effective_resume {
+            if let Ok(Some((prior, prior_spans))) = db
+                .find_resumable_by_part_path_async(rec.part_path.clone(), id)
+                .await
+            {
+                if prior.summary.downloaded_bytes > 0 {
+                    if let Err(err) = validate_resume_metadata(&prior.summary, &probe) {
+                        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                    }
+                    if !probe.resumable {
+                        let err = CoreError::RemoteFileChanged {
+                            expected: "Accept-Ranges: bytes".to_string(),
+                            actual: "non-resumable endpoint".to_string(),
+                        };
+                        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                    }
+                }
+                if !prior_spans.is_empty() {
+                    let dl: u64 = prior_spans.iter().map(|s| s.downloaded_bytes).sum();
+                    rec.summary.downloaded_bytes = dl;
+                    adopted_segments = Some(prior_spans);
+                } else if prior.summary.downloaded_bytes > 0 {
+                    rec.summary.downloaded_bytes = prior.summary.downloaded_bytes;
+                }
+            } else if probe.resumable
+                && let Some(total) = rec.summary.total_bytes
+                && existing_part_len > 0
+                && existing_part_len < total
+            {
+                rec.summary.downloaded_bytes = existing_part_len;
+                adopted_segments = Some(build_prefix_resume_spans(
+                    existing_part_len,
+                    total,
+                    max_connections_live.load(Ordering::Relaxed),
+                ));
+            }
+            telemetry
+                .downloaded_bytes
+                .store(rec.summary.downloaded_bytes, Ordering::Relaxed);
+        }
+    }
+
+    if let Err(err) = db.upsert_download_async(rec.clone()).await {
+        drop(claimed_file);
+        if claimed_fresh && !rec.part_path.is_empty() {
+            let _ = tokio::fs::remove_file(to_windows_extended_path(Path::new(&rec.part_path))).await;
+        }
+        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+    }
+    if let Some(ref spans) = adopted_segments {
+        let _ = db
+            .checkpoint_segments_async(id, rec.summary.downloaded_bytes, spans.clone())
+            .await;
+    }
+
+    let part_path = PathBuf::from(&rec.part_path);
+
+    // Handle 0-byte empty files by preparing the empty `.zingpart` and routing straight
+    // into `Scanning` so checksum verification and antivirus scanning ALWAYS run!
+    let pre_scanning_state: DownloadState = if probe.total_bytes == Some(0) {
+        let pp = part_path.clone();
+        let prep_res = tokio::task::spawn_blocking(move || match claimed_file {
+            Some(f) => configure_part_file(f, Some(0), effective_resume),
+            None => prepare_part_file(&pp, Some(0), effective_resume),
+        })
+        .await;
+        match prep_res {
+            Ok(Ok(f)) => drop(f),
+            Ok(Err(err)) => {
+                if claimed_fresh {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                }
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(e) => {
+                return transition_error(
+                    rec,
+                    &CoreError::Internal(e.to_string()),
+                    1,
+                    &db,
+                    &telemetry,
+                    &events_tx,
+                )
+                .await;
+            }
+        }
+        DownloadState::Probing
+    } else {
+        // 3. Transition -> Downloading
+        rec.summary.state = DownloadState::Downloading;
+        telemetry.set_state(DownloadState::Downloading);
+        let _ = db
+            .update_download_state_async(id, DownloadState::Downloading, None, None)
+            .await;
+        let _ = events_tx.send(ServerEvent::StateChanged {
+            id,
+            prev_state: DownloadState::Probing,
+            item: rec.summary.clone(),
+        });
+
+        // Corrupt `.zingpart` & SQLite segment metadata recovery guard:
+        // Inspect actual on-disk `.zingpart` length BEFORE `configure_part_file` / `prepare_part_file`
+        // so a missing or truncated `.zingpart` or corrupt segment table is never silently zero-filled.
+        let mut validated_resume_spans: Option<Vec<SegmentSpan>> = None;
+        let on_disk_part_len: Option<u64> = if claimed_file.is_some() {
+            if effective_resume {
+                Some(existing_part_len)
+            } else {
+                Some(0)
+            }
+        } else {
+            let pp_check = to_windows_extended_path(&part_path);
+            tokio::fs::metadata(&pp_check).await.ok().map(|m| m.len())
+        };
+
+        let parsed_url_scheme = Url::parse(&rec.summary.url)
+            .ok()
+            .map(|u| u.scheme().to_ascii_lowercase());
+        let is_ftp_scheme = matches!(parsed_url_scheme.as_deref(), Some("ftp" | "ftps"));
+        let use_segmented = !is_ftp_scheme
+            && rec.summary.resumable
+            && rec.summary.total_bytes.is_some_and(|b| b > 0);
+
+        if effective_resume && is_ftp_scheme && rec.summary.downloaded_bytes > 0 {
+            if on_disk_part_len.is_none_or(|len| len < rec.summary.downloaded_bytes) {
+                tracing::warn!(
+                    download_id = %id,
+                    "FTP .zingpart missing or truncated below committed offset; recovering from byte 0"
+                );
+                effective_resume = false;
+                claimed_file = None;
+                rec.summary.downloaded_bytes = 0;
+                telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
+                let _ = db.upsert_download_async(rec.clone()).await;
+            }
+        } else if effective_resume && use_segmented {
+            let total_bytes = rec.summary.total_bytes.unwrap_or(0);
+            let candidate_spans = match adopted_segments.take() {
+                Some(spans) => spans,
+                None => db.load_segments_async(id).await.unwrap_or_default(),
+            };
+            match validate_persisted_segments(&candidate_spans, total_bytes, on_disk_part_len) {
+                Ok(()) => {
+                    validated_resume_spans = Some(candidate_spans);
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        download_id = %id,
+                        reason = %reason,
+                        "detected corrupt or missing .zingpart/segment metadata on resume; recovering cleanly from byte 0"
+                    );
+                    effective_resume = false;
+                    claimed_file = None;
+                    rec.summary.downloaded_bytes = 0;
+                    telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
+                    let _ = db.upsert_download_async(rec.clone()).await;
+                }
+            }
+        }
+
+        // Upfront free-disk-space preflight rejection before pre-allocating `.zingpart`.
+        if let Some(total_bytes) = rec.summary.total_bytes
+            && total_bytes > 0
+        {
+            let already_allocated = if effective_resume {
+                on_disk_part_len.unwrap_or(0)
+            } else {
+                0
+            };
+            let needed_bytes = total_bytes.saturating_sub(already_allocated);
+            if needed_bytes > 0 {
+                let save_dir_check = PathBuf::from(&rec.summary.save_dir);
+                if let Ok(Some(avail_bytes)) =
+                    tokio::task::spawn_blocking(move || free_disk_space_bytes(&save_dir_check))
+                        .await
+                    && avail_bytes < needed_bytes
+                {
+                    drop(claimed_file);
+                    if claimed_fresh {
+                        let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                    }
+                    let err = CoreError::DiskFull {
+                        required_bytes: needed_bytes,
+                        available_bytes: avail_bytes,
+                    };
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
+            }
+        }
+
+        let pp = part_path.clone();
+        let total_opt = rec.summary.total_bytes;
+        let file = match tokio::task::spawn_blocking(move || match claimed_file {
+            Some(f) => configure_part_file(f, total_opt, effective_resume),
+            None => prepare_part_file(&pp, total_opt, effective_resume),
+        })
+        .await
+        {
+            Ok(Ok(f)) => Arc::new(f),
+            Ok(Err(err)) => {
+                if claimed_fresh {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                }
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(e) => {
+                return transition_error(
+                    rec,
+                    &CoreError::Internal(e.to_string()),
+                    1,
+                    &db,
+                    &telemetry,
+                    &events_tx,
+                )
+                .await;
+            }
+        };
+
+        let parsed_url = match Url::parse(&rec.summary.url) {
+            Ok(u) => u,
+            Err(e) => {
+                drop(file);
+                return transition_error(
+                    rec,
+                    &CoreError::InvalidUrl(sanitize_error_text(&e.to_string())),
+                    1,
+                    &db,
+                    &telemetry,
+                    &events_tx,
+                )
+                .await;
+            }
+        };
+
+        let is_ftp = matches!(parsed_url.scheme(), "ftp" | "ftps");
+        let download_result = if is_ftp {
+            let mut current_offset = if effective_resume {
+                if rec.summary.downloaded_bytes > 0 {
+                    rec.summary.downloaded_bytes
+                } else {
+                    existing_part_len
+                }
+            } else {
+                0
+            };
+            let checkpoint_dur = Duration::from_millis(cfg.checkpoint_interval_ms.max(100));
+            let mut attempt = 0u32;
+
+            let res: Result<(), CoreError> = loop {
+                if cancel.is_cancelled() {
+                    break Err(CoreError::Cancelled);
+                }
+                let prev_offset = current_offset;
+                let ftp_res = download_ftp(
+                    &parsed_url,
+                    rec.ftp_mode,
+                    current_offset,
+                    eff_proxy,
+                    Some(&vault),
+                    file.clone(),
+                    &limiter,
+                    &telemetry,
+                    &cancel,
+                    Some(FtpCheckpoint {
+                        db: &db,
+                        download_id: id,
+                        interval: checkpoint_dur,
+                    }),
+                )
+                .await;
+
+                current_offset = telemetry.downloaded_bytes.load(Ordering::Relaxed);
+                if current_offset > prev_offset {
+                    attempt = 0;
+                }
+
+                match ftp_res {
+                    Ok(final_off) => {
+                        current_offset = final_off;
+                        if let Some(expected_total) = rec.summary.total_bytes
+                            && current_offset < expected_total
+                        {
+                            if attempt < cfg.max_retries {
+                                attempt += 1;
+                                if !rec.summary.resumable {
+                                    current_offset = 0;
+                                }
+                                if let Err(cancel_err) =
+                                    sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
+                                {
+                                    break Err(cancel_err);
+                                }
+                                continue;
+                            }
+                            break Err(CoreError::Network(format!(
+                                "FTP transfer ended prematurely at {current_offset}/{expected_total} bytes"
+                            )));
+                        }
+                        break Ok(());
+                    }
+                    Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
+                    Err(err) if err.is_retryable() && attempt < cfg.max_retries => {
+                        attempt += 1;
+                        if current_offset > 0 && !rec.summary.resumable {
+                            current_offset = 0;
+                        }
+                        if let Err(cancel_err) =
+                            sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
+                        {
+                            break Err(cancel_err);
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
+
+            rec.summary.downloaded_bytes = current_offset;
+            let file_clone = file.clone();
+            let sync_res = sync_file_data(file_clone).await;
+            if sync_res.is_ok() {
+                let _ = db.upsert_download_async(rec.clone()).await;
+            }
+            match res {
+                Ok(()) => sync_res,
+                Err(e) => Err(e),
+            }
+        } else if use_segmented {
+            let total_bytes = rec.summary.total_bytes.unwrap_or(0);
+            let live_max = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+            let init_conns = if total_bytes > MIN_SPLIT_BYTES {
+                live_max
+            } else {
+                1
+            };
+            let pool = if let Some(spans) = validated_resume_spans {
+                Arc::new(SegmentPool::from_persisted(spans))
+            } else {
+                let pool = Arc::new(SegmentPool::new_partitioned(total_bytes, init_conns));
+                let _ = db
+                    .checkpoint_segments_async(id, 0, pool.snapshot_spans())
+                    .await;
+                pool
+            };
+
+            let allow_200_fallback = !effective_resume && rec.summary.downloaded_bytes == 0;
+            telemetry.set_pool(Some(pool.clone()));
+            let seg_res = run_segmented_transfer(
+                id,
+                parsed_url.clone(),
+                &rec,
+                allow_200_fallback,
+                &client,
+                eff_proxy,
+                &vault,
+                file.clone(),
+                pool.clone(),
+                &db,
+                &limiter,
+                &max_connections_live,
+                &max_connections_notify,
+                &cancel,
+                &cfg,
+            )
+            .await;
+
+            match seg_res {
+                Ok(SegmentedOutcome::FallbackSingleStream) => {
+                    telemetry.set_pool(None);
+                    rec.summary.resumable = false;
+                    rec.summary.downloaded_bytes = 0;
+                    let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
+                    let _ = db.upsert_download_async(rec.clone()).await;
+
+                    let res = run_single_stream_transfer(
+                        parsed_url,
+                        &rec,
+                        &client,
+                        eff_proxy,
+                        &vault,
+                        file.clone(),
+                        &limiter,
+                        &telemetry,
+                        &cancel,
+                        &cfg,
+                    )
+                    .await;
+                    rec.summary.downloaded_bytes =
+                        telemetry.downloaded_bytes.load(Ordering::Relaxed);
+                    let sync_res = sync_file_data(file.clone()).await;
+                    match res {
+                        Ok(()) => sync_res,
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(SegmentedOutcome::Completed) => {
+                    let spans = pool.snapshot_spans();
+                    let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                    rec.summary.downloaded_bytes = dl_bytes;
+                    let sync_res = sync_file_data(file.clone()).await;
+                    if sync_res.is_ok() {
+                        let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
+                    }
+                    telemetry.set_pool(None);
+                    sync_res
+                }
+                Err(err) => {
+                    let spans = pool.snapshot_spans();
+                    let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                    rec.summary.downloaded_bytes = dl_bytes;
+                    if sync_file_data(file.clone()).await.is_ok() {
+                        let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
+                    }
+                    telemetry.set_pool(None);
+                    Err(err)
+                }
+            }
+        } else {
+            // Single-stream fallback (non-resumable or unknown total_bytes)
+            let res = run_single_stream_transfer(
+                parsed_url,
+                &rec,
+                &client,
+                eff_proxy,
+                &vault,
+                file.clone(),
+                &limiter,
+                &telemetry,
+                &cancel,
+                &cfg,
+            )
+            .await;
+            rec.summary.downloaded_bytes = telemetry.downloaded_bytes.load(Ordering::Relaxed);
+            let sync_res = sync_file_data(file.clone()).await;
+            match res {
+                Ok(()) => sync_res,
+                Err(e) => Err(e),
+            }
+        };
+
+        // Explicitly close our `Arc<File>` handle before atomic rename on Windows.
+        drop(file);
+
+        match download_result {
+            Ok(()) => {}
+            Err(CoreError::Cancelled) => {
+                return transition_paused(rec, &db, &telemetry, &events_tx).await;
+            }
+            Err(err) => {
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+        }
+        DownloadState::Downloading
+    };
+    (pre_scanning_state, part_path)
+    };
+
+    // 4. Transition -> Scanning (checksum verification + antivirus scan + atomic rename)
+    rec.summary.state = DownloadState::Scanning;
+    rec.summary.max_connections = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+    telemetry.set_state(DownloadState::Scanning);
+    let _ = db
+        .update_download_state_async(id, DownloadState::Scanning, None, None)
+        .await;
+    let _ = events_tx.send(ServerEvent::StateChanged {
+        id,
+        prev_state: pre_scanning_state,
+        item: rec.summary.clone(),
+    });
+
+    if let Some(expected) = &rec.summary.expected_checksum {
+        let p_clone = part_path.clone();
+        let algo = expected.algo;
+        let actual = match tokio::task::spawn_blocking(move || match algo {
+            ChecksumAlgo::Sha256 => compute_sha256_file(&p_clone),
+            ChecksumAlgo::Md5 => compute_md5_file(&p_clone),
+        })
+        .await
+        {
+            Ok(Ok(digest)) => digest,
+            Ok(Err(err)) => {
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(e) => {
+                return transition_error(
+                    rec,
+                    &CoreError::Internal(e.to_string()),
+                    1,
+                    &db,
+                    &telemetry,
+                    &events_tx,
+                )
+                .await;
+            }
+        };
+        if !actual.eq_ignore_ascii_case(&expected.hex) {
+            let err = CoreError::ChecksumMismatch {
+                expected: expected.hex.clone(),
+                actual,
+            };
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+    }
+
+    if cfg.antivirus.enabled {
+        match scan_file(&cfg.antivirus, &part_path).await {
+            Ok(AntivirusScanOutcome::Clean | AntivirusScanOutcome::Skipped) => {}
+            Ok(AntivirusScanOutcome::ThreatDetected {
+                exit_code,
+                quarantined_path,
+                details,
+            }) => {
+                let err = CoreError::AntivirusThreat {
+                    exit_code,
+                    quarantined_path,
+                    details,
+                };
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Ok(AntivirusScanOutcome::ScanError { exit_code, details }) => {
+                let err = CoreError::AntivirusScanError { exit_code, details };
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(err) => {
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+        }
+    }
+
+    let final_path = PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
+    let pp_fin = part_path.clone();
+    let fp_fin = final_path.clone();
+    match tokio::task::spawn_blocking(move || finalize_part_file(&pp_fin, &fp_fin)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+        Err(e) => {
+            return transition_error(
+                rec,
+                &CoreError::Internal(e.to_string()),
+                1,
+                &db,
+                &telemetry,
+                &events_tx,
+            )
+            .await;
+        }
+    }
+
+    transition_completed(rec, &db, &telemetry, &events_tx).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_with_retry(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    ftp_mode: FtpMode,
+    proxy: Option<&ProxyConfig>,
+    vault: &CredentialVault,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    base_delay_ms: u64,
+) -> Result<zing_ipc::ProbeResult, CoreError> {
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let probe_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Cancelled),
+            res = probe_url_with_context(client, url, headers, cookies, ftp_mode, proxy, Some(vault)) => res,
+        };
+        match probe_res {
+            Ok(meta) => return Ok(meta),
+            Err(err) if err.is_retryable() && attempt < max_retries => {
+                attempt += 1;
+                let shift = attempt.min(6);
+                let delay = Duration::from_millis((base_delay_ms * (1u64 << shift)).min(5000));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn validate_resume_metadata(
+    stored: &DownloadSummary,
+    probed: &zing_ipc::ProbeResult,
+) -> Result<(), CoreError> {
+    if let (Some(exp_len), Some(act_len)) = (stored.total_bytes, probed.total_bytes)
+        && exp_len != act_len
+    {
+        return Err(CoreError::RemoteFileChanged {
+            expected: format!("length={exp_len}"),
+            actual: format!("length={act_len}"),
+        });
+    }
+    if let (Some(exp_etag), Some(act_etag)) = (&stored.etag, &probed.etag)
+        && exp_etag != act_etag
+    {
+        return Err(CoreError::RemoteFileChanged {
+            expected: format!("ETag={exp_etag}"),
+            actual: format!("ETag={act_etag}"),
+        });
+    }
+    if let (Some(exp_lm), Some(act_lm)) = (&stored.last_modified, &probed.last_modified)
+        && exp_lm != act_lm
+    {
+        return Err(CoreError::RemoteFileChanged {
+            expected: format!("Last-Modified={exp_lm}"),
+            actual: format!("Last-Modified={act_lm}"),
+        });
+    }
+    Ok(())
+}
+
+enum SegmentedOutcome {
+    Completed,
+    FallbackSingleStream,
+}
+
+enum WorkerErr {
+    FallbackSingleStream,
+    Core(CoreError),
+}
+
+async fn sync_file_data(file: Arc<std::fs::File>) -> Result<(), CoreError> {
+    tokio::task::spawn_blocking(move || file.sync_data())
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))?
+        .map_err(CoreError::Io)
+}
+
+fn build_prefix_resume_spans(
+    existing_len: u64,
+    total_bytes: u64,
+    max_connections: u32,
+) -> Vec<SegmentSpan> {
+    let mut spans = vec![SegmentSpan {
+        index: 0,
+        start_byte: 0,
+        end_byte: existing_len,
+        downloaded_bytes: existing_len,
+        active: false,
+    }];
+    let remaining = total_bytes.saturating_sub(existing_len);
+    let conns = if remaining > MIN_SPLIT_BYTES {
+        max_connections.clamp(1, 32) as u64
+    } else {
+        1
+    };
+    let chunk = remaining / conns;
+    let mut offset = existing_len;
+    for i in 0..conns {
+        let end = if i + 1 == conns {
+            total_bytes
+        } else {
+            offset + chunk
+        };
+        spans.push(SegmentSpan {
+            index: (i + 1) as u32,
+            start_byte: offset,
+            end_byte: end,
+            downloaded_bytes: 0,
+            active: false,
+        });
+        offset = end;
+    }
+    spans
+}
+
+struct WorkerSlotGuard {
+    active_workers: Arc<AtomicU32>,
+    worker_done: Arc<Notify>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.worker_done.notify_waiters();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_segmented_transfer(
+    id: uuid::Uuid,
+    url: Url,
+    rec: &PersistedDownload,
+    allow_200_fallback: bool,
+    client: &Client,
+    proxy: Option<&ProxyConfig>,
+    vault: &CredentialVault,
+    file: Arc<std::fs::File>,
+    pool: Arc<SegmentPool>,
+    db: &StateDb,
+    limiter: &HierarchicalLimiter,
+    max_connections_live: &Arc<AtomicU32>,
+    max_connections_notify: &Arc<Notify>,
+    cancel: &CancellationToken,
+    cfg: &SupervisorConfig,
+) -> Result<SegmentedOutcome, CoreError> {
+    if pool.all_complete() {
+        return Ok(SegmentedOutcome::Completed);
+    }
+
+    let internal_cancel = cancel.child_token();
+    let tracker = TaskTracker::new();
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<WorkerErr>(32);
+
+    let active_workers = Arc::new(AtomicU32::new(0));
+    let worker_done = Arc::new(Notify::new());
+    let expected_total = rec.summary.total_bytes;
+    let if_range = rec
+        .summary
+        .etag
+        .clone()
+        .or_else(|| rec.summary.last_modified.clone());
+
+    let spawn_one_worker = |initial_seg: Option<Arc<ActiveSegment>>| {
+        active_workers.fetch_add(1, Ordering::AcqRel);
+        let guard = WorkerSlotGuard {
+            active_workers: active_workers.clone(),
+            worker_done: worker_done.clone(),
+        };
+
+        let url = url.clone();
+        let headers = rec.headers.clone();
+        let cookies = rec.cookies.clone();
+        let if_range = if_range.clone();
+        let client = client.clone();
+        let proxy = proxy.cloned();
+        let vault = vault.clone();
+        let file = file.clone();
+        let pool = pool.clone();
+        let limiter = limiter.clone();
+        let worker_cancel = internal_cancel.clone();
+        let err_tx = err_tx.clone();
+        let max_conns = max_connections_live.clone();
+        let active_cnt = active_workers.clone();
+        let max_retries = cfg.max_retries;
+        let retry_base_ms = cfg.retry_base_delay_ms;
+
+        tracker.spawn(async move {
+            let _slot_guard = guard;
+            let mut current_seg = initial_seg;
+            loop {
+                let seg = match current_seg.take() {
+                    Some(s) => s,
+                    None => {
+                        let desired = max_conns.load(Ordering::Relaxed).clamp(1, 32);
+                        if active_cnt.load(Ordering::Acquire) > desired {
+                            break;
+                        }
+                        match pool.acquire_next_segment() {
+                            Some(next) => next,
+                            None => break,
+                        }
+                    }
+                };
+
+                if let Err(err) = run_segment_worker(
+                    &url,
+                    &headers,
+                    &cookies,
+                    if_range.as_deref(),
+                    expected_total,
+                    allow_200_fallback,
+                    &client,
+                    proxy.as_ref(),
+                    &vault,
+                    &file,
+                    &pool,
+                    &seg,
+                    &limiter,
+                    &worker_cancel,
+                    max_retries,
+                    retry_base_ms,
+                )
+                .await
+                {
+                    let _ = err_tx.send(err).await;
+                    worker_cancel.cancel();
+                    break;
+                }
+
+                if worker_cancel.is_cancelled() {
+                    break;
+                }
+            }
+        });
+    };
+
+    let worker_count = max_connections_live.load(Ordering::Relaxed).clamp(1, 32) as usize;
+    for _ in 0..worker_count {
+        let initial_seg = pool.pop_unclaimed_segment();
+        spawn_one_worker(initial_seg);
+    }
+
+    // Periodic crash-safe checkpointing: snapshot spans -> sync_data() via spawn_blocking -> commit SQLite.
+    let checkpoint_dur = Duration::from_millis(cfg.checkpoint_interval_ms.max(100));
+    let mut first_error: Option<CoreError> = None;
+    let mut fallback_single_stream = false;
+
+    loop {
+        if active_workers.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        tokio::select! {
+            _ = worker_done.notified() => {
+                if active_workers.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+            }
+            _ = max_connections_notify.notified() => {
+                if !internal_cancel.is_cancelled() && !pool.all_complete() {
+                    let desired = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+                    let current = active_workers.load(Ordering::Acquire);
+                    if desired > current {
+                        for _ in current..desired {
+                            if let Some(seg) = pool.acquire_next_segment() {
+                                spawn_one_worker(Some(seg));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_err = err_rx.recv() => {
+                if let Some(err) = maybe_err {
+                    match err {
+                        WorkerErr::FallbackSingleStream => {
+                            fallback_single_stream = true;
+                        }
+                        WorkerErr::Core(core_err) => {
+                            if first_error.is_none() && !matches!(core_err, CoreError::Cancelled) {
+                                first_error = Some(core_err);
+                            }
+                        }
+                    }
+                    internal_cancel.cancel();
+                }
+            }
+            _ = tokio::time::sleep(checkpoint_dur) => {
+                let spans = pool.snapshot_spans();
+                let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                if sync_file_data(file.clone()).await.is_ok() {
+                    let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
+                }
+            }
+        }
+    }
+
+    drop(err_tx);
+    tracker.close();
+    tracker.wait().await;
+
+    while let Ok(err) = err_rx.try_recv() {
+        match err {
+            WorkerErr::FallbackSingleStream => {
+                fallback_single_stream = true;
+            }
+            WorkerErr::Core(core_err) => {
+                if first_error.is_none() && !matches!(core_err, CoreError::Cancelled) {
+                    first_error = Some(core_err);
+                }
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if fallback_single_stream {
+        return Ok(SegmentedOutcome::FallbackSingleStream);
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    if !pool.all_complete() {
+        return Err(CoreError::Internal(
+            "workers exited before all segments completed".to_string(),
+        ));
+    }
+
+    Ok(SegmentedOutcome::Completed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_segment_worker(
+    url: &Url,
+    custom_headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    if_range: Option<&str>,
+    expected_total: Option<u64>,
+    allow_200_fallback: bool,
+    client: &Client,
+    proxy: Option<&ProxyConfig>,
+    vault: &CredentialVault,
+    file: &Arc<std::fs::File>,
+    pool: &SegmentPool,
+    seg: &Arc<ActiveSegment>,
+    limiter: &HierarchicalLimiter,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+) -> Result<(), WorkerErr> {
+    struct ActiveGuard<'a>(&'a ActiveSegment);
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_active(false);
+        }
+    }
+
+    seg.set_active(true);
+    let _active_guard = ActiveGuard(seg);
+
+    let mut attempt = 0u32;
+    let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
+    let mut last_speed_tick = Instant::now();
+    let mut bytes_since_tick = 0u64;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(WorkerErr::Core(CoreError::Cancelled));
+        }
+
+        let Some((req_start, req_end)) = seg.next_request_range() else {
+            return Ok(());
+        };
+
+        let mut headers = apply_request_headers(HeaderMap::new(), custom_headers, cookies, url);
+        let range_val = format!("bytes={req_start}-{}", req_end - 1);
+        if let Ok(hv) = HeaderValue::from_str(&range_val) {
+            headers.insert(RANGE, hv);
+        }
+        if let Some(ir) = if_range
+            && let Ok(hv) = HeaderValue::from_str(ir)
+        {
+            headers.insert(IF_RANGE, hv);
+        }
+
+        let resp_res =
+            send_http_with_auth(client, Method::GET, url, headers, proxy, Some(vault)).await;
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                if err.is_retryable() && attempt < max_retries {
+                    attempt += 1;
+                    sleep_backoff(attempt, retry_base_ms, cancel)
+                        .await
+                        .map_err(WorkerErr::Core)?;
+                    continue;
+                }
+                return Err(WorkerErr::Core(err));
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::OK {
+            if allow_200_fallback && pool.total_downloaded_bytes() == 0 {
+                return Err(WorkerErr::FallbackSingleStream);
+            }
+            // Server ignored Range / If-Range failed and sent full entity!
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: "206 Partial Content".to_string(),
+                actual: "200 OK".to_string(),
+            }));
+        }
+        if status != StatusCode::PARTIAL_CONTENT {
+            let err = CoreError::HttpStatus {
+                status: status.as_u16(),
+                message: status.canonical_reason().unwrap_or("HTTP error").to_string(),
+            };
+            if err.is_retryable() && attempt < max_retries {
+                attempt += 1;
+                sleep_backoff(attempt, retry_base_ms, cancel)
+                    .await
+                    .map_err(WorkerErr::Core)?;
+                continue;
+            }
+            return Err(WorkerErr::Core(err));
+        }
+
+        // Validate `Content-Range` on every 206 response before writing any bytes.
+        let cr_raw = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let Some(cr) = cr_raw.and_then(parse_content_range) else {
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: format!("valid Content-Range starting at {req_start}"),
+                actual: cr_raw.unwrap_or("<missing Content-Range>").to_string(),
+            }));
+        };
+        if cr.start != req_start {
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: format!("Content-Range start={req_start}"),
+                actual: format!("Content-Range start={}", cr.start),
+            }));
+        }
+        if let (Some(exp_total), Some(act_total)) = (expected_total, cr.total)
+            && exp_total != act_total
+        {
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: format!("Content-Range total={exp_total}"),
+                actual: format!("Content-Range total={act_total}"),
+            }));
+        }
+
+        // Stream chunks and flush slabs via positional writes offloaded to `spawn_blocking`.
+        let mut stream = resp.bytes_stream();
+        let mut stream_error: Option<CoreError> = None;
+        slab.clear();
+
+        loop {
+            let next_item = tokio::select! {
+                _ = cancel.cancelled() => {
+                    if !slab.is_empty() {
+                        let _ = flush_slab_async(file, seg, &mut slab).await;
+                    }
+                    return Err(WorkerErr::Core(CoreError::Cancelled));
+                }
+                item = stream.next() => item,
+            };
+
+            match next_item {
+                Some(Ok(chunk)) => {
+                    attempt = 0; // Reset retry budget after forward progress
+                    if !chunk.is_empty() {
+                        limiter
+                            .acquire(chunk.len(), cancel)
+                            .await
+                            .map_err(WorkerErr::Core)?;
+
+                        bytes_since_tick += chunk.len() as u64;
+                        let elapsed = last_speed_tick.elapsed().as_secs_f64();
+                        if elapsed >= 0.05 {
+                            seg.update_speed_sample((bytes_since_tick as f64 / elapsed) as u64);
+                            bytes_since_tick = 0;
+                            last_speed_tick = Instant::now();
+                        }
+
+                        // Stop reading early ONLY if work-stealing shrunk our upper bound below `req_end`.
+                        // Otherwise let `stream.next()` observe `None` (EOF) so hyper returns the warm
+                        // HTTP/1.1 keep-alive TCP socket to the connection pool for reuse.
+                        let was_stolen = seg.current_end() < req_end;
+                        let remaining_allowed = seg
+                            .current_end()
+                            .saturating_sub(seg.current_committed() + slab.len() as u64);
+                        if remaining_allowed == 0 {
+                            if was_stolen {
+                                break;
+                            }
+                            continue;
+                        }
+                        let take = (chunk.len() as u64).min(remaining_allowed) as usize;
+                        slab.extend_from_slice(&chunk[..take]);
+
+                        if slab.len() >= WRITE_SLAB_BYTES {
+                            flush_slab_async(file, seg, &mut slab)
+                                .await
+                                .map_err(WorkerErr::Core)?;
+                            if was_stolen && seg.is_complete() {
+                                break;
+                            }
+                        }
+
+                        if was_stolen && (take as u64) >= remaining_allowed {
+                            break;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    stream_error = Some(CoreError::Network(sanitize_error_text(&e.to_string())));
+                    break;
+                }
+                None => break,
+            }
+        }
+
+        if !slab.is_empty() {
+            flush_slab_async(file, seg, &mut slab)
+                .await
+                .map_err(WorkerErr::Core)?;
+        }
+
+        drop(stream);
+
+        if seg.is_complete() {
+            // Yield once so hyper's background HTTP/1.1 driver returns the idle keep-alive
+            // socket to reqwest's pool before this worker checks out a connection for a stolen range.
+            tokio::task::yield_now().await;
+            return Ok(());
+        }
+
+        if let Some(err) = stream_error {
+            if attempt < max_retries {
+                attempt += 1;
+                sleep_backoff(attempt, retry_base_ms, cancel)
+                    .await
+                    .map_err(WorkerErr::Core)?;
+                continue;
+            }
+            return Err(WorkerErr::Core(err));
+        }
+
+        // Stream ended cleanly before `seg.end` (e.g. server closed connection early): retry from committed offset.
+        if attempt < max_retries {
+            attempt += 1;
+            sleep_backoff(attempt, retry_base_ms, cancel)
+                .await
+                .map_err(WorkerErr::Core)?;
+            continue;
+        }
+        return Err(WorkerErr::Core(CoreError::Network(
+            "remote stream ended prematurely before segment completion".to_string(),
+        )));
+    }
+}
+
+async fn flush_slab_async(
+    file: &Arc<std::fs::File>,
+    seg: &ActiveSegment,
+    slab: &mut Vec<u8>,
+) -> Result<(), CoreError> {
+    if slab.is_empty() {
+        return Ok(());
+    }
+    let Some((offset, allowed)) = seg.reserve_write(slab.len()) else {
+        slab.clear();
+        return Ok(());
+    };
+    let buf = std::mem::take(slab);
+    let file_clone = file.clone();
+    let (write_res, mut returned) = tokio::task::spawn_blocking(move || {
+        let res = write_all_at(&file_clone, offset, &buf[..allowed]);
+        (res, buf)
+    })
+    .await
+    .map_err(|e| {
+        seg.rollback_reserved();
+        CoreError::Internal(e.to_string())
+    })?;
+    returned.clear();
+    *slab = returned;
+    if let Err(e) = write_res {
+        seg.rollback_reserved();
+        return Err(CoreError::Io(e));
+    }
+    seg.commit_write(allowed);
+    Ok(())
+}
+
+async fn write_slab_at_async(
+    file: &Arc<std::fs::File>,
+    offset: u64,
+    slab: &mut Vec<u8>,
+) -> Result<u64, CoreError> {
+    let len = slab.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let buf = std::mem::take(slab);
+    let file_clone = file.clone();
+    let (write_res, mut returned) = tokio::task::spawn_blocking(move || {
+        let res = write_all_at(&file_clone, offset, &buf);
+        (res, buf)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(e.to_string()))?;
+    returned.clear();
+    *slab = returned;
+    write_res.map_err(CoreError::Io)?;
+    Ok(len as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_stream_transfer(
+    url: Url,
+    rec: &PersistedDownload,
+    client: &Client,
+    proxy: Option<&ProxyConfig>,
+    vault: &CredentialVault,
+    file: Arc<std::fs::File>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    cfg: &SupervisorConfig,
+) -> Result<(), CoreError> {
+    struct ActiveConnGuard<'a>(&'a ActiveTelemetry);
+    impl Drop for ActiveConnGuard<'_> {
+        fn drop(&mut self) {
+            self.0.active_connections.store(0, Ordering::Relaxed);
+        }
+    }
+
+    telemetry.active_connections.store(1, Ordering::Relaxed);
+    let _conn_guard = ActiveConnGuard(telemetry);
+    let mut attempt = 0u32;
+
+    let res = loop {
+        if cancel.is_cancelled() {
+            break Err(CoreError::Cancelled);
+        }
+
+        let headers = apply_request_headers(HeaderMap::new(), &rec.headers, &rec.cookies, &url);
+        let resp =
+            match send_http_with_auth(client, Method::GET, &url, headers, proxy, Some(vault)).await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    if err.is_retryable() && attempt < cfg.max_retries {
+                        attempt += 1;
+                        sleep_backoff(attempt, cfg.retry_base_delay_ms, cancel).await?;
+                        continue;
+                    }
+                    break Err(err);
+                }
+            };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err = CoreError::HttpStatus {
+                status: status.as_u16(),
+                message: status.canonical_reason().unwrap_or("HTTP error").to_string(),
+            };
+            if err.is_retryable() && attempt < cfg.max_retries {
+                attempt += 1;
+                sleep_backoff(attempt, cfg.retry_base_delay_ms, cancel).await?;
+                continue;
+            }
+            break Err(err);
+        }
+
+        let mut offset = 0u64;
+        telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
+        let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
+        let mut stream = resp.bytes_stream();
+        let mut stream_err = None;
+
+        loop {
+            let item = tokio::select! {
+                _ = cancel.cancelled() => {
+                    stream_err = Some(CoreError::Cancelled);
+                    break;
+                }
+                next = stream.next() => next,
+            };
+
+            match item {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        limiter.acquire(chunk.len(), cancel).await?;
+                        slab.extend_from_slice(&chunk);
+                        if slab.len() >= WRITE_SLAB_BYTES {
+                            let written = write_slab_at_async(&file, offset, &mut slab).await?;
+                            offset += written;
+                            telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    stream_err = Some(CoreError::Network(sanitize_error_text(&e.to_string())));
+                    break;
+                }
+                None => break,
+            }
+        }
+
+        if let Some(err) = stream_err {
+            if matches!(err, CoreError::Cancelled) {
+                break Err(err);
+            }
+            if attempt < cfg.max_retries {
+                attempt += 1;
+                sleep_backoff(attempt, cfg.retry_base_delay_ms, cancel).await?;
+                continue;
+            }
+            break Err(err);
+        }
+
+        if !slab.is_empty() {
+            let written = write_slab_at_async(&file, offset, &mut slab).await?;
+            offset += written;
+            telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+        }
+        let f_len = file.clone();
+        tokio::task::spawn_blocking(move || f_len.set_len(offset))
+            .await
+            .map_err(|e| CoreError::Internal(e.to_string()))?
+            .map_err(CoreError::Io)?;
+        break Ok(());
+    };
+
+    telemetry.active_connections.store(0, Ordering::Relaxed);
+    res
+}
+
+async fn sleep_backoff(
+    attempt: u32,
+    base_delay_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    let shift = attempt.min(6);
+    let delay = Duration::from_millis((base_delay_ms * (1u64 << shift)).min(5000));
+    tokio::select! {
+        _ = cancel.cancelled() => Err(CoreError::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn finalize_pending_sync_commit(
+    db: &StateDb,
+    events_tx: &broadcast::Sender<ServerEvent>,
+    summary: &DownloadSummary,
+    pending: PendingSyncCommit,
+) {
+    let Ok(Some(mut item)) = db.get_sync_item_async(pending.sync_item_id).await else {
+        return;
+    };
+    if item.last_download_id != Some(summary.id) {
+        return;
+    }
+
+    if summary.state == DownloadState::Completed {
+        item.last_etag = summary.etag.clone().or(pending.etag);
+        item.last_modified = summary.last_modified.clone().or(pending.last_modified);
+        item.last_content_length = summary.total_bytes.or(pending.content_length);
+        if item.filename.is_none() && !summary.filename.is_empty() {
+            item.filename = Some(summary.filename.clone());
+        }
+        item.last_status = "updated".to_string();
+        item.last_error = None;
+    } else if summary.state == DownloadState::Error {
+        item.last_status = "error".to_string();
+        item.last_error = summary.error.as_ref().map(|e| e.message.clone());
+    }
+
+    let _ = db.upsert_sync_item_async(item.clone()).await;
+    let _ = events_tx.send(ServerEvent::SyncUpdated { item });
+}
+
+async fn transition_paused(
+    mut rec: PersistedDownload,
+    db: &StateDb,
+    telemetry: &ActiveTelemetry,
+    _events_tx: &broadcast::Sender<ServerEvent>,
+) -> (DownloadSummary, DownloadState) {
+    let prev = rec.summary.state;
+    rec.summary.state = DownloadState::Paused;
+    rec.summary.active_connections = 0;
+    rec.summary.speed_bps = 0;
+    rec.summary.eta_seconds = None;
+    let _ = db
+        .update_download_state_async(rec.summary.id, DownloadState::Paused, None, None)
+        .await;
+    telemetry.speed_bps.store(0, Ordering::Relaxed);
+    telemetry.set_eta_seconds(None);
+    telemetry.set_state(DownloadState::Paused);
+    (rec.summary, prev)
+}
+
+async fn transition_error(
+    mut rec: PersistedDownload,
+    err: &CoreError,
+    attempts: u32,
+    db: &StateDb,
+    telemetry: &ActiveTelemetry,
+    _events_tx: &broadcast::Sender<ServerEvent>,
+) -> (DownloadSummary, DownloadState) {
+    let prev = rec.summary.state;
+    let info = err.to_error_info(attempts);
+    rec.summary.state = DownloadState::Error;
+    rec.summary.error = Some(info.clone());
+    rec.summary.active_connections = 0;
+    rec.summary.speed_bps = 0;
+    rec.summary.eta_seconds = None;
+    // Commit state + error metadata to SQLite BEFORE exposing terminal state via telemetry/events.
+    let _ = db
+        .update_download_state_async(rec.summary.id, DownloadState::Error, Some(info), None)
+        .await;
+    telemetry.speed_bps.store(0, Ordering::Relaxed);
+    telemetry.set_eta_seconds(None);
+    telemetry.set_state(DownloadState::Error);
+    (rec.summary, prev)
+}
+
+async fn transition_completed(
+    mut rec: PersistedDownload,
+    db: &StateDb,
+    telemetry: &ActiveTelemetry,
+    _events_tx: &broadcast::Sender<ServerEvent>,
+) -> (DownloadSummary, DownloadState) {
+    let prev = rec.summary.state;
+    let completed_ms = Utc::now().timestamp_millis();
+    rec.summary.state = DownloadState::Completed;
+    rec.summary.completed_at_ms = Some(completed_ms);
+    if let Some(tot) = rec.summary.total_bytes {
+        rec.summary.downloaded_bytes = tot;
+    }
+    rec.summary.active_connections = 0;
+    rec.summary.speed_bps = 0;
+    rec.summary.eta_seconds = None;
+    rec.summary.error = None;
+    // Commit terminal summary to SQLite BEFORE exposing Completed via telemetry/events.
+    let _ = db.upsert_download_async(rec.clone()).await;
+    telemetry.speed_bps.store(0, Ordering::Relaxed);
+    telemetry.set_eta_seconds(None);
+    telemetry.set_state(DownloadState::Completed);
+    (rec.summary, prev)
+}
+
+/// Adopts partial `.part` / segment scratch files from a prior interrupted media download
+/// (`ConflictPolicy::ResumeExisting`) into `new_scratch`.
+async fn adopt_media_scratch_dir(prior_scratch: &Path, new_scratch: &Path) -> Result<(), CoreError> {
+    let prior_eff = to_windows_extended_path(prior_scratch);
+    let new_eff = to_windows_extended_path(new_scratch);
+    if !tokio::fs::try_exists(&prior_eff).await.unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = new_eff.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if tokio::fs::rename(&prior_eff, &new_eff).await.is_ok() {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(&new_eff).await?;
+    let mut rd = tokio::fs::read_dir(&prior_eff).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".zing_cookies_") {
+            continue;
+        }
+        let dst = new_scratch.join(&name);
+        let dst_eff = to_windows_extended_path(&dst);
+        let src_eff = to_windows_extended_path(&entry.path());
+        if tokio::fs::rename(&src_eff, &dst_eff).await.is_err() {
+            let _ = tokio::fs::copy(&src_eff, &dst_eff).await;
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(&prior_eff).await;
+    Ok(())
+}

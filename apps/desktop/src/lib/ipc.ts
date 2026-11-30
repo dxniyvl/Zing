@@ -1,0 +1,277 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AddDownloadParams,
+  AppearanceState,
+  AppSettings,
+  BatchPreviewItem,
+  BrowserIntegrationStatus,
+  BrowserTarget,
+  CategoryRule,
+  DownloadInspectorDetail,
+  DownloadSummary,
+  Ef2Entry,
+  GrabberAsset,
+  GrabberProject,
+  GrabberRunReport,
+  LinkRefreshWatcherInfo,
+  MediaManifestSummary,
+  MediaPlaylistSummary,
+  MediaStreamKind,
+  MediaToolKind,
+  MediaToolsStatus,
+  ProbeResult,
+  ProgressTick,
+  QueueConfig,
+  ServerEvent,
+  SyncCheckOutcome,
+  SyncTrackedUrl,
+  SystemPingResult,
+  TelemetryMode,
+  ZipArchivePreview,
+  ZipEntryInfo,
+} from "@zing/protocol";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Direct in-process JSON-RPC call into `zing-core`. */
+export async function rpcCall<T = unknown>(
+  method: string,
+  params?: Record<string, unknown>
+): Promise<T> {
+  return invoke<T>("rpc_call", { method, params: params ?? {} });
+}
+
+export const api = {
+  ping: () => rpcCall<SystemPingResult>("system.ping"),
+
+  getToolsStatus: (checkUpdates = false) =>
+    rpcCall<MediaToolsStatus>(
+      "tools.status",
+      checkUpdates ? { check_updates: true } : {}
+    ),
+
+  installTools: (tools: MediaToolKind[]) =>
+    rpcCall<MediaToolsStatus>("tools.install", { tools }),
+
+  cancelToolsInstall: () => rpcCall<{ cancelled: boolean }>("tools.cancel"),
+
+  listDownloads: (params?: {
+    filter_state?: string;
+    category?: string;
+    queue_id?: string;
+    search?: string;
+    limit?: number;
+  }) => rpcCall<{ items: DownloadSummary[]; next_cursor: string | null }>("download.list", params),
+
+  getDownload: (id: string) => rpcCall<{ item: DownloadSummary }>("download.get", { id }),
+
+  inspectDownload: (id: string) => rpcCall<DownloadInspectorDetail>("download.inspect", { id }),
+
+  probeDownload: (url: string) => rpcCall<ProbeResult>("download.probe", { url }),
+
+  probeMediaManifest: (url: string, stream_type?: MediaStreamKind) =>
+    rpcCall<MediaManifestSummary>("media.probe_manifest", {
+      url,
+      ...(stream_type ? { stream_type } : {}),
+    }),
+
+  probeMediaPlaylist: (url: string) =>
+    rpcCall<MediaPlaylistSummary>("media.probe_playlist", { url }),
+
+  addDownload: (params: AddDownloadParams) =>
+    rpcCall<{ item: DownloadSummary }>(
+      "download.add",
+      params as unknown as Record<string, unknown>
+    ),
+
+  addBatch: (items: AddDownloadParams[], queue_id?: string) =>
+    rpcCall<{ added_ids: string[]; items: DownloadSummary[] }>("download.add_batch", {
+      items,
+      queue_id,
+    }),
+
+  pauseDownloads: (ids: string[]) => rpcCall<{ updated: string[] }>("download.pause", { ids }),
+
+  resumeDownloads: (ids: string[], force = true) =>
+    rpcCall<{ updated: string[] }>("download.resume", { ids, force }),
+
+  retryDownloads: (ids: string[]) => rpcCall<{ updated: string[] }>("download.retry", { ids }),
+
+  pauseAll: () => rpcCall<{ updated: string[] }>("download.pause_all"),
+
+  resumeAll: () => rpcCall<{ updated: string[] }>("download.resume_all"),
+
+  removeDownloads: (ids: string[], delete_files = false) =>
+    rpcCall<{ removed: string[] }>("download.remove", { ids, delete_files }),
+
+  moveToQueue: (ids: string[], queue_id: string) =>
+    rpcCall<{ items: DownloadSummary[] }>("download.move_to_queue", { ids, queue_id }),
+
+  refreshAddress: (id: string, new_url?: string, resume = true) =>
+    rpcCall<{ item: DownloadSummary }>("download.refresh_address", { id, new_url, resume }),
+
+  armLinkRefresh: (id: string) =>
+    rpcCall<{ watcher: LinkRefreshWatcherInfo }>("download.arm_link_refresh", { id }),
+
+  setSpeedLimit: (bps: number | null, id?: string) =>
+    rpcCall<{ ok: true }>("download.set_speed_limit", id ? { id, bps } : { bps }),
+
+  setConnections: (id: string, max_connections: number) =>
+    rpcCall<{ ok: true }>("download.set_connections", { id, max_connections }),
+
+  setTelemetryMode: (mode: TelemetryMode, inspected_id?: string | null) =>
+    rpcCall<{ ok: true; mode: TelemetryMode }>("telemetry.set_mode", {
+      mode,
+      ...(inspected_id !== undefined ? { inspected_id } : {}),
+    }),
+
+  listQueues: () => rpcCall<{ queues: QueueConfig[] }>("queue.list"),
+
+  upsertQueue: (queue: QueueConfig) =>
+    rpcCall<{ queue: QueueConfig; ok: true }>(
+      "queue.upsert",
+      queue as unknown as Record<string, unknown>
+    ),
+
+  deleteQueue: (id: string) => rpcCall<{ ok: true }>("queue.delete", { id }),
+
+  startQueue: (queue_id: string) =>
+    rpcCall<{ queue: QueueConfig; started_ids: string[] }>("queue.start", { queue_id }),
+
+  stopQueue: (queue_id: string) =>
+    rpcCall<{ queue: QueueConfig | null; ok: true }>("queue.stop", { queue_id }),
+
+  cancelPostAction: (queue_id: string) =>
+    rpcCall<{ cancelled: boolean }>("queue.cancel_post_action", { queue_id }),
+
+  getSettings: () => rpcCall<AppSettings>("settings.get"),
+
+  updateSettings: (patch: Partial<AppSettings>) =>
+    rpcCall<AppSettings>("settings.update", patch as Record<string, unknown>),
+
+  listCategories: () => rpcCall<{ categories: CategoryRule[] }>("category.list"),
+
+  upsertCategory: (rule: CategoryRule) =>
+    rpcCall<{ ok: true }>("category.upsert", rule as unknown as Record<string, unknown>),
+
+  deleteCategory: (id: string) => rpcCall<{ ok: true }>("category.delete", { id }),
+
+  expandBatch: (pattern: string) =>
+    rpcCall<{ items: BatchPreviewItem[] }>("batch.expand", { pattern }),
+
+  parseEf2: (content: string) => rpcCall<{ entries: Ef2Entry[] }>("batch.parse_ef2", { content }),
+
+  formatEf2: (entries: Ef2Entry[]) =>
+    rpcCall<{ content: string }>("batch.format_ef2", { entries }),
+
+  previewZip: (url: string) => rpcCall<ZipArchivePreview>("zip.preview", { url }),
+
+  extractZipEntries: (url: string, entries: ZipEntryInfo[], dest_dir: string) =>
+    rpcCall<{ extracted_paths: string[] }>("zip.extract", { url, entries, dest_dir }),
+
+  listGrabberProjects: () => rpcCall<{ projects: GrabberProject[] }>("grabber.list"),
+
+  upsertGrabberProject: (project: GrabberProject) =>
+    rpcCall<{ project: GrabberProject }>(
+      "grabber.upsert",
+      project as unknown as Record<string, unknown>
+    ),
+
+  deleteGrabberProject: (id: string) => rpcCall<{ ok: true }>("grabber.delete", { id }),
+
+  listGrabberAssets: (project_id: string) =>
+    rpcCall<{ assets: GrabberAsset[] }>("grabber.assets", { project_id }),
+
+  runGrabberProject: (id: string, wait = false) =>
+    rpcCall<GrabberRunReport | { project: GrabberProject; started: true }>("grabber.run", {
+      id,
+      wait,
+    }),
+
+  cancelGrabberProject: (id: string) =>
+    rpcCall<{ cancelled: boolean }>("grabber.cancel", { id }),
+
+  listSyncItems: () => rpcCall<{ items: SyncTrackedUrl[] }>("sync.list"),
+
+  upsertSyncItem: (item: SyncTrackedUrl) =>
+    rpcCall<{ item: SyncTrackedUrl }>(
+      "sync.upsert",
+      item as unknown as Record<string, unknown>
+    ),
+
+  deleteSyncItem: (id: string) => rpcCall<{ ok: true }>("sync.delete", { id }),
+
+  runSyncItemNow: (id: string) => rpcCall<SyncCheckOutcome>("sync.run_now", { id }),
+
+  // Native desktop shell commands
+  applyAppearance: (theme: string, backdropMode: string) =>
+    invoke<AppearanceState>("apply_appearance", { theme, backdropMode }),
+
+  setBasketVisible: (visible: boolean) => invoke<boolean>("set_basket_visible", { visible }),
+
+  isBasketVisible: () => invoke<boolean>("is_basket_visible"),
+
+  openMainWindow: (action?: string) => invoke<void>("open_main_window", { action: action ?? null }),
+
+  dispatchDroppedPayload: (rawText?: string | null, filePaths?: string[] | null) =>
+    invoke<string[]>("dispatch_dropped_payload", {
+      rawText: rawText ?? null,
+      filePaths: filePaths ?? null,
+    }),
+
+  revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
+
+  openDownloadedFile: (path: string) => invoke<void>("open_downloaded_file", { path }),
+
+  setClipboardWatcher: (enabled: boolean) =>
+    invoke<boolean>("set_clipboard_watcher", { enabled }),
+
+  updateTrayTooltip: (tooltip: string) => invoke<void>("update_tray_tooltip", { tooltip }),
+
+  readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
+
+  writeTextFile: (path: string, content: string) =>
+    invoke<void>("write_text_file", { path, content }),
+
+  getBrowserIntegrationStatus: () =>
+    invoke<BrowserIntegrationStatus>("get_browser_integration_status"),
+
+  installBrowserIntegration: (
+    chromiumExtensionIds?: string[],
+    browsers?: BrowserTarget[]
+  ) =>
+    invoke<BrowserIntegrationStatus>("install_browser_integration", {
+      chromiumExtensionIds: chromiumExtensionIds ?? null,
+      browsers: browsers ?? null,
+    }),
+
+  uninstallBrowserIntegration: () =>
+    invoke<BrowserIntegrationStatus>("uninstall_browser_integration"),
+
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  quitApp: () => invoke<void>("quit_app"),
+};
+
+export async function subscribeEngineEvents(
+  handler: (event: ServerEvent) => void
+): Promise<void> {
+  const channel = new Channel<ServerEvent>();
+  channel.onmessage = handler;
+  await invoke("subscribe_events", { onEvent: channel });
+}
+
+export async function subscribeEngineTelemetry(
+  mode: TelemetryMode | null,
+  handler: (tick: ProgressTick) => void
+): Promise<void> {
+  const channel = new Channel<ProgressTick>();
+  channel.onmessage = handler;
+  await invoke("subscribe_telemetry", { mode, onTick: channel });
+}
+
+export { emit, listen };
+export type { UnlistenFn };

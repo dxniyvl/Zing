@@ -1,0 +1,236 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Zing Design System Tokens (`docs/DESIGN_SYSTEM.md`)
+ * - Hardware-composited Windows 11 DWM Mica (transparent root, zero full-window CSS blur)
+ * - Scoped backdrop-filter ONLY on small transient popovers (<= 380x480px)
+ * - Neutral Graphite Grey (#71717A) default accent with WCAG contrast adaptation
+ * - Bundled Inter Variable + JetBrains Mono Variable with strict tabular-nums
+ * ============================================================================ */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: transparent;
+  --surface-titlebar: rgba(15, 15, 18, 0.44);
+  --surface-sidebar: rgba(18, 18, 21, 0.52);
+  --surface-toolbar: rgba(16, 16, 19, 0.62);
+  --surface-main: rgba(12, 12, 14, 0.72);
+  --surface-elevated: rgba(24, 24, 28, 0.92);
+  --surface-card: rgba(28, 28, 33, 0.76);
+  --surface-input: rgba(9, 9, 11, 0.55);
+  --surface-row-hover: rgba(255, 255, 255, 0.04);
+  --surface-row-selected: var(--accent-soft);
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-window: rgba(255, 255, 255, 0.10);
+
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  /* Default: Neutral Graphite (#71717A lifted optically for Dark Mica) */
+  --accent: #a1a1aa;
+  --accent-raw: #71717a;
+  --accent-soft: rgba(113, 113, 122, 0.18);
+  --accent-contrast: #09090b;
+  --accent-glow: rgba(161, 161, 170, 0.24);
+
+  /* Semantic state colors (orthogonal to accent) */
+  --state-active: var(--accent);
+  --state-stage: #38bdf8;
+  --state-completed: #22c55e;
+  --state-paused: #71717a;
+  --state-warning: #f59e0b;
+  --state-error: #ef4444;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: transparent;
+  --surface-titlebar: rgba(246, 246, 248, 0.52);
+  --surface-sidebar: rgba(244, 244, 246, 0.58);
+  --surface-toolbar: rgba(250, 250, 251, 0.68);
+  --surface-main: rgba(255, 255, 255, 0.76);
+  --surface-elevated: rgba(255, 255, 255, 0.94);
+  --surface-card: rgba(244, 244, 245, 0.84);
+  --surface-input: rgba(255, 255, 255, 0.82);
+  --surface-row-hover: rgba(9, 9, 11, 0.035);
+  --surface-row-selected: var(--accent-soft);
+
+  --border-subtle: rgba(9, 9, 11, 0.08);
+  --border-strong: rgba(9, 9, 11, 0.16);
+  --border-window: rgba(9, 9, 11, 0.12);
+
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+
+  /* Default: Neutral Graphite stepped for crisp >= 6.8:1 contrast on Light Mica */
+  --accent: #52525b;
+  --accent-raw: #71717a;
+  --accent-soft: rgba(113, 113, 122, 0.13);
+  --accent-contrast: #fafafa;
+  --accent-glow: rgba(113, 113, 122, 0.20);
+
+  --state-active: var(--accent);
+  --state-stage: #0284c7;
+  --state-completed: #16a34a;
+  --state-paused: #71717a;
+  --state-warning: #d97706;
+  --state-error: #dc2626;
+}
+
+/* Solid fallback mode (Windows 10 / Battery Saver / Transparency Effects Off) */
+[data-theme="dark"][data-backdrop="solid"] {
+  --bg-canvas: #09090b;
+  --surface-titlebar: #0c0c0f;
+  --surface-sidebar: #111114;
+  --surface-toolbar: #121215;
+  --surface-main: #09090b;
+  --surface-elevated: #18181b;
+}
+
+[data-theme="light"][data-backdrop="solid"] {
+  --bg-canvas: #fafafa;
+  --surface-titlebar: #f4f4f5;
+  --surface-sidebar: #f4f4f6;
+  --surface-toolbar: #f9f9fb;
+  --surface-main: #ffffff;
+  --surface-elevated: #ffffff;
+}
+
+/* Smooth theme cross-fade on structural surfaces (compositor-safe & low cost) */
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Inter Variable", "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+}
+
+input,
+textarea,
+select,
+.selectable {
+  user-select: text;
+}
+
+/* Strict zero-jitter telemetry typography */
+.font-telemetry {
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums lining-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "lnum" 1, "zero" 1, "calt" 0;
+  font-variant-ligatures: none;
+  letter-spacing: -0.02em;
+}
+
+/* Scoped CSS blur budget: strictly small transient floating overlays (<= 380x480) */
+.zing-popover {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+/* Containment for virtualized table viewport & compact 48px rows */
+.zing-table-viewport {
+  contain: strict;
+}
+
+.zing-table-row {
+  contain: layout paint;
+  height: 48px;
+}
+
+/* Subtle GPU-composited shimmer for active transfers (disabled under reduced-motion) */
+@keyframes zing-shimmer-slide {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(200%, 0, 0);
+  }
+}
+
+.zing-shimmer {
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 100%
+  );
+  animation: zing-shimmer-slide 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+@keyframes zing-indeterminate-slide {
+  0% {
+    transform: translate3d(-100%, 0, 0) scaleX(0.35);
+  }
+  50% {
+    transform: translate3d(40%, 0, 0) scaleX(0.55);
+  }
+  100% {
+    transform: translate3d(120%, 0, 0) scaleX(0.35);
+  }
+}
+
+.zing-indeterminate-bar {
+  transform-origin: 0 50%;
+  animation: zing-indeterminate-slide 1.4s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zing-shimmer,
+  .zing-indeterminate-bar {
+    animation: none !important;
+  }
+}
+
+[data-reduced-motion="true"] .zing-shimmer,
+[data-reduced-motion="true"] .zing-indeterminate-bar {
+  animation: none !important;
+}
+
+/* Focus ring strictly using --accent-glow for keyboard accessibility */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+/* Minimal, unobtrusive scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

@@ -1,0 +1,62 @@
+import type {
+  ExtStatusResult,
+  LinkRefreshWatcherInfo,
+  MediaManifestSummary,
+  MediaSelection,
+} from "@zing/protocol";
+
+export type BypassModifier = "alt" | "ctrl_alt" | "shift" | "none";
+
+export interface ExtensionConfig {
+  enabled: boolean;
+  showMediaPill: boolean;
+  bypassModifier: BypassModifier;
+  minFileSizeBytes: number;
+  interceptExtensions: string[];
+  bypassDomains: string[];
+}
+
+export interface PageLinkItem {
+  url: string;
+  filename: string;
+  extension: string;
+  text: string;
+  category: "archives" | "video" | "audio" | "documents" | "programs" | "other";
+}
+
+export interface PopupState {
+  config: ExtensionConfig;
+  currentHost: string | null;
+  currentTabId: number | null;
+  currentTabUrl: string | null;
+  siteBypassed: boolean;
+  desktop: ExtStatusResult | null;
+  refreshWatchers: LinkRefreshWatcherInfo[];
+  mediaStreams?: MediaManifestSummary[];
+}
+
+export type ExtensionMessage =
+  | { type: "modifier_state"; held: boolean; modifier: BypassModifier }
+  | { type: "extract_page_links" }
+  | { type: "get_popup_state" }
+  | { type: "update_config"; patch: Partial<ExtensionConfig> }
+  | { type: "toggle_site_bypass"; host: string }
+  | { type: "quick_send_url"; url: string }
+  | { type: "extract_active_tab_links" }
+  | { type: "send_batch_links"; urls: string[]; tabUrl?: string | null }
+  | {
+      type: "media_streams_updated";
+      streams: MediaManifestSummary[];
+      accentHex?: string;
+      theme?: string;
+    }
+  | { type: "get_tab_media_streams" }
+  | {
+      type: "download_media_stream";
+      url: string;
+      title: string;
+      mediaSelection?: MediaSelection | null;
+      filename?: string;
+    }
+  | { type: "dismiss_media_pill_site"; host: string }
+  | { type: "page_url_changed"; url: string; title?: string };

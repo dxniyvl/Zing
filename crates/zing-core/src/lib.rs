@@ -1,0 +1,21 @@
+pub mod antivirus;
+pub mod batch;
+pub mod categories;
+pub mod engine;
+pub mod error;
+pub mod grabber;
+pub mod ipc_server;
+pub mod limiter;
+pub mod link_refresh;
+pub mod media;
+pub mod net;
+pub mod nmh_installer;
+pub mod scheduler;
+pub mod storage;
+pub mod sync;
+pub mod zip_preview;
+
+pub use engine::{DownloadEngine, EngineConfig};
+pub use error::CoreError;
+pub use scheduler::{PowerActionExecutor, WindowsPowerExecutor};
+pub use storage::vault::{CredentialEntry, CredentialScope, CredentialVault};

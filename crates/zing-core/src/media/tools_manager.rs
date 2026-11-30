@@ -1,0 +1,1932 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use crc32fast::Hasher as Crc32Hasher;
+use flate2::read::DeflateDecoder;
+use futures_util::StreamExt;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+use zing_ipc::{
+    MediaToolKind, MediaToolSource, MediaToolStatusEntry, MediaToolsStatus, ProxyConfig,
+    ServerEvent, ToolInstallStage,
+};
+
+use crate::error::CoreError;
+use crate::media::ffmpeg::{
+    resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, verify_ffmpeg_version,
+    verify_ffprobe_binary,
+};
+use crate::media::ytdlp::{resolve_ytdlp_binary_in, verify_ytdlp_binary};
+use crate::net::proxy::{
+    build_http_client_no_redirect_with_proxy, build_http_client_with_proxy,
+};
+use crate::storage::file::to_windows_extended_path;
+
+/// Maximum checksum document size (2 MiB).
+const MAX_CHECKSUM_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum total uncompressed size extracted from a single tool archive (512 MiB).
+pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum asset download size (512 MiB).
+const MAX_ASSET_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum ZIP central directory entries permitted in a tool archive.
+const MAX_ZIP_ENTRIES: usize = 8_192;
+
+/// Default managed tools directory: `%LOCALAPPDATA%\Zing\bin` on Windows.
+pub fn default_managed_tools_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("Zing").join("bin");
+    }
+    #[cfg(not(windows))]
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("zing").join("bin");
+    }
+    std::env::temp_dir().join("zing-bin")
+}
+
+/// Managed `yt-dlp` binary path inside `managed_dir`.
+pub fn managed_ytdlp_path(managed_dir: &Path) -> PathBuf {
+    let exe = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    managed_dir.join(exe)
+}
+
+/// Managed `deno` binary path inside `managed_dir`.
+pub fn managed_deno_path(managed_dir: &Path) -> PathBuf {
+    let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
+    managed_dir.join(exe)
+}
+
+/// Managed `ffmpeg` directory inside `managed_dir` (`<managed_dir>/ffmpeg`).
+pub fn managed_ffmpeg_dir(managed_dir: &Path) -> PathBuf {
+    managed_dir.join("ffmpeg")
+}
+
+/// Managed `ffmpeg` binary path inside `managed_dir` (`<managed_dir>/ffmpeg/ffmpeg.exe`).
+pub fn managed_ffmpeg_path(managed_dir: &Path) -> PathBuf {
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    managed_ffmpeg_dir(managed_dir).join(exe)
+}
+
+/// Managed `ffprobe` binary path inside `managed_dir` (`<managed_dir>/ffmpeg/ffprobe.exe`).
+pub fn managed_ffprobe_path(managed_dir: &Path) -> PathBuf {
+    let exe = if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    managed_ffmpeg_dir(managed_dir).join(exe)
+}
+
+/// Validates lexical properties of a `deno` executable path (native `.exe` on Windows,
+/// rejects shell/script wrappers & interpreters, enforces `deno*` filename stem).
+fn validate_deno_path_syntax(exe: &Path) -> Result<(), CoreError> {
+    let raw = exe.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(CoreError::InvalidUrl(
+            "deno executable path is empty or invalid".to_string(),
+        ));
+    }
+
+    if let Some(ext) = exe.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        if matches!(
+            ext_lower.as_str(),
+            "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "com"
+                | "msi"
+                | "scr"
+                | "hta"
+                | "lnk"
+                | "py"
+                | "pyw"
+        ) {
+            return Err(CoreError::InvalidUrl(format!(
+                "refusing to invoke script wrapper '.{ext_lower}' as deno"
+            )));
+        }
+        #[cfg(windows)]
+        if ext_lower != "exe" {
+            return Err(CoreError::InvalidUrl(format!(
+                "deno path must be a native .exe binary on Windows, got '.{ext_lower}'"
+            )));
+        }
+    } else {
+        #[cfg(windows)]
+        return Err(CoreError::InvalidUrl(
+            "deno path must be a native .exe binary on Windows".to_string(),
+        ));
+    }
+
+    let fname = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CoreError::InvalidUrl("invalid deno filename".to_string()))?;
+    let fname_lower = fname.to_ascii_lowercase();
+    if matches!(
+        fname_lower.as_str(),
+        "cmd"
+            | "cmd.exe"
+            | "command.com"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+            | "wscript"
+            | "wscript.exe"
+            | "cscript"
+            | "cscript.exe"
+            | "sh"
+            | "bash"
+            | "bash.exe"
+            | "wsl"
+            | "wsl.exe"
+            | "python"
+            | "python.exe"
+            | "python3"
+            | "python3.exe"
+    ) {
+        return Err(CoreError::InvalidUrl(format!(
+            "refusing to invoke shell/script interpreter '{fname}' as deno"
+        )));
+    }
+
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem_ok = stem == "deno" || stem.starts_with("deno-") || stem.starts_with("deno_");
+    if !stem_ok {
+        return Err(CoreError::InvalidUrl(format!(
+            "refusing to invoke '{fname}': executable name must start with 'deno'"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Validates that a `deno` executable path is a native binary (never a shell script wrapper,
+/// shell interpreter, or symlink/reparse point resolving to a disallowed target).
+pub fn validate_deno_executable(exe: &Path) -> Result<(), CoreError> {
+    validate_deno_path_syntax(exe)?;
+    if std::fs::symlink_metadata(exe).is_ok() {
+        let canonical = std::fs::canonicalize(exe).map_err(|e| {
+            CoreError::InvalidUrl(format!(
+                "failed to resolve deno executable '{}': {e}",
+                exe.display()
+            ))
+        })?;
+        validate_deno_path_syntax(&canonical)?;
+    }
+    Ok(())
+}
+
+/// Validates a user-configured `AppSettings.deno_path` (absolute directory containing `deno.exe`
+/// or absolute path to a `deno*.exe` native binary).
+pub fn validate_configured_deno_path(raw: &str) -> Result<Option<PathBuf>, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') {
+        return Err(CoreError::InvalidUrl(
+            "deno_path contains invalid NUL byte".to_string(),
+        ));
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return Err(CoreError::InvalidUrl(
+            "deno_path must be an absolute path".to_string(),
+        ));
+    }
+    let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    let candidate = if p.is_dir() { p.join(exe_name) } else { p };
+    validate_deno_executable(&candidate)?;
+    Ok(Some(candidate))
+}
+
+/// Resolves `deno` binary path and source in strict priority:
+/// 1. Explicit user-configured path (`AppSettings.deno_path`)
+/// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\deno.exe`)
+/// 3. System `PATH`
+pub fn resolve_deno_binary_in(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    if let Some(cfg) = configured_path {
+        let trimmed = cfg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                let candidate = if p.is_dir() { p.join(exe_name) } else { p };
+                if candidate.is_file() && validate_deno_executable(&candidate).is_ok() {
+                    return Some((candidate, MediaToolSource::Custom));
+                }
+            }
+        }
+    }
+
+    let managed_root = managed_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_managed_tools_dir);
+    let managed = managed_deno_path(&managed_root);
+    if managed.is_file() && validate_deno_executable(&managed).is_ok() {
+        return Some((managed, MediaToolSource::Managed));
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() && validate_deno_executable(&candidate).is_ok() {
+                return Some((candidate, MediaToolSource::Path));
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves `deno` binary path: configured path -> managed `%LOCALAPPDATA%\Zing\bin\deno.exe` -> `PATH`.
+pub fn resolve_deno_binary(configured_path: Option<&str>) -> Option<PathBuf> {
+    resolve_deno_binary_in(configured_path, None).map(|(p, _)| p)
+}
+
+/// Parses a version string from `deno --version` output (e.g. `deno 2.9.8 (release, ...)` -> `2.9.8`).
+pub fn parse_deno_version_output(stdout: &str) -> Option<String> {
+    let first = stdout.lines().next()?.trim();
+    if first.is_empty() || first.len() > 128 {
+        return None;
+    }
+    let lower = first.to_ascii_lowercase();
+    let rest = lower.strip_prefix("deno ")?;
+    let idx = first.len() - rest.len();
+    let ver = first[idx..].split_whitespace().next().unwrap_or("").trim();
+    if ver.is_empty() || ver.len() > 64 {
+        None
+    } else {
+        Some(ver.to_string())
+    }
+}
+
+/// Verifies that an existing `deno` binary responds cleanly to `--version` inside a Windows
+/// Job Object with `CREATE_NO_WINDOW | CREATE_SUSPENDED`.
+pub async fn verify_deno_binary(bin: &Path) -> Result<String, CoreError> {
+    validate_deno_executable(bin)?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .current_dir(std::env::temp_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let (child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
+        CoreError::InvalidUrl(format!("failed to execute deno at {}: {e}", bin.display()))
+    })?;
+    let output = match tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await
+    {
+        Ok(res) => res
+            .map_err(|e| CoreError::InvalidUrl(format!("failed waiting for deno --version: {e}")))?,
+        Err(_) => {
+            if let Some(job) = job_guard.take() {
+                job.terminate_and_wait(Duration::from_secs(2)).await;
+            }
+            return Err(CoreError::InvalidUrl(
+                "timed out verifying deno --version".to_string(),
+            ));
+        }
+    };
+
+    if !output.status.success() {
+        return Err(CoreError::InvalidUrl(format!(
+            "deno binary exited with status {}",
+            output.status.code().unwrap_or(-1)
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_deno_version_output(&stdout).ok_or_else(|| {
+        CoreError::InvalidUrl(
+            "binary returned invalid deno --version output (expected 'deno <version>')".to_string(),
+        )
+    })
+}
+
+/// Upstream source descriptor for one managed media tool.
+#[derive(Debug, Clone)]
+pub struct ToolAssetSource {
+    /// Optional `releases/latest` URL to follow `302` redirect and lock the release tag before
+    /// fetching checksum + asset (avoids `api.github.com` rate limits and mid-release skew).
+    pub latest_release_url: Option<String>,
+    /// Direct fallback asset URL when tag locking is not used.
+    pub asset_url: String,
+    /// Direct fallback checksum URL when tag locking is not used.
+    pub checksum_url: String,
+    /// Exact asset filename expected inside checksum documents and release tag URLs.
+    pub asset_filename: String,
+    /// Exact checksum filename expected inside release tag URLs.
+    pub checksum_filename: String,
+}
+
+/// Configurable upstream endpoints for all three managed media tools (overridable in tests).
+#[derive(Debug, Clone)]
+pub struct ToolEndpoints {
+    pub ytdlp: ToolAssetSource,
+    pub deno: ToolAssetSource,
+    pub ffmpeg: ToolAssetSource,
+    pub max_extract_bytes: u64,
+}
+
+impl Default for ToolEndpoints {
+    fn default() -> Self {
+        Self {
+            ytdlp: ToolAssetSource {
+                latest_release_url: Some(
+                    "https://github.com/yt-dlp/yt-dlp/releases/latest".to_string(),
+                ),
+                asset_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+                    .to_string(),
+                checksum_url:
+                    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
+                        .to_string(),
+                asset_filename: "yt-dlp.exe".to_string(),
+                checksum_filename: "SHA2-256SUMS".to_string(),
+            },
+            deno: ToolAssetSource {
+                latest_release_url: Some(
+                    "https://github.com/denoland/deno/releases/latest".to_string(),
+                ),
+                asset_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip".to_string(),
+                checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum".to_string(),
+                asset_filename: "deno-x86_64-pc-windows-msvc.zip".to_string(),
+                checksum_filename: "deno-x86_64-pc-windows-msvc.zip.sha256sum".to_string(),
+            },
+            ffmpeg: ToolAssetSource {
+                latest_release_url: None,
+                asset_url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
+                checksum_url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/checksums.sha256".to_string(),
+                asset_filename: "ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
+                checksum_filename: "checksums.sha256".to_string(),
+            },
+            max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+        }
+    }
+}
+
+impl ToolEndpoints {
+    pub fn source_for(&self, tool: MediaToolKind) -> &ToolAssetSource {
+        match tool {
+            MediaToolKind::Ytdlp => &self.ytdlp,
+            MediaToolKind::Deno => &self.deno,
+            MediaToolKind::Ffmpeg => &self.ffmpeg,
+        }
+    }
+}
+
+/// Persisted metadata record for one managed tool in `%LOCALAPPDATA%\Zing\bin\manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedToolRecord {
+    pub version: String,
+    #[serde(default)]
+    pub release_tag: Option<String>,
+    pub sha256: String,
+    pub installed_at_ms: i64,
+}
+
+/// Persisted manifest file stored at `<managed_dir>/manifest.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManagedToolsManifest {
+    #[serde(default)]
+    pub tools: HashMap<String, ManagedToolRecord>,
+}
+
+fn tool_manifest_key(tool: MediaToolKind) -> &'static str {
+    match tool {
+        MediaToolKind::Ytdlp => "ytdlp",
+        MediaToolKind::Ffmpeg => "ffmpeg",
+        MediaToolKind::Deno => "deno",
+    }
+}
+
+/// Loads `<managed_dir>/manifest.json` if present, returning an empty manifest otherwise.
+pub fn load_managed_manifest(managed_dir: &Path) -> ManagedToolsManifest {
+    let path = managed_dir.join("manifest.json");
+    let eff = to_windows_extended_path(&path);
+    std::fs::read_to_string(&eff)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Atomically writes `<managed_dir>/manifest.json` via temp file + rename.
+fn save_managed_manifest(
+    managed_dir: &Path,
+    manifest: &ManagedToolsManifest,
+) -> Result<(), CoreError> {
+    let eff_dir = to_windows_extended_path(managed_dir);
+    std::fs::create_dir_all(&eff_dir)?;
+    let tmp = managed_dir.join(format!(".manifest-{}.tmp", Uuid::now_v7()));
+    let dst = managed_dir.join("manifest.json");
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| CoreError::Internal(format!("failed to serialize tool manifest: {e}")))?;
+    let eff_tmp = to_windows_extended_path(&tmp);
+    let mut file = File::create(&eff_tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_data()?;
+    drop(file);
+    let eff_dst = to_windows_extended_path(&dst);
+    let _ = std::fs::remove_file(&eff_dst);
+    std::fs::rename(&eff_tmp, &eff_dst)?;
+    Ok(())
+}
+
+/// Returns `true` iff `token` is strictly 64 ASCII hexadecimal characters.
+pub fn is_valid_sha256_hex(token: &str) -> bool {
+    let t = token.trim();
+    t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn filename_basename(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches('*').trim();
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+/// Parses a SHA-256 checksum document in either:
+/// 1. Windows PowerShell `Get-FileHash` format (`Algorithm : SHA256` / `Hash : <64-hex>` / `Path : ...`
+///    or tabular `SHA256 <64-hex> <path>`), OR
+/// 2. GNU `sha256sum` / `SHA2-256SUMS` format (`<64-hex>  <filename>` or `<64-hex> *<filename>`), OR
+/// 3. Bare single-line `<64-hex>` format.
+///
+/// Strictly validates 64 hexadecimal characters before trusting any hash token (never accepts
+/// header tokens such as `"Algorithm"` or `"SHA256"`).
+pub fn parse_sha256_checksum(
+    text: &str,
+    expected_filename: Option<&str>,
+) -> Result<String, CoreError> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    let target_lower = expected_filename.map(|f| filename_basename(f).to_ascii_lowercase());
+
+    // Pass 1: PowerShell `Get-FileHash` key-value blocks (`Hash : <64-hex>`, optional `Path : ...`)
+    let mut ps_hash: Option<String> = None;
+    let mut ps_path: Option<String> = None;
+    let mut ps_blocks: Vec<(Option<String>, String)> = Vec::new();
+
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(h) = ps_hash.take() {
+                ps_blocks.push((ps_path.take(), h));
+            } else {
+                ps_path = None;
+            }
+            continue;
+        }
+        // PowerShell tabular Get-FileHash: `SHA256   <64-hex>   <path>`
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 2
+            && parts[0].eq_ignore_ascii_case("sha256")
+            && is_valid_sha256_hex(parts[1])
+        {
+            let path_opt = if parts.len() >= 3 {
+                Some(parts[2..].join(" "))
+            } else {
+                None
+            };
+            ps_blocks.push((path_opt, parts[1].to_ascii_lowercase()));
+            continue;
+        }
+
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "hash" && is_valid_sha256_hex(val) {
+                ps_hash = Some(val.to_ascii_lowercase());
+            } else if key == "path" && !val.is_empty() {
+                ps_path = Some(val.to_string());
+            }
+            continue;
+        }
+    }
+    if let Some(h) = ps_hash.take() {
+        ps_blocks.push((ps_path.take(), h));
+    }
+
+    if !ps_blocks.is_empty() {
+        if let Some(ref target) = target_lower {
+            if let Some((_, hash)) = ps_blocks.iter().find(|(p, _)| {
+                p.as_deref()
+                    .is_some_and(|raw| filename_basename(raw).to_ascii_lowercase() == *target)
+            }) {
+                return Ok(hash.clone());
+            }
+            if ps_blocks.len() == 1 && ps_blocks[0].0.is_none() {
+                return Ok(ps_blocks[0].1.clone());
+            }
+            return Err(CoreError::Media(format!(
+                "PowerShell checksum document did not contain a matching SHA-256 entry for '{target}'"
+            )));
+        }
+        return Ok(ps_blocks[0].1.clone());
+    }
+
+    // Pass 2: GNU `<64-hex>  <filename>` / `<64-hex> *<filename>` or bare `<64-hex>`
+    let mut gnu_entries: Vec<(Option<String>, String)> = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut iter = trimmed.splitn(2, char::is_whitespace);
+        let first = iter.next().unwrap_or("").trim();
+        if !is_valid_sha256_hex(first) {
+            continue;
+        }
+        let rest = iter.next().map(str::trim).filter(|s| !s.is_empty());
+        gnu_entries.push((
+            rest.map(|r| filename_basename(r).to_string()),
+            first.to_ascii_lowercase(),
+        ));
+    }
+
+    if let Some(ref target) = target_lower {
+        if let Some((_, hash)) = gnu_entries.iter().find(|(fname, _)| {
+            fname
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase() == *target)
+        }) {
+            return Ok(hash.clone());
+        }
+        // Accept bare single-hash file only when no filenames were listed at all
+        if gnu_entries.len() == 1 && gnu_entries[0].0.is_none() {
+            return Ok(gnu_entries[0].1.clone());
+        }
+        return Err(CoreError::Media(format!(
+            "SHA-256 checksum file did not contain a valid 64-hex entry for '{target}'"
+        )));
+    }
+
+    gnu_entries
+        .into_iter()
+        .next()
+        .map(|(_, h)| h)
+        .ok_or_else(|| {
+            CoreError::Media("checksum file contained no valid 64-character SHA-256 hex digest".to_string())
+        })
+}
+
+/// Extraction target filter for managed tool ZIP archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipExtractTarget {
+    Deno,
+    Ffmpeg,
+}
+
+/// Validates a single ZIP entry path against Zip-Slip traversal, absolute paths, drive letters,
+/// and NUL bytes. Returns the normalized forward-slash relative path.
+fn validate_zip_entry_path(raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(CoreError::Media(
+            "ZIP archive contains empty or NUL entry path".to_string(),
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(CoreError::Media(format!(
+            "Zip-Slip rejected: absolute entry path '{raw}'"
+        )));
+    }
+    if normalized.as_bytes().get(1) == Some(&b':')
+        || normalized
+            .split('/')
+            .any(|seg| seg == ".." || seg.contains(':'))
+    {
+        return Err(CoreError::Media(format!(
+            "Zip-Slip rejected: unsafe path traversal in ZIP entry '{raw}'"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn match_zip_extract_filename(normalized_path: &str, target: ZipExtractTarget) -> Option<String> {
+    if normalized_path.ends_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = normalized_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let file_name = *segments.last()?;
+    let lower = file_name.to_ascii_lowercase();
+
+    match target {
+        ZipExtractTarget::Deno => {
+            let want = if cfg!(windows) { "deno.exe" } else { "deno" };
+            if lower == want {
+                Some(file_name.to_string())
+            } else {
+                None
+            }
+        }
+        ZipExtractTarget::Ffmpeg => {
+            let parent_is_bin = segments
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| segments.get(idx))
+                .is_some_and(|parent| parent.eq_ignore_ascii_case("bin"));
+            if !parent_is_bin {
+                return None;
+            }
+            let allowed = if cfg!(windows) {
+                lower == "ffmpeg.exe" || lower == "ffprobe.exe" || lower.ends_with(".dll")
+            } else {
+                lower == "ffmpeg"
+                    || lower == "ffprobe"
+                    || lower.ends_with(".so")
+                    || lower.ends_with(".dylib")
+                    || lower.ends_with(".dll")
+            };
+            if allowed {
+                Some(file_name.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn read_u16_le(slice: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(slice.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(slice.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_u64_le(slice: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(slice.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// Extracts only allowed tool binaries from a local ZIP archive into `dest_dir` with strict
+/// Zip-Slip rejection across ALL archive entries, CRC-32 verification, and total extracted byte cap.
+pub fn extract_zip_filtered(
+    zip_path: &Path,
+    dest_dir: &Path,
+    target: ZipExtractTarget,
+    max_total_bytes: u64,
+) -> Result<Vec<PathBuf>, CoreError> {
+    let eff_zip = to_windows_extended_path(zip_path);
+    let mut file = File::open(&eff_zip)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 22 {
+        return Err(CoreError::Media("ZIP archive is truncated".to_string()));
+    }
+
+    // Locate EOCD signature `0x06054b50` within last 65,557 bytes.
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_rel = (0..=tail_len - 22)
+        .rev()
+        .find(|&i| read_u32_le(&tail, i) == Some(0x0605_4b50))
+        .ok_or_else(|| CoreError::Media("invalid ZIP archive: missing EOCD signature".to_string()))?;
+
+    let mut total_entries = u64::from(read_u16_le(&tail, eocd_rel + 10).unwrap_or(0));
+    let mut cd_size = u64::from(read_u32_le(&tail, eocd_rel + 12).unwrap_or(0));
+    let mut cd_offset = u64::from(read_u32_le(&tail, eocd_rel + 16).unwrap_or(0));
+
+    // Handle ZIP64 End of Central Directory Locator (`0x07064b50`) if present.
+    let eocd_abs = tail_start + eocd_rel as u64;
+    if eocd_abs >= 20 {
+        let mut loc = [0u8; 20];
+        file.seek(SeekFrom::Start(eocd_abs - 20))?;
+        if file.read_exact(&mut loc).is_ok() && read_u32_le(&loc, 0) == Some(0x0706_4b50) {
+            let z64_off = read_u64_le(&loc, 8).unwrap_or(0);
+            if z64_off + 56 <= file_len {
+                let mut z64 = [0u8; 56];
+                file.seek(SeekFrom::Start(z64_off))?;
+                file.read_exact(&mut z64)?;
+                if read_u32_le(&z64, 0) == Some(0x0606_4b50) {
+                    if total_entries == 0xFFFF {
+                        total_entries = read_u64_le(&z64, 32).unwrap_or(total_entries);
+                    }
+                    if cd_size == 0xFFFF_FFFF {
+                        cd_size = read_u64_le(&z64, 40).unwrap_or(cd_size);
+                    }
+                    if cd_offset == 0xFFFF_FFFF {
+                        cd_offset = read_u64_le(&z64, 48).unwrap_or(cd_offset);
+                    }
+                }
+            }
+        }
+    }
+
+    if total_entries as usize > MAX_ZIP_ENTRIES {
+        return Err(CoreError::Media(format!(
+            "ZIP archive exceeds maximum entry limit ({total_entries} > {MAX_ZIP_ENTRIES})"
+        )));
+    }
+    if cd_offset.saturating_add(cd_size) > file_len || cd_size > 32 * 1024 * 1024 {
+        return Err(CoreError::Media(
+            "ZIP central directory bounds are invalid or exceed safety limit".to_string(),
+        ));
+    }
+
+    file.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)?;
+
+    struct MatchedEntry {
+        out_name: String,
+        compression_method: u16,
+        expected_crc: u32,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        local_header_offset: u64,
+    }
+
+    let mut matched: Vec<MatchedEntry> = Vec::new();
+    let mut cursor = 0usize;
+    for _ in 0..total_entries {
+        if cursor + 46 > cd.len() {
+            return Err(CoreError::Media(
+                "truncated ZIP central directory header".to_string(),
+            ));
+        }
+        if read_u32_le(&cd, cursor) != Some(0x0201_4b50) {
+            return Err(CoreError::Media(
+                "invalid ZIP central directory entry signature".to_string(),
+            ));
+        }
+        let compression_method = read_u16_le(&cd, cursor + 10).unwrap_or(0);
+        let expected_crc = read_u32_le(&cd, cursor + 16).unwrap_or(0);
+        let mut compressed_size = u64::from(read_u32_le(&cd, cursor + 20).unwrap_or(0));
+        let mut uncompressed_size = u64::from(read_u32_le(&cd, cursor + 24).unwrap_or(0));
+        let name_len = usize::from(read_u16_le(&cd, cursor + 28).unwrap_or(0));
+        let extra_len = usize::from(read_u16_le(&cd, cursor + 30).unwrap_or(0));
+        let comment_len = usize::from(read_u16_le(&cd, cursor + 32).unwrap_or(0));
+        let mut local_header_offset = u64::from(read_u32_le(&cd, cursor + 42).unwrap_or(0));
+
+        let name_start = cursor + 46;
+        let extra_start = name_start + name_len;
+        let next_cursor = extra_start + extra_len + comment_len;
+        if next_cursor > cd.len() {
+            return Err(CoreError::Media(
+                "truncated ZIP central directory entry payload".to_string(),
+            ));
+        }
+
+        // Parse ZIP64 extra field (`0x0001`) when 32-bit sentinels are present.
+        if uncompressed_size == 0xFFFF_FFFF
+            || compressed_size == 0xFFFF_FFFF
+            || local_header_offset == 0xFFFF_FFFF
+        {
+            let extra = &cd[extra_start..extra_start + extra_len];
+            let mut ex = 0usize;
+            while ex + 4 <= extra.len() {
+                let id = read_u16_le(extra, ex).unwrap_or(0);
+                let sz = usize::from(read_u16_le(extra, ex + 2).unwrap_or(0));
+                if ex + 4 + sz > extra.len() {
+                    break;
+                }
+                if id == 0x0001 {
+                    let mut p = ex + 4;
+                    if uncompressed_size == 0xFFFF_FFFF && p + 8 <= ex + 4 + sz {
+                        uncompressed_size = read_u64_le(extra, p).unwrap_or(uncompressed_size);
+                        p += 8;
+                    }
+                    if compressed_size == 0xFFFF_FFFF && p + 8 <= ex + 4 + sz {
+                        compressed_size = read_u64_le(extra, p).unwrap_or(compressed_size);
+                        p += 8;
+                    }
+                    if local_header_offset == 0xFFFF_FFFF && p + 8 <= ex + 4 + sz {
+                        local_header_offset = read_u64_le(extra, p).unwrap_or(local_header_offset);
+                    }
+                    break;
+                }
+                ex += 4 + sz;
+            }
+        }
+
+        let raw_name = String::from_utf8_lossy(&cd[name_start..extra_start]);
+        // Validate EVERY entry path against Zip-Slip before extracting anything.
+        let normalized = validate_zip_entry_path(&raw_name)?;
+
+        if let Some(out_name) = match_zip_extract_filename(&normalized, target) {
+            matched.push(MatchedEntry {
+                out_name,
+                compression_method,
+                expected_crc,
+                compressed_size,
+                uncompressed_size,
+                local_header_offset,
+            });
+        }
+
+        cursor = next_cursor;
+    }
+
+    if matched.is_empty() {
+        return Err(CoreError::Media(
+            "ZIP archive did not contain any expected tool executables".to_string(),
+        ));
+    }
+
+    let eff_dest = to_windows_extended_path(dest_dir);
+    std::fs::create_dir_all(&eff_dest)?;
+
+    let mut extracted_paths = Vec::with_capacity(matched.len());
+    let mut total_written = 0u64;
+    let mut copy_buf = vec![0u8; 64 * 1024];
+
+    for entry in matched {
+        if entry.uncompressed_size > max_total_bytes
+            || total_written.saturating_add(entry.uncompressed_size) > max_total_bytes
+        {
+            return Err(CoreError::Media(format!(
+                "ZIP extraction aborted: uncompressed size exceeds {} byte safety cap",
+                max_total_bytes
+            )));
+        }
+
+        if entry.local_header_offset + 30 > file_len {
+            return Err(CoreError::Media(
+                "ZIP local file header offset out of bounds".to_string(),
+            ));
+        }
+        file.seek(SeekFrom::Start(entry.local_header_offset))?;
+        let mut lfh = [0u8; 30];
+        file.read_exact(&mut lfh)?;
+        if read_u32_le(&lfh, 0) != Some(0x0403_4b50) {
+            return Err(CoreError::Media(
+                "invalid ZIP local file header signature".to_string(),
+            ));
+        }
+        let lfh_name_len = u64::from(read_u16_le(&lfh, 26).unwrap_or(0));
+        let lfh_extra_len = u64::from(read_u16_le(&lfh, 28).unwrap_or(0));
+        let data_start = entry
+            .local_header_offset
+            .saturating_add(30)
+            .saturating_add(lfh_name_len)
+            .saturating_add(lfh_extra_len);
+        if data_start.saturating_add(entry.compressed_size) > file_len {
+            return Err(CoreError::Media(
+                "ZIP entry compressed payload out of bounds".to_string(),
+            ));
+        }
+
+        // Strict single-segment output filename directly inside `dest_dir`.
+        let out_path = dest_dir.join(&entry.out_name);
+        let eff_out = to_windows_extended_path(&out_path);
+        let mut out_file = File::create(&eff_out)?;
+
+        file.seek(SeekFrom::Start(data_start))?;
+        let mut compressed_reader = (&mut file).take(entry.compressed_size);
+        let mut crc = Crc32Hasher::new();
+        let mut entry_written = 0u64;
+
+        let remaining_cap = max_total_bytes.saturating_sub(total_written);
+        let mut write_stream = |reader: &mut dyn Read| -> Result<(), CoreError> {
+            loop {
+                let n = reader.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                entry_written = entry_written.saturating_add(n as u64);
+                if entry_written > remaining_cap {
+                    return Err(CoreError::Media(format!(
+                        "ZIP extraction aborted: decompressed payload exceeded {} byte safety cap",
+                        max_total_bytes
+                    )));
+                }
+                crc.update(&copy_buf[..n]);
+                out_file.write_all(&copy_buf[..n])?;
+            }
+            Ok(())
+        };
+
+        match entry.compression_method {
+            0 => write_stream(&mut compressed_reader)?,
+            8 => {
+                let mut decoder = DeflateDecoder::new(compressed_reader);
+                write_stream(&mut decoder)?;
+            }
+            other => {
+                return Err(CoreError::Media(format!(
+                    "unsupported ZIP compression method {other} for '{}'",
+                    entry.out_name
+                )));
+            }
+        }
+        out_file.sync_data()?;
+        drop(out_file);
+
+        let actual_crc = crc.finalize();
+        if actual_crc != entry.expected_crc {
+            return Err(CoreError::ChecksumMismatch {
+                expected: format!("{:08x}", entry.expected_crc),
+                actual: format!("{actual_crc:08x}"),
+            });
+        }
+        total_written = total_written.saturating_add(entry_written);
+        extracted_paths.push(out_path);
+    }
+
+    // Confirm required binaries are present after extraction.
+    match target {
+        ZipExtractTarget::Deno => {
+            let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
+            if !to_windows_extended_path(&dest_dir.join(exe)).is_file() {
+                return Err(CoreError::Media(
+                    "Deno archive did not contain deno executable".to_string(),
+                ));
+            }
+        }
+        ZipExtractTarget::Ffmpeg => {
+            let ffmpeg_exe = if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            };
+            let ffprobe_exe = if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            };
+            if !to_windows_extended_path(&dest_dir.join(ffmpeg_exe)).is_file()
+                || !to_windows_extended_path(&dest_dir.join(ffprobe_exe)).is_file()
+            {
+                return Err(CoreError::Media(
+                    "FFmpeg archive did not contain both bin/ffmpeg and bin/ffprobe".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(extracted_paths)
+}
+
+/// RAII guard that removes a staging directory on drop (success, error, cancel, or panic).
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create(managed_dir: &Path) -> Result<Self, CoreError> {
+        let staging = managed_dir.join(format!(".staging-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(to_windows_extended_path(&staging))?;
+        Ok(Self { path: staging })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let eff = to_windows_extended_path(&self.path);
+        for attempt in 0..5u32 {
+            match std::fs::remove_dir_all(&eff) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 4 => {
+                    std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Follows a `302` redirect on `releases/latest` (never calling `api.github.com`) to lock a
+/// concrete release tag (`.../releases/tag/<TAG>`) and derive matched checksum + asset URLs.
+async fn resolve_locked_release_urls(
+    source: &ToolAssetSource,
+    proxy: Option<&ProxyConfig>,
+    cancel: &CancellationToken,
+) -> Result<(Option<String>, String, String), CoreError> {
+    let Some(ref latest_url) = source.latest_release_url else {
+        return Ok((
+            None,
+            source.checksum_url.clone(),
+            source.asset_url.clone(),
+        ));
+    };
+
+    let probe_client = build_http_client_no_redirect_with_proxy(proxy)?;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        r = probe_client.head(latest_url).send() => r.map_err(|e| CoreError::Network(format!("failed resolving latest release redirect: {e}")))?,
+    };
+
+    let resp = if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            r = probe_client.get(latest_url).send() => r.map_err(|e| CoreError::Network(format!("failed resolving latest release redirect: {e}")))?,
+        }
+    } else {
+        resp
+    };
+
+    if resp.status().is_redirection()
+        && let Some(loc_hdr) = resp.headers().get(reqwest::header::LOCATION)
+        && let Ok(loc_str) = loc_hdr.to_str()
+        && let Ok(base) = Url::parse(latest_url)
+        && let Ok(target) = base.join(loc_str.trim())
+        && let Some((prefix, raw_tag)) = target.path().rsplit_once("/releases/tag/")
+    {
+        let tag = raw_tag.trim_matches('/').to_string();
+        if !tag.is_empty() && !tag.contains('/') {
+            let origin = target.origin().ascii_serialization();
+            let dl_base = format!("{origin}{prefix}/releases/download/{tag}");
+            let checksum_url = format!("{dl_base}/{}", source.checksum_filename);
+            let asset_url = format!("{dl_base}/{}", source.asset_filename);
+            return Ok((Some(tag), checksum_url, asset_url));
+        }
+    }
+
+    Ok((
+        None,
+        source.checksum_url.clone(),
+        source.asset_url.clone(),
+    ))
+}
+
+async fn fetch_checksum_text(
+    client: &Client,
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<String, CoreError> {
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        r = client.get(url).send() => r.map_err(|e| CoreError::Network(format!("failed to fetch checksum '{url}': {e}")))?,
+    };
+    if !resp.status().is_success() {
+        return Err(CoreError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: format!("checksum fetch failed for '{url}'"),
+        });
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        next = stream.next() => next,
+    } {
+        let chunk = chunk_res
+            .map_err(|e| CoreError::Network(format!("checksum stream error: {e}")))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_CHECKSUM_BYTES {
+            return Err(CoreError::Media(
+                "checksum file exceeded 2 MiB safety limit".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Downloads `url` into `dest_path` while computing its SHA-256 digest in a single streaming pass.
+async fn download_and_hash_asset(
+    client: &Client,
+    url: &str,
+    dest_path: &Path,
+    tool: MediaToolKind,
+    events_tx: &broadcast::Sender<ServerEvent>,
+    cancel: &CancellationToken,
+) -> Result<(u64, Option<u64>, String), CoreError> {
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        r = client.get(url).send() => r.map_err(|e| CoreError::Network(format!("failed to download '{url}': {e}")))?,
+    };
+    if !resp.status().is_success() {
+        return Err(CoreError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: format!("asset download failed for '{url}'"),
+        });
+    }
+    let total_bytes = resp.content_length();
+    if let Some(tot) = total_bytes
+        && tot > MAX_ASSET_DOWNLOAD_BYTES
+    {
+        return Err(CoreError::Media(format!(
+            "tool asset size ({tot} bytes) exceeds safety limit"
+        )));
+    }
+
+    let eff_dest = to_windows_extended_path(dest_path);
+    let mut out = tokio::fs::File::create(&eff_dest).await?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+
+    let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+        tool,
+        stage: ToolInstallStage::Downloading,
+        downloaded_bytes: 0,
+        total_bytes,
+        error: None,
+    });
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        next = stream.next() => next,
+    } {
+        let chunk =
+            chunk_res.map_err(|e| CoreError::Network(format!("download stream error: {e}")))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_ASSET_DOWNLOAD_BYTES {
+            return Err(CoreError::Media(
+                "tool download exceeded maximum allowed size".to_string(),
+            ));
+        }
+        hasher.update(&chunk);
+        tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await?;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            last_emit = Instant::now();
+            let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+                tool,
+                stage: ToolInstallStage::Downloading,
+                downloaded_bytes: downloaded,
+                total_bytes,
+                error: None,
+            });
+        }
+    }
+    tokio::io::AsyncWriteExt::flush(&mut out).await?;
+    out.sync_data().await?;
+    drop(out);
+
+    let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+        tool,
+        stage: ToolInstallStage::Downloading,
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        error: None,
+    });
+
+    let actual_hex = hex::encode(hasher.finalize());
+    Ok((downloaded, total_bytes.or(Some(downloaded)), actual_hex))
+}
+
+/// Atomically swaps a single staged binary into `target_path` with rollback on rename error.
+fn atomic_swap_file(staged_file: &Path, target_path: &Path) -> Result<(), CoreError> {
+    let parent = target_path.parent().ok_or_else(|| {
+        CoreError::Internal("invalid target binary path without parent directory".to_string())
+    })?;
+    std::fs::create_dir_all(to_windows_extended_path(parent))?;
+
+    let eff_staged = to_windows_extended_path(staged_file);
+    let eff_target = to_windows_extended_path(target_path);
+    let backup = parent.join(format!(
+        ".{}.bak-{}",
+        target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tool"),
+        Uuid::now_v7()
+    ));
+    let eff_backup = to_windows_extended_path(&backup);
+
+    let had_old = eff_target.exists();
+    if had_old {
+        std::fs::rename(&eff_target, &eff_backup).map_err(|e| {
+            CoreError::Media(format!(
+                "cannot replace '{}' (file may be in use by an active download): {e}",
+                target_path.display()
+            ))
+        })?;
+    }
+
+    if let Err(err) = std::fs::rename(&eff_staged, &eff_target) {
+        if had_old {
+            let _ = std::fs::rename(&eff_backup, &eff_target);
+        }
+        return Err(CoreError::Media(format!(
+            "failed to install '{}': {err}",
+            target_path.display()
+        )));
+    }
+
+    if had_old {
+        let _ = std::fs::remove_file(&eff_backup);
+    }
+    Ok(())
+}
+
+/// Atomically swaps a staged directory (`<staging>/ffmpeg`) into `target_dir` (`<managed>/ffmpeg`)
+/// with automatic rollback if a file is temporarily locked.
+fn atomic_swap_dir(staged_dir: &Path, target_dir: &Path) -> Result<(), CoreError> {
+    let parent = target_dir.parent().ok_or_else(|| {
+        CoreError::Internal("invalid target directory path without parent".to_string())
+    })?;
+    std::fs::create_dir_all(to_windows_extended_path(parent))?;
+
+    let eff_staged = to_windows_extended_path(staged_dir);
+    let eff_target = to_windows_extended_path(target_dir);
+    let backup = parent.join(format!(".ffmpeg.bak-{}", Uuid::now_v7()));
+    let eff_backup = to_windows_extended_path(&backup);
+
+    let had_old = eff_target.exists();
+    if had_old {
+        std::fs::rename(&eff_target, &eff_backup).map_err(|e| {
+            CoreError::Media(format!(
+                "cannot replace managed ffmpeg directory (a file may be locked by an active mux): {e}"
+            ))
+        })?;
+    }
+
+    if let Err(err) = std::fs::rename(&eff_staged, &eff_target) {
+        if had_old {
+            let _ = std::fs::rename(&eff_backup, &eff_target);
+        }
+        return Err(CoreError::Media(format!(
+            "failed to install managed ffmpeg directory: {err}"
+        )));
+    }
+
+    if had_old {
+        let _ = std::fs::remove_dir_all(&eff_backup);
+    }
+    Ok(())
+}
+
+/// Cached upstream latest metadata used to determine whether installed tools are up to date.
+#[derive(Debug, Clone)]
+struct UpstreamLatest {
+    /// Latest release tag (e.g. `"2026.11.23"` for yt-dlp, `"v2.9.8"` for deno).
+    tag: Option<String>,
+    /// Latest asset SHA-256 (used for rolling-tag tools like `FFmpeg-Builds/latest`).
+    sha256: Option<String>,
+}
+
+const UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn normalize_version_token(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Serialized manager for installing, updating, verifying, and querying managed media tools.
+pub struct ToolsManager {
+    managed_dir: PathBuf,
+    endpoints: ToolEndpoints,
+    install_lock: Arc<tokio::sync::Mutex<()>>,
+    installing: Arc<AtomicBool>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    upstream_cache: Arc<Mutex<HashMap<MediaToolKind, (Instant, UpstreamLatest)>>>,
+}
+
+impl ToolsManager {
+    pub fn new(managed_dir: PathBuf, endpoints: ToolEndpoints) -> Self {
+        Self {
+            managed_dir,
+            endpoints,
+            install_lock: Arc::new(tokio::sync::Mutex::new(())),
+            installing: Arc::new(AtomicBool::new(false)),
+            active_cancel: Arc::new(Mutex::new(None)),
+            upstream_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn managed_dir(&self) -> &Path {
+        &self.managed_dir
+    }
+
+    pub fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::Relaxed)
+    }
+
+    /// Cancels any currently running tool install. Returns `true` if an install was active.
+    pub fn cancel_install(&self) -> bool {
+        if let Ok(guard) = self.active_cancel.lock()
+            && let Some(tok) = guard.as_ref()
+        {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+
+    fn cached_upstream(&self, tool: MediaToolKind) -> Option<UpstreamLatest> {
+        self.upstream_cache
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&tool)
+                    .filter(|(ts, _)| ts.elapsed() < UPSTREAM_CACHE_TTL)
+                    .map(|(_, info)| info.clone())
+            })
+    }
+
+    fn store_upstream(&self, tool: MediaToolKind, latest: UpstreamLatest) {
+        if let Ok(mut map) = self.upstream_cache.lock() {
+            map.insert(tool, (Instant::now(), latest));
+        }
+    }
+
+    /// Lightweight upstream check (no `api.github.com` calls):
+    /// - `yt-dlp` / `deno`: single `HEAD` `302` redirect check on `releases/latest`
+    /// - `ffmpeg`: fetches `checksums.sha256` (~2 KiB) to compare rolling `latest` SHA-256
+    async fn probe_upstream_latest(
+        &self,
+        tool: MediaToolKind,
+        client: &Client,
+        proxy: Option<&ProxyConfig>,
+    ) -> Option<UpstreamLatest> {
+        if let Some(cached) = self.cached_upstream(tool) {
+            return Some(cached);
+        }
+        let source = self.endpoints.source_for(tool);
+        let cancel = CancellationToken::new();
+        let probe = async {
+            if source.latest_release_url.is_some() {
+                let (tag, _, _) = resolve_locked_release_urls(source, proxy, &cancel)
+                    .await
+                    .ok()?;
+                let tag = tag?;
+                Some(UpstreamLatest {
+                    tag: Some(tag),
+                    sha256: None,
+                })
+            } else {
+                let text = fetch_checksum_text(client, &source.checksum_url, &cancel)
+                    .await
+                    .ok()?;
+                let sha = parse_sha256_checksum(&text, Some(&source.asset_filename)).ok()?;
+                Some(UpstreamLatest {
+                    tag: None,
+                    sha256: Some(sha),
+                })
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(8), probe)
+            .await
+            .ok()
+            .flatten()?;
+        self.store_upstream(tool, result.clone());
+        Some(result)
+    }
+
+    /// Inspects current tool availability, resolution source (`custom | managed | path | missing`),
+    /// resolved path, live version, managed manifest metadata, and optional upstream up-to-date
+    /// status for all three tools.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn status(
+        &self,
+        ytdlp_cfg: Option<&str>,
+        ffmpeg_cfg: Option<&str>,
+        deno_cfg: Option<&str>,
+        check_updates: bool,
+        base_client: &Client,
+        proxy: Option<&ProxyConfig>,
+    ) -> MediaToolsStatus {
+        let manifest = load_managed_manifest(&self.managed_dir);
+
+        let ytdlp_resolved = resolve_ytdlp_binary_in(ytdlp_cfg, Some(&self.managed_dir));
+        let ffmpeg_resolved = resolve_ffmpeg_binary_in(ffmpeg_cfg, Some(&self.managed_dir));
+        let deno_resolved = resolve_deno_binary_in(deno_cfg, Some(&self.managed_dir));
+
+        let http_client = if check_updates {
+            proxy
+                .and_then(|p| build_http_client_with_proxy(Some(p)).ok())
+                .unwrap_or_else(|| base_client.clone())
+        } else {
+            base_client.clone()
+        };
+
+        let (ytdlp_ver, ffmpeg_ver, deno_ver, ytdlp_up, ffmpeg_up, deno_up) = tokio::join!(
+            async {
+                match ytdlp_resolved.as_ref() {
+                    Some((p, _)) => verify_ytdlp_binary(p).await.ok(),
+                    None => None,
+                }
+            },
+            async {
+                match ffmpeg_resolved.as_ref() {
+                    Some((p, _)) => verify_ffmpeg_version(p).await.ok(),
+                    None => None,
+                }
+            },
+            async {
+                match deno_resolved.as_ref() {
+                    Some((p, _)) => verify_deno_binary(p).await.ok(),
+                    None => None,
+                }
+            },
+            async {
+                if check_updates {
+                    self.probe_upstream_latest(MediaToolKind::Ytdlp, &http_client, proxy)
+                        .await
+                } else {
+                    self.cached_upstream(MediaToolKind::Ytdlp)
+                }
+            },
+            async {
+                if check_updates {
+                    self.probe_upstream_latest(MediaToolKind::Ffmpeg, &http_client, proxy)
+                        .await
+                } else {
+                    self.cached_upstream(MediaToolKind::Ffmpeg)
+                }
+            },
+            async {
+                if check_updates {
+                    self.probe_upstream_latest(MediaToolKind::Deno, &http_client, proxy)
+                        .await
+                } else {
+                    self.cached_upstream(MediaToolKind::Deno)
+                }
+            },
+        );
+
+        let build_entry = |tool: MediaToolKind,
+                           resolved: Option<(PathBuf, MediaToolSource)>,
+                           live_version: Option<String>,
+                           upstream: Option<UpstreamLatest>| {
+            let rec = manifest.tools.get(tool_manifest_key(tool));
+            let latest_version = upstream
+                .as_ref()
+                .and_then(|u| u.tag.as_deref())
+                .map(|t| t.trim_start_matches(['v', 'V']).to_string());
+
+            match resolved {
+                Some((path, source)) => {
+                    let eff_version = live_version.or_else(|| {
+                        if source == MediaToolSource::Managed {
+                            rec.map(|r| r.version.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let up_to_date = match (&upstream, source) {
+                        (Some(u), _) if u.tag.is_some() => {
+                            let latest_norm =
+                                u.tag.as_deref().map(normalize_version_token).unwrap_or_default();
+                            let local_norm = eff_version
+                                .as_deref()
+                                .map(normalize_version_token)
+                                .or_else(|| {
+                                    if source == MediaToolSource::Managed {
+                                        rec.and_then(|r| r.release_tag.as_deref())
+                                            .map(normalize_version_token)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            local_norm.map(|loc| !latest_norm.is_empty() && loc == latest_norm)
+                        }
+                        (Some(u), MediaToolSource::Managed) if u.sha256.is_some() => {
+                            let up_sha = u.sha256.as_deref().unwrap_or("");
+                            rec.map(|r| !up_sha.is_empty() && r.sha256.eq_ignore_ascii_case(up_sha))
+                        }
+                        _ => None,
+                    };
+
+                    MediaToolStatusEntry {
+                        tool,
+                        installed: true,
+                        source,
+                        path: Some(path.to_string_lossy().into_owned()),
+                        version: eff_version,
+                        managed_version: rec.map(|r| r.version.clone()),
+                        latest_version,
+                        up_to_date,
+                        installed_at_ms: rec.map(|r| r.installed_at_ms),
+                    }
+                }
+                None => MediaToolStatusEntry {
+                    tool,
+                    installed: false,
+                    source: MediaToolSource::Missing,
+                    path: None,
+                    version: None,
+                    managed_version: None,
+                    latest_version,
+                    up_to_date: Some(false),
+                    installed_at_ms: None,
+                },
+            }
+        };
+
+        MediaToolsStatus {
+            managed_dir: self.managed_dir.to_string_lossy().into_owned(),
+            installing: self.is_installing(),
+            ytdlp: build_entry(MediaToolKind::Ytdlp, ytdlp_resolved, ytdlp_ver, ytdlp_up),
+            ffmpeg: build_entry(MediaToolKind::Ffmpeg, ffmpeg_resolved, ffmpeg_ver, ffmpeg_up),
+            deno: build_entry(MediaToolKind::Deno, deno_resolved, deno_ver, deno_up),
+        }
+    }
+
+    /// Installs or updates the requested `tools` sequentially under an async mutex so concurrent
+    /// calls or double-clicks never race. Streams live `ServerEvent::ToolsInstallProgress` events.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_tools<F>(
+        &self,
+        tools: &[MediaToolKind],
+        base_client: &Client,
+        proxy: Option<&ProxyConfig>,
+        events_tx: &broadcast::Sender<ServerEvent>,
+        shutdown: &CancellationToken,
+        has_active_media_task: F,
+    ) -> Result<Vec<(MediaToolKind, ManagedToolRecord)>, CoreError>
+    where
+        F: Fn() -> bool,
+    {
+        if tools.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Deduplicate while preserving order
+        let mut unique_tools = Vec::with_capacity(tools.len());
+        for &t in tools {
+            if !unique_tools.contains(&t) {
+                unique_tools.push(t);
+            }
+        }
+
+        // Serialize concurrent installs strictly behind an async mutex.
+        let _guard = self.install_lock.lock().await;
+        if shutdown.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let install_cancel = shutdown.child_token();
+        if let Ok(mut slot) = self.active_cancel.lock() {
+            *slot = Some(install_cancel.clone());
+        }
+        self.installing.store(true, Ordering::Relaxed);
+
+        struct InstallStateReset {
+            installing: Arc<AtomicBool>,
+            active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+        }
+        impl Drop for InstallStateReset {
+            fn drop(&mut self) {
+                self.installing.store(false, Ordering::Relaxed);
+                if let Ok(mut slot) = self.active_cancel.lock() {
+                    *slot = None;
+                }
+            }
+        }
+        let _reset = InstallStateReset {
+            installing: self.installing.clone(),
+            active_cancel: self.active_cancel.clone(),
+        };
+
+        let client = match proxy {
+            Some(p) => build_http_client_with_proxy(Some(p))?,
+            None => base_client.clone(),
+        };
+
+        let mut installed_records = Vec::with_capacity(unique_tools.len());
+        for tool in unique_tools {
+            match self
+                .install_single_tool(
+                    tool,
+                    &client,
+                    proxy,
+                    events_tx,
+                    &install_cancel,
+                    &has_active_media_task,
+                )
+                .await
+            {
+                Ok(rec) => installed_records.push((tool, rec)),
+                Err(err) => {
+                    let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+                        tool,
+                        stage: ToolInstallStage::Error,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        error: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(installed_records)
+    }
+
+    async fn install_single_tool<F>(
+        &self,
+        tool: MediaToolKind,
+        client: &Client,
+        proxy: Option<&ProxyConfig>,
+        events_tx: &broadcast::Sender<ServerEvent>,
+        cancel: &CancellationToken,
+        has_active_media_task: &F,
+    ) -> Result<ManagedToolRecord, CoreError>
+    where
+        F: Fn() -> bool,
+    {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if has_active_media_task() {
+            return Err(CoreError::Media(
+                "Cannot install or update media tools while an active media download or mux is running. Pause or wait for active media downloads to finish first.".to_string(),
+            ));
+        }
+
+        let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+            tool,
+            stage: ToolInstallStage::Resolving,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+        });
+
+        let source = self.endpoints.source_for(tool);
+        let (release_tag, checksum_url, asset_url) =
+            resolve_locked_release_urls(source, proxy, cancel).await?;
+
+        let checksum_text = fetch_checksum_text(client, &checksum_url, cancel).await?;
+        let expected_sha256 =
+            parse_sha256_checksum(&checksum_text, Some(&source.asset_filename))?;
+
+        let staging = StagingDirGuard::create(&self.managed_dir)?;
+        let staged_asset_path = staging.path().join(&source.asset_filename);
+
+        let (dl_bytes, total_bytes, actual_sha256) = download_and_hash_asset(
+            client,
+            &asset_url,
+            &staged_asset_path,
+            tool,
+            events_tx,
+            cancel,
+        )
+        .await?;
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+            tool,
+            stage: ToolInstallStage::Verifying,
+            downloaded_bytes: dl_bytes,
+            total_bytes,
+            error: None,
+        });
+
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            return Err(CoreError::ChecksumMismatch {
+                expected: expected_sha256,
+                actual: actual_sha256,
+            });
+        }
+
+        let max_extract = self.endpoints.max_extract_bytes;
+        let version = match tool {
+            MediaToolKind::Ytdlp => {
+                // Smoke-test staged binary before moving into place.
+                let ver = verify_ytdlp_binary(&staged_asset_path).await?;
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if has_active_media_task() {
+                    return Err(CoreError::Media(
+                        "Cannot swap yt-dlp while an active media download is running.".to_string(),
+                    ));
+                }
+                let target = managed_ytdlp_path(&self.managed_dir);
+                let src = staged_asset_path.clone();
+                tokio::task::spawn_blocking(move || atomic_swap_file(&src, &target))
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+                ver
+            }
+            MediaToolKind::Deno => {
+                let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+                    tool,
+                    stage: ToolInstallStage::Extracting,
+                    downloaded_bytes: dl_bytes,
+                    total_bytes,
+                    error: None,
+                });
+                let extract_dir = staging.path().join("extracted");
+                let zip_clone = staged_asset_path.clone();
+                let dir_clone = extract_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    extract_zip_filtered(&zip_clone, &dir_clone, ZipExtractTarget::Deno, max_extract)
+                })
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
+
+                let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+                let staged_deno = extract_dir.join(exe_name);
+                let ver = verify_deno_binary(&staged_deno).await?;
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if has_active_media_task() {
+                    return Err(CoreError::Media(
+                        "Cannot swap deno while an active media download is running.".to_string(),
+                    ));
+                }
+                let target = managed_deno_path(&self.managed_dir);
+                tokio::task::spawn_blocking(move || atomic_swap_file(&staged_deno, &target))
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+                ver
+            }
+            MediaToolKind::Ffmpeg => {
+                let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+                    tool,
+                    stage: ToolInstallStage::Extracting,
+                    downloaded_bytes: dl_bytes,
+                    total_bytes,
+                    error: None,
+                });
+                let extract_dir = staging.path().join("ffmpeg");
+                let zip_clone = staged_asset_path.clone();
+                let dir_clone = extract_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    extract_zip_filtered(
+                        &zip_clone,
+                        &dir_clone,
+                        ZipExtractTarget::Ffmpeg,
+                        max_extract,
+                    )
+                })
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
+
+                let ffmpeg_exe = if cfg!(windows) {
+                    "ffmpeg.exe"
+                } else {
+                    "ffmpeg"
+                };
+                let ffprobe_exe = if cfg!(windows) {
+                    "ffprobe.exe"
+                } else {
+                    "ffprobe"
+                };
+                let staged_ffmpeg = extract_dir.join(ffmpeg_exe);
+                let staged_ffprobe = extract_dir.join(ffprobe_exe);
+                let ver = verify_ffmpeg_version(&staged_ffmpeg).await?;
+                verify_ffprobe_binary(&staged_ffprobe).await?;
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if has_active_media_task() {
+                    return Err(CoreError::Media(
+                        "Cannot swap ffmpeg while an active media download or mux is running."
+                            .to_string(),
+                    ));
+                }
+                let target_dir = managed_ffmpeg_dir(&self.managed_dir);
+                tokio::task::spawn_blocking(move || atomic_swap_dir(&extract_dir, &target_dir))
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+                ver
+            }
+        };
+
+        let record = ManagedToolRecord {
+            version,
+            release_tag: release_tag.clone(),
+            sha256: expected_sha256.clone(),
+            installed_at_ms: Utc::now().timestamp_millis(),
+        };
+
+        // Seed upstream cache with the exact tag/hash we just installed so immediate `tools.status`
+        // reflects `up_to_date = true` without an extra network round-trip.
+        self.store_upstream(
+            tool,
+            UpstreamLatest {
+                tag: release_tag,
+                sha256: Some(expected_sha256),
+            },
+        );
+
+        let managed_dir_clone = self.managed_dir.clone();
+        let rec_clone = record.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut manifest = load_managed_manifest(&managed_dir_clone);
+            manifest
+                .tools
+                .insert(tool_manifest_key(tool).to_string(), rec_clone);
+            save_managed_manifest(&managed_dir_clone, &manifest)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))??;
+
+        let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
+            tool,
+            stage: ToolInstallStage::Completed,
+            downloaded_bytes: dl_bytes,
+            total_bytes: total_bytes.or(Some(dl_bytes)),
+            error: None,
+        });
+
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gnu_and_powershell_checksums_and_rejects_algorithm_token() {
+        let valid_hash = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf";
+
+        let ps_doc = format!(
+            "\nAlgorithm : SHA256\nHash      : {}\nPath      : C:\\a\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\n",
+            valid_hash.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_sha256_checksum(&ps_doc, Some("deno-x86_64-pc-windows-msvc.zip"))
+                .expect("parse powershell checksum"),
+            valid_hash
+        );
+
+        let gnu_doc = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.exe\n\
+             {valid_hash}  yt-dlp.exe\n"
+        );
+        assert_eq!(
+            parse_sha256_checksum(&gnu_doc, Some("yt-dlp.exe")).expect("parse gnu checksum"),
+            valid_hash
+        );
+
+        // Must never treat "Algorithm" or "SHA256" as a valid hash
+        let broken_ps = "Algorithm : SHA256\nHash      : Algorithm\nPath      : deno-x86_64-pc-windows-msvc.zip\n";
+        assert!(parse_sha256_checksum(broken_ps, Some("deno-x86_64-pc-windows-msvc.zip")).is_err());
+        assert!(!is_valid_sha256_hex("Algorithm"));
+        assert!(!is_valid_sha256_hex("SHA256"));
+    }
+
+    #[test]
+    fn validates_deno_executable_and_rejects_shell_wrappers() {
+        #[cfg(windows)]
+        {
+            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.exe")).is_ok());
+            assert!(validate_deno_executable(Path::new(r"C:\tools\deno-mock.exe")).is_ok());
+            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.bat")).is_err());
+            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.cmd")).is_err());
+            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.ps1")).is_err());
+            assert!(validate_deno_executable(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+            assert!(validate_deno_executable(Path::new(r"C:\tools\node.exe")).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_zip_slip_paths() {
+        assert!(validate_zip_entry_path("../evil.exe").is_err());
+        assert!(validate_zip_entry_path("ffmpeg/bin/../../evil.dll").is_err());
+        assert!(validate_zip_entry_path("/etc/passwd").is_err());
+        assert!(validate_zip_entry_path(r"C:\Windows\evil.exe").is_err());
+        assert!(validate_zip_entry_path("ffmpeg-master/bin/ffmpeg.exe").is_ok());
+    }
+}

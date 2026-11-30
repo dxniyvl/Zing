@@ -1,0 +1,45 @@
+name: Feature Request
+description: Suggest a new capability or improvement for Zing
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Explain the workflow or gap you ran into.
+      placeholder: When downloading ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would expect this feature to work in the desktop app, CLI, or browser extension.
+      placeholder: Add an option to ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - Core Download Engine (HTTP/FTP/Resume)
+        - Desktop UI / Drop Basket
+        - Browser Extension / Native Messaging
+        - Media Grabber (YouTube / HLS / DASH / FFmpeg)
+        - Queues / Scheduler / Site Grabber
+        - CLI (idmctl / zing)
+        - Packaging / Installer
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Screenshots, examples, or references to how other download managers handle this.
+    validations:
+      required: false

@@ -1,0 +1,55 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+dist/
+dist-chrome/
+dist-firefox/
+build/
+*.tsbuildinfo
+
+# Tauri & packaging staging
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/WixTools/
+apps/desktop/src-tauri/nsis/
+apps/desktop/src-tauri/bundle-stage/
+
+# Compiled binaries, installers, packages, debug symbols
+*.exe
+*.msi
+*.zip
+*.xpi
+*.pdb
+
+# Local databases, partial downloads, and runtime scratch
+*.db
+*.db-shm
+*.db-wal
+*.part
+*.zingpart
+*.zingquarantine
+
+# Local test output and temporary directories
+test-results/
+test-output/
+coverage/
+playwright-report/
+.vitest/
+tmp/
+.tmp/
+
+# Environment & secrets
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.log

@@ -1,0 +1,2057 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::Client;
+use reqwest::header::RANGE;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, Notify, broadcast};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use zing_ipc::{
+    CookieSpec, DownloadState, DownloadSummary, MediaManifestSummary, MediaSelection,
+    MediaStreamKind, MediaVideoVariant, ProxyConfig, ServerEvent, redact_url_userinfo,
+};
+
+use crate::engine::telemetry::ActiveTelemetry;
+use crate::error::CoreError;
+use crate::limiter::HierarchicalLimiter;
+use crate::media::aes128::decrypt_aes_128_cbc_pkcs7;
+use crate::media::dash::parse_mpd;
+use crate::media::ffmpeg::{MuxRequest, mux_media_streams, resolve_ffmpeg_binary, run_ffmpeg_concat};
+use crate::media::hls::{
+    HlsKeyInfo, HlsSegment, effective_segment_iv, is_master_playlist, parse_master_playlist,
+    parse_media_playlist,
+};
+use crate::net::probe::{apply_request_headers, send_http_with_auth};
+use crate::storage::db::StateDb;
+use crate::storage::file::{to_windows_extended_path, write_bytes_to_path};
+use crate::storage::vault::CredentialVault;
+
+/// Hard upper bound for fetched text manifests (`.m3u8` / `.mpd`) to prevent OOM.
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound for AES-128 encrypted or init segments buffered in memory.
+pub const MAX_BUFFERED_SEGMENT_BYTES: usize = 256 * 1024 * 1024;
+/// Hard upper bound for AES-128 key responses (must be 16 bytes).
+pub const MAX_KEY_BYTES: usize = 64;
+/// Hard upper bound for a single unencrypted segment streamed to disk.
+pub const MAX_DISK_SEGMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub fn compute_stream_key(url: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    let digest = h.finalize();
+    hex::encode(&digest[..16])
+}
+
+/// Parses a URL and enforces strictly `http` or `https` scheme.
+pub fn parse_http_url(raw: &str) -> Result<Url, CoreError> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| CoreError::InvalidUrl(format!("invalid URL '{}': {e}", redact_url_userinfo(raw))))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidUrl(format!(
+            "unsupported scheme '{}' in media URL (only http/https allowed)",
+            parsed.scheme()
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Returns `true` iff two URLs share the exact same `(scheme, host, port)` origin.
+pub fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Strips sensitive auth/cookie headers (`Authorization`, `Cookie`, `Proxy-Authorization`)
+/// whenever `target_url` has a different origin from `origin_url`.
+pub fn scoped_headers_for_url(
+    origin_url: &Url,
+    target_url: &Url,
+    headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    if is_same_origin(origin_url, target_url) {
+        return headers.clone();
+    }
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "authorization" | "cookie" | "proxy-authorization"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Drops host-only (empty-domain) cookies when crossing origins so they cannot leak to third-party hosts.
+fn scoped_cookies_for_url(
+    origin_url: &Url,
+    target_url: &Url,
+    cookies: &[CookieSpec],
+) -> Vec<CookieSpec> {
+    if is_same_origin(origin_url, target_url) {
+        return cookies.to_vec();
+    }
+    cookies
+        .iter()
+        .filter(|c| !c.domain.trim().is_empty())
+        .cloned()
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_text(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    cancel: Option<&CancellationToken>,
+) -> Result<(String, String), CoreError> {
+    fetch_text_with_limit_cancellable(
+        client,
+        url,
+        manifest_origin,
+        proxy,
+        headers,
+        cookies,
+        vault,
+        MAX_MANIFEST_BYTES,
+        cancel,
+    )
+    .await
+}
+
+/// Fetches a text manifest enforcing `http`/`https`, cross-origin header scoping, proxy auth, and `max_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_text_with_limit(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    max_bytes: usize,
+) -> Result<(String, String), CoreError> {
+    fetch_text_with_limit_cancellable(
+        client,
+        url,
+        manifest_origin,
+        proxy,
+        headers,
+        cookies,
+        vault,
+        max_bytes,
+        None,
+    )
+    .await
+}
+
+/// Cancellable variant of `fetch_text_with_limit`.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_text_with_limit_cancellable(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    max_bytes: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<(String, String), CoreError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled);
+    }
+    let parsed_url = parse_http_url(url)?;
+    let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
+    let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+    let req_headers = apply_request_headers(
+        reqwest::header::HeaderMap::new(),
+        &scoped_hdrs,
+        &scoped_ck,
+        &parsed_url,
+    );
+    let resp = match cancel {
+        Some(tok) => {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => return Err(CoreError::Cancelled),
+                r = send_http_with_auth(
+                    client,
+                    reqwest::Method::GET,
+                    &parsed_url,
+                    req_headers,
+                    proxy,
+                    Some(vault),
+                ) => r?,
+            }
+        }
+        None => {
+            send_http_with_auth(
+                client,
+                reqwest::Method::GET,
+                &parsed_url,
+                req_headers,
+                proxy,
+                Some(vault),
+            )
+            .await?
+        }
+    };
+    let final_url = resp.url().to_string();
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(CoreError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("failed to fetch manifest: HTTP {status}"),
+        });
+    }
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(CoreError::Media(format!(
+            "manifest size {cl} bytes exceeds maximum allowed {max_bytes} bytes"
+        )));
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    loop {
+        let next_chunk = match cancel {
+            Some(tok) => {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(CoreError::Cancelled),
+                    c = stream.next() => c,
+                }
+            }
+            None => stream.next().await,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res
+            .map_err(|e| CoreError::Network(format!("manifest read error: {e}")))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Media(format!(
+                "manifest body exceeded maximum allowed {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| CoreError::Media(format!("manifest is not valid UTF-8: {e}")))?;
+    Ok((final_url, text))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_bytes_with_retry(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    byte_range: Option<(u64, u64)>,
+    max_bytes: usize,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+    on_bytes: impl Fn(u64),
+) -> Result<Vec<u8>, CoreError> {
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let parsed_url = parse_http_url(url)?;
+        let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
+        let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let mut req_headers = apply_request_headers(
+            reqwest::header::HeaderMap::new(),
+            &scoped_hdrs,
+            &scoped_ck,
+            &parsed_url,
+        );
+        if let Some((offset, len)) = byte_range
+            && len > 0
+        {
+            let end_incl = offset
+                .checked_add(len - 1)
+                .ok_or_else(|| CoreError::Media("HLS BYTERANGE offset overflow".to_string()))?;
+            if let Ok(val) =
+                reqwest::header::HeaderValue::from_str(&format!("bytes={offset}-{end_incl}"))
+            {
+                req_headers.insert(RANGE, val);
+            }
+        }
+
+        let res = async {
+            let resp = send_http_with_auth(
+                client,
+                reqwest::Method::GET,
+                &parsed_url,
+                req_headers,
+                proxy,
+                Some(vault),
+            )
+            .await?;
+            let status = resp.status();
+            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(CoreError::Media(format!(
+                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                    )));
+                }
+            } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(CoreError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!("segment HTTP {status}"),
+                });
+            }
+            let effective_cap = byte_range
+                .map(|(_, l)| (l as usize).min(max_bytes))
+                .unwrap_or(max_bytes);
+            if let Some(cl) = resp.content_length()
+                && cl > effective_cap as u64
+            {
+                return Err(CoreError::Media(format!(
+                    "segment size {cl} bytes exceeds maximum allowed {effective_cap} bytes"
+                )));
+            }
+            let mut stream = resp.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(chunk_res) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                c = stream.next() => c,
+            } {
+                let chunk = chunk_res
+                    .map_err(|e| CoreError::Network(format!("segment stream error: {e}")))?;
+                if buf.len().saturating_add(chunk.len()) > effective_cap {
+                    return Err(CoreError::Media(format!(
+                        "segment body exceeded maximum allowed {effective_cap} bytes"
+                    )));
+                }
+                limiter.acquire(chunk.len(), cancel).await?;
+                on_bytes(chunk.len() as u64);
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf)
+        }
+        .await;
+
+        match res {
+            Ok(data) => return Ok(data),
+            Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
+                attempt += 1;
+                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Streams an unencrypted segment directly to disk without buffering the full segment in RAM.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_to_file_with_retry(
+    client: &Client,
+    url: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    byte_range: Option<(u64, u64)>,
+    max_bytes: u64,
+    dest_path: &Path,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+    on_bytes: impl Fn(u64),
+) -> Result<(), CoreError> {
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let parsed_url = parse_http_url(url)?;
+        let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
+        let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let mut req_headers = apply_request_headers(
+            reqwest::header::HeaderMap::new(),
+            &scoped_hdrs,
+            &scoped_ck,
+            &parsed_url,
+        );
+        if let Some((offset, len)) = byte_range
+            && len > 0
+        {
+            let end_incl = offset
+                .checked_add(len - 1)
+                .ok_or_else(|| CoreError::Media("HLS BYTERANGE offset overflow".to_string()))?;
+            if let Ok(val) =
+                reqwest::header::HeaderValue::from_str(&format!("bytes={offset}-{end_incl}"))
+            {
+                req_headers.insert(RANGE, val);
+            }
+        }
+
+        let res = async {
+            let resp = send_http_with_auth(
+                client,
+                reqwest::Method::GET,
+                &parsed_url,
+                req_headers,
+                proxy,
+                Some(vault),
+            )
+            .await?;
+            let status = resp.status();
+            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(CoreError::Media(format!(
+                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                    )));
+                }
+            } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(CoreError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!("segment HTTP {status}"),
+                });
+            }
+            let effective_cap = byte_range
+                .map(|(_, l)| l.min(max_bytes))
+                .unwrap_or(max_bytes);
+            if let Some(cl) = resp.content_length()
+                && cl > effective_cap
+            {
+                return Err(CoreError::Media(format!(
+                    "segment size {cl} bytes exceeds maximum allowed {effective_cap} bytes"
+                )));
+            }
+            let mut file = tokio::fs::File::create(to_windows_extended_path(dest_path)).await?;
+            let mut written = 0u64;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                c = stream.next() => c,
+            } {
+                let chunk = chunk_res
+                    .map_err(|e| CoreError::Network(format!("segment stream error: {e}")))?;
+                written = written.saturating_add(chunk.len() as u64);
+                if written > effective_cap {
+                    return Err(CoreError::Media(format!(
+                        "segment body exceeded maximum allowed {effective_cap} bytes"
+                    )));
+                }
+                limiter.acquire(chunk.len(), cancel).await?;
+                on_bytes(chunk.len() as u64);
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
+                attempt += 1;
+                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                }
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Probes and parses an HLS (`.m3u8`) or MPEG-DASH (`.mpd`) manifest into `MediaManifestSummary`.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_media_manifest(
+    client: &Client,
+    manifest_url: &str,
+    stream_hint: Option<MediaStreamKind>,
+    title_hint: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+) -> Result<MediaManifestSummary, CoreError> {
+    let manifest_origin = parse_http_url(manifest_url)?;
+    let (final_url, body) = fetch_text(
+        client,
+        manifest_url,
+        &manifest_origin,
+        proxy,
+        headers,
+        cookies,
+        vault,
+        None,
+    )
+    .await?;
+    let safe_manifest_url = redact_url_userinfo(&final_url);
+    let trimmed = body.trim_start();
+    // Sniff manifest body first so extensionless or mis-hinted URLs route to the right parser.
+    let kind = if trimmed.starts_with("#EXTM3U") {
+        MediaStreamKind::Hls
+    } else if trimmed.starts_with('<') && trimmed.contains("<MPD") {
+        MediaStreamKind::Dash
+    } else {
+        match stream_hint {
+            Some(k) if k != MediaStreamKind::Progressive => k,
+            _ => {
+                let lower = final_url.to_ascii_lowercase();
+                if lower.contains(".m3u8") {
+                    MediaStreamKind::Hls
+                } else if lower.contains(".mpd") {
+                    MediaStreamKind::Dash
+                } else {
+                    MediaStreamKind::Progressive
+                }
+            }
+        }
+    };
+
+    let title = title_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            url::Url::parse(&final_url)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut s| s.next_back().map(ToString::to_string))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "stream".to_string())
+        });
+
+    let stream_key = compute_stream_key(&safe_manifest_url);
+
+    match kind {
+        MediaStreamKind::Hls => {
+            if is_master_playlist(&body) {
+                let master = parse_master_playlist(&final_url, &body)?;
+                let mut drm_protected = master.drm_protected;
+                let mut drm_system = master.drm_system.clone();
+                let mut aes_128_encrypted = false;
+                let mut duration_seconds = None;
+                let mut is_live = false;
+
+                if let Some(first_var) = master.variants.first()
+                    && let Ok((var_url, var_body)) = fetch_text(
+                        client,
+                        &first_var.playlist_url,
+                        &manifest_origin,
+                        proxy,
+                        headers,
+                        cookies,
+                        vault,
+                        None,
+                    )
+                    .await
+                    && let Ok(media_pl) = parse_media_playlist(&var_url, &var_body)
+                {
+                    duration_seconds = if media_pl.total_duration_secs > 0.0 {
+                        Some(media_pl.total_duration_secs)
+                    } else {
+                        None
+                    };
+                    is_live = media_pl.is_live;
+                    aes_128_encrypted = media_pl.aes_128_encrypted;
+                    if media_pl.drm_protected {
+                        drm_protected = true;
+                        if drm_system.is_none() {
+                            drm_system = media_pl.drm_system;
+                        }
+                    }
+                }
+
+                let video_variants = master
+                    .variants
+                    .into_iter()
+                    .map(|mut v| {
+                        if let Some(dur) = duration_seconds
+                            && v.summary.bandwidth_bps > 0
+                        {
+                            v.summary.estimated_bytes =
+                                Some(((dur * v.summary.bandwidth_bps as f64) / 8.0) as u64);
+                        }
+                        v.summary
+                    })
+                    .collect();
+
+                Ok(MediaManifestSummary {
+                    stream_key,
+                    stream_type: MediaStreamKind::Hls,
+                    manifest_url: safe_manifest_url,
+                    title,
+                    thumbnail: None,
+                    duration_seconds,
+                    is_live,
+                    drm_protected,
+                    drm_system,
+                    aes_128_encrypted,
+                    video_variants,
+                    audio_tracks: master
+                        .audio_renditions
+                        .into_iter()
+                        .map(|a| a.summary)
+                        .collect(),
+                    subtitle_tracks: master
+                        .subtitle_renditions
+                        .into_iter()
+                        .map(|s| s.summary)
+                        .collect(),
+                })
+            } else {
+                let media_pl = parse_media_playlist(&final_url, &body)?;
+                let duration_seconds = if media_pl.total_duration_secs > 0.0 {
+                    Some(media_pl.total_duration_secs)
+                } else {
+                    None
+                };
+                Ok(MediaManifestSummary {
+                    stream_key,
+                    stream_type: MediaStreamKind::Hls,
+                    manifest_url: safe_manifest_url,
+                    title,
+                    thumbnail: None,
+                    duration_seconds,
+                    is_live: media_pl.is_live,
+                    drm_protected: media_pl.drm_protected,
+                    drm_system: media_pl.drm_system,
+                    aes_128_encrypted: media_pl.aes_128_encrypted,
+                    video_variants: vec![MediaVideoVariant {
+                        variant_id: "v_1".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: None,
+                        vcodec: "avc1".to_string(),
+                        acodec: None,
+                        bandwidth_bps: 0,
+                        estimated_bytes: None,
+                    }],
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: Vec::new(),
+                })
+            }
+        }
+        MediaStreamKind::Dash => {
+            let mpd = parse_mpd(&final_url, &body)?;
+            Ok(MediaManifestSummary {
+                stream_key,
+                stream_type: MediaStreamKind::Dash,
+                manifest_url: safe_manifest_url,
+                title,
+                thumbnail: None,
+                duration_seconds: mpd.duration_seconds,
+                is_live: mpd.is_live,
+                drm_protected: mpd.drm_protected,
+                drm_system: mpd.drm_system,
+                aes_128_encrypted: false,
+                video_variants: mpd.video_variants.into_iter().map(|(v, _)| v).collect(),
+                audio_tracks: mpd.audio_tracks.into_iter().map(|(a, _)| a).collect(),
+                subtitle_tracks: mpd.subtitle_tracks.into_iter().map(|(s, _)| s).collect(),
+            })
+        }
+        MediaStreamKind::Progressive | MediaStreamKind::Extractor => Ok(MediaManifestSummary {
+            stream_key,
+            stream_type: MediaStreamKind::Progressive,
+            manifest_url: safe_manifest_url,
+            title,
+            thumbnail: None,
+            duration_seconds: None,
+            is_live: false,
+            drm_protected: false,
+            drm_system: None,
+            aes_128_encrypted: false,
+            video_variants: Vec::new(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+        }),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackMergeMode {
+    Media,
+    SubtitleVtt,
+    SubtitleTtml,
+}
+
+#[derive(Clone)]
+struct SegmentFetchTask {
+    url: String,
+    byte_range: Option<(u64, u64)>,
+    key: Option<HlsKeyInfo>,
+    sequence: u64,
+    init_map: Option<(String, Option<(u64, u64)>)>,
+    init_map_key: Option<HlsKeyInfo>,
+    discontinuity_before: bool,
+    out_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SegmentResumeEntry {
+    url: String,
+    sequence: u64,
+    byte_range: Option<(u64, u64)>,
+    key_method: Option<String>,
+    key_uri: Option<String>,
+    init_url: Option<String>,
+}
+
+impl SegmentFetchTask {
+    fn resume_signature(&self) -> SegmentResumeEntry {
+        SegmentResumeEntry {
+            url: self.url.clone(),
+            sequence: self.sequence,
+            byte_range: self.byte_range,
+            key_method: self.key.as_ref().map(|k| k.method.clone()),
+            key_uri: self.key.as_ref().and_then(|k| k.uri.clone()),
+            init_url: self.init_map.as_ref().map(|(u, _)| u.clone()),
+        }
+    }
+}
+
+/// RAII guard tracking live active segment fetch connections in telemetry and dynamic worker slots.
+struct ActiveWorkerGuard {
+    in_flight: Arc<AtomicU32>,
+    telemetry: Arc<ActiveTelemetry>,
+    slot_released: Arc<Notify>,
+    counted_network: bool,
+}
+
+impl ActiveWorkerGuard {
+    fn new(
+        in_flight: Arc<AtomicU32>,
+        telemetry: Arc<ActiveTelemetry>,
+        slot_released: Arc<Notify>,
+    ) -> Self {
+        Self {
+            in_flight,
+            telemetry,
+            slot_released,
+            counted_network: false,
+        }
+    }
+
+    fn mark_network_active(&mut self) {
+        if !self.counted_network {
+            self.counted_network = true;
+            self.telemetry
+                .active_connections
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        if self.counted_network {
+            self.telemetry
+                .active_connections
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.slot_released.notify_one();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_segment_list(
+    tasks: Vec<SegmentFetchTask>,
+    merge_mode: TrackMergeMode,
+    ffmpeg_bin: Option<&Path>,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    combined_out: &Path,
+    download_id: uuid::Uuid,
+    db: &StateDb,
+    checkpoint_interval_ms: u64,
+    client: &Client,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    max_connections_live: &Arc<AtomicU32>,
+    max_connections_notify: &Arc<Notify>,
+    telemetry: &Arc<ActiveTelemetry>,
+    downloaded_acc: &Arc<AtomicU64>,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+) -> Result<(), CoreError> {
+    if tasks.is_empty() {
+        return Err(CoreError::Media(
+            "media playlist contains zero segments".to_string(),
+        ));
+    }
+
+    // Validate persisted segment resume manifest against expected (url, sequence, byte_range, key, init).
+    // Any changed or missing-manifest segments on disk are purged so resume never stitches stale tracks.
+    let manifest_file = PathBuf::from(format!("{}.segments.json", combined_out.display()));
+    let manifest_eff = to_windows_extended_path(&manifest_file);
+    let prior_entries: Vec<SegmentResumeEntry> = tokio::fs::read(&manifest_eff)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let new_entries: Vec<SegmentResumeEntry> = tasks.iter().map(|t| t.resume_signature()).collect();
+
+    for (idx, task) in tasks.iter().enumerate() {
+        let matches_prior = prior_entries
+            .get(idx)
+            .is_some_and(|prev| prev == &new_entries[idx]);
+        if !matches_prior {
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&task.out_path)).await;
+        }
+    }
+    let manifest_bytes = serde_json::to_vec(&new_entries)
+        .map_err(|e| CoreError::Internal(format!("serialize segment manifest: {e}")))?;
+    let manifest_write_path = manifest_file.clone();
+    tokio::task::spawn_blocking(move || write_bytes_to_path(&manifest_write_path, &manifest_bytes))
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))??;
+
+    let expected_specs: Vec<(
+        PathBuf,
+        Option<(String, Option<(u64, u64)>)>,
+        bool,
+    )> = tasks
+        .iter()
+        .map(|t| {
+            (
+                t.out_path.clone(),
+                t.init_map.clone(),
+                t.discontinuity_before,
+            )
+        })
+        .collect();
+    let key_cache: Arc<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<[u8; 16]>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Fetch all distinct init maps (supports `#EXT-X-MAP`, AES-128 encrypted maps, DASH init, and mid-stream changes).
+    let mut init_cache: HashMap<(String, Option<(u64, u64)>), Vec<u8>> = HashMap::new();
+    for task in &tasks {
+        if let Some(ref init_key) = task.init_map
+            && !init_cache.contains_key(init_key)
+        {
+            telemetry.active_connections.fetch_add(1, Ordering::Relaxed);
+            let bytes_res = fetch_bytes_with_retry(
+                client,
+                &init_key.0,
+                manifest_origin,
+                proxy,
+                init_key.1,
+                MAX_BUFFERED_SEGMENT_BYTES,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                cancel,
+                max_retries,
+                retry_base_ms,
+                |n| {
+                    let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                    telemetry.set_downloaded_bytes(total);
+                },
+            )
+            .await;
+            telemetry.active_connections.fetch_sub(1, Ordering::Relaxed);
+            let mut map_bytes = bytes_res?;
+            if let Some(ref mk) = task.init_map_key {
+                if mk.method == "AES-128" {
+                    let is_plain_mp4 = map_bytes.get(4..8).is_some_and(|b| b == b"ftyp");
+                    if !is_plain_mp4 {
+                        let key_uri = mk.uri.as_deref().ok_or_else(|| {
+                            CoreError::DrmProtected(
+                                "AES-128 encrypted #EXT-X-MAP missing key URI".to_string(),
+                            )
+                        })?;
+                        let key = fetch_or_cached_aes_key(
+                            &key_cache,
+                            client,
+                            key_uri,
+                            manifest_origin,
+                            proxy,
+                            headers,
+                            cookies,
+                            vault,
+                            limiter,
+                            cancel,
+                            max_retries,
+                            retry_base_ms,
+                        )
+                        .await?;
+                        let iv = effective_segment_iv(mk, 0);
+                        map_bytes = decrypt_aes_128_cbc_pkcs7(&map_bytes, &key, &iv)?;
+                    }
+                } else if mk.method != "NONE" {
+                    return Err(CoreError::DrmProtected(format!(
+                        "unsupported #EXT-X-MAP encryption method '{}'",
+                        mk.method
+                    )));
+                }
+            }
+            init_cache.insert(init_key.clone(), map_bytes);
+        }
+    }
+
+    let batch_cancel = cancel.child_token();
+    let in_flight = Arc::new(AtomicU32::new(0));
+    let slot_released = Arc::new(Notify::new());
+    let mut handles = Vec::with_capacity(tasks.len());
+    let mut spawn_err: Option<CoreError> = None;
+
+    // Periodic SQLite checkpoint task so pausing/crashing mid-download preserves `downloaded_bytes`.
+    let ckpt_cancel = batch_cancel.child_token();
+    let ckpt_cancel_task = ckpt_cancel.clone();
+    let ckpt_db = db.clone();
+    let ckpt_acc = downloaded_acc.clone();
+    let ckpt_ms = checkpoint_interval_ms.max(250);
+    let ckpt_handle = tokio::spawn(async move {
+        let mut last_saved = u64::MAX;
+        let mut interval = tokio::time::interval(Duration::from_millis(ckpt_ms));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = ckpt_cancel_task.cancelled() => break,
+                _ = interval.tick() => {
+                    let cur = ckpt_acc.load(Ordering::Relaxed);
+                    if cur != last_saved {
+                        let _ = ckpt_db.checkpoint_segments_async(download_id, cur, Vec::new()).await;
+                        last_saved = cur;
+                    }
+                }
+            }
+        }
+    });
+
+    for task in tasks {
+        // Dynamic concurrency gate respecting live `download.set_connections` updates.
+        loop {
+            if batch_cancel.is_cancelled() {
+                spawn_err = Some(CoreError::Cancelled);
+                break;
+            }
+            let cap = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+            let cur = in_flight.load(Ordering::Acquire);
+            if cur < cap {
+                if in_flight
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break;
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = batch_cancel.cancelled() => {
+                    spawn_err = Some(CoreError::Cancelled);
+                    break;
+                }
+                _ = slot_released.notified() => {}
+                _ = max_connections_notify.notified() => {}
+            }
+        }
+        if spawn_err.is_some() {
+            break;
+        }
+
+        let worker_guard = ActiveWorkerGuard::new(
+            in_flight.clone(),
+            telemetry.clone(),
+            slot_released.clone(),
+        );
+        let client = client.clone();
+        let manifest_origin = manifest_origin.clone();
+        let proxy_owned = proxy.cloned();
+        let headers = headers.clone();
+        let cookies = cookies.to_vec();
+        let vault = vault.clone();
+        let limiter = limiter.clone();
+        let telemetry = telemetry.clone();
+        let downloaded_acc = downloaded_acc.clone();
+        let worker_cancel = batch_cancel.clone();
+        let key_cache = key_cache.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut guard = worker_guard;
+            // Segment-level resume: reuse already downloaded non-empty segment file
+            // without triggering a fake EWMA network speed spike.
+            if let Ok(meta) = tokio::fs::metadata(to_windows_extended_path(&task.out_path)).await
+                && meta.len() > 0
+            {
+                telemetry.add_cached_bytes(meta.len());
+                let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
+                telemetry.set_downloaded_bytes(total);
+                return Ok::<_, CoreError>(());
+            }
+
+            guard.mark_network_active();
+            let tmp_path = task.out_path.with_extension("tmp");
+            let res: Result<(), CoreError> = async {
+                match task.key.as_ref() {
+                    Some(key_info) if key_info.method == "AES-128" => {
+                        let key_uri = key_info.uri.as_deref().ok_or_else(|| {
+                            CoreError::DrmProtected(
+                                "AES-128 HLS segment missing key URI".to_string(),
+                            )
+                        })?;
+                        let raw = fetch_bytes_with_retry(
+                            &client,
+                            &task.url,
+                            &manifest_origin,
+                            proxy_owned.as_ref(),
+                            task.byte_range,
+                            MAX_BUFFERED_SEGMENT_BYTES,
+                            &headers,
+                            &cookies,
+                            &vault,
+                            &limiter,
+                            &worker_cancel,
+                            max_retries,
+                            retry_base_ms,
+                            |n| {
+                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                                telemetry.set_downloaded_bytes(total);
+                            },
+                        )
+                        .await?;
+
+                        let key = fetch_or_cached_aes_key(
+                            &key_cache,
+                            &client,
+                            key_uri,
+                            &manifest_origin,
+                            proxy_owned.as_ref(),
+                            &headers,
+                            &cookies,
+                            &vault,
+                            &limiter,
+                            &worker_cancel,
+                            max_retries,
+                            retry_base_ms,
+                        )
+                        .await?;
+                        let iv = effective_segment_iv(key_info, task.sequence);
+                        let final_bytes = decrypt_aes_128_cbc_pkcs7(&raw, &key, &iv)?;
+                        tokio::fs::write(to_windows_extended_path(&tmp_path), &final_bytes).await?;
+                        tokio::fs::rename(
+                            to_windows_extended_path(&tmp_path),
+                            to_windows_extended_path(&task.out_path),
+                        )
+                        .await?;
+                    }
+                    Some(key_info) if key_info.method != "NONE" => {
+                        return Err(CoreError::DrmProtected(format!(
+                            "unsupported HLS segment encryption method '{}'",
+                            key_info.method
+                        )));
+                    }
+                    _ => {
+                        // Stream unencrypted segment directly to disk without full-segment RAM buffering.
+                        fetch_to_file_with_retry(
+                            &client,
+                            &task.url,
+                            &manifest_origin,
+                            proxy_owned.as_ref(),
+                            task.byte_range,
+                            MAX_DISK_SEGMENT_BYTES,
+                            &tmp_path,
+                            &headers,
+                            &cookies,
+                            &vault,
+                            &limiter,
+                            &worker_cancel,
+                            max_retries,
+                            retry_base_ms,
+                            |n| {
+                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                                telemetry.set_downloaded_bytes(total);
+                            },
+                        )
+                        .await?;
+                        tokio::fs::rename(
+                            to_windows_extended_path(&tmp_path),
+                            to_windows_extended_path(&task.out_path),
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if res.is_err() {
+                worker_cancel.cancel();
+            }
+            res
+        }));
+    }
+
+    // Always join all spawned handles before returning so zero orphaned workers remain.
+    let mut first_err: Option<CoreError> = spawn_err;
+    if first_err.is_some() {
+        batch_cancel.cancel();
+    }
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                batch_cancel.cancel();
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                batch_cancel.cancel();
+                if first_err.is_none() {
+                    first_err = Some(CoreError::Internal(format!("segment task panicked: {e}")));
+                }
+            }
+        }
+    }
+
+    ckpt_cancel.cancel();
+    let _ = ckpt_handle.await;
+    // Persist exact `downloaded_bytes` checkpoint to SQLite before returning (even on pause/error).
+    let _ = db
+        .checkpoint_segments_async(
+            download_id,
+            downloaded_acc.load(Ordering::Relaxed),
+            Vec::new(),
+        )
+        .await;
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    match merge_mode {
+        TrackMergeMode::SubtitleVtt => {
+            let paths: Vec<PathBuf> = expected_specs.iter().map(|(p, _, _)| p.clone()).collect();
+            let out_c = combined_out.to_path_buf();
+            tokio::task::spawn_blocking(move || merge_vtt_segments(&paths, &out_c))
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
+        }
+        TrackMergeMode::SubtitleTtml => {
+            let paths: Vec<PathBuf> = expected_specs.iter().map(|(p, _, _)| p.clone()).collect();
+            let out_c = combined_out.to_path_buf();
+            tokio::task::spawn_blocking(move || merge_ttml_segments(&paths, &out_c))
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
+        }
+        TrackMergeMode::Media => {
+            let distinct_inits: HashSet<&(String, Option<(u64, u64)>)> = expected_specs
+                .iter()
+                .filter_map(|(_, init_opt, _)| init_opt.as_ref())
+                .collect();
+            let has_discontinuity = expected_specs.iter().skip(1).any(|(_, _, d)| *d)
+                || distinct_inits.len() > 1;
+
+            if has_discontinuity && let Some(ffmpeg) = ffmpeg_bin {
+                // Split into contiguous codec/init runs and assemble cleanly with FFmpeg concat demuxer.
+                let prefix = combined_out
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("track");
+                let parent = combined_out.parent().unwrap_or_else(|| Path::new("."));
+                let mut part_files: Vec<PathBuf> = Vec::new();
+                let mut concat_lines = String::new();
+
+                let mut current_init: Option<&(String, Option<(u64, u64)>)> = None;
+                let mut part_idx = 0usize;
+                let mut cur_file: Option<tokio::fs::File> = None;
+
+                for (idx, (seg_path, init_opt, discont)) in expected_specs.iter().enumerate() {
+                    let need_new_part = idx == 0
+                        || *discont
+                        || (init_opt.is_some() && init_opt.as_ref() != current_init);
+                    if need_new_part {
+                        if let Some(mut f) = cur_file.take() {
+                            f.flush().await?;
+                        }
+                        let part_name = format!("{prefix}_part_{part_idx:04}.bin");
+                        let part_path = parent.join(&part_name);
+                        let mut f = tokio::fs::File::create(to_windows_extended_path(&part_path)).await?;
+                        if let Some(init_key) = init_opt.as_ref()
+                            && let Some(init_bytes) = init_cache.get(init_key)
+                        {
+                            f.write_all(init_bytes).await?;
+                        }
+                        concat_lines.push_str(&format!("file '{part_name}'\n"));
+                        part_files.push(part_path);
+                        cur_file = Some(f);
+                        current_init = init_opt.as_ref();
+                        part_idx += 1;
+                    }
+                    if let Some(ref mut f) = cur_file {
+                        let mut seg_file =
+                            tokio::fs::File::open(to_windows_extended_path(seg_path)).await?;
+                        tokio::io::copy(&mut seg_file, f).await?;
+                    }
+                }
+                if let Some(mut f) = cur_file.take() {
+                    f.flush().await?;
+                }
+
+                let concat_list_path = parent.join(format!("{prefix}_concat.txt"));
+                let cl_c = concat_list_path.clone();
+                let cl_bytes = concat_lines.into_bytes();
+                tokio::task::spawn_blocking(move || write_bytes_to_path(&cl_c, &cl_bytes))
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+
+                let concat_res =
+                    run_ffmpeg_concat(ffmpeg, &concat_list_path, combined_out, cancel).await;
+                let _ = tokio::fs::remove_file(to_windows_extended_path(&concat_list_path)).await;
+                for pf in part_files {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&pf)).await;
+                }
+                concat_res?;
+            } else {
+                // Fast contiguous path: stream-copy ONLY expected segments (`0..expected_specs.len()`).
+                let mut out_file =
+                    tokio::fs::File::create(to_windows_extended_path(combined_out)).await?;
+                let mut last_init_key: Option<(String, Option<(u64, u64)>)> = None;
+                for (seg_path, init_opt, _) in &expected_specs {
+                    if let Some(init_key) = init_opt
+                        && last_init_key.as_ref() != Some(init_key)
+                    {
+                        if let Some(init_bytes) = init_cache.get(init_key) {
+                            out_file.write_all(init_bytes).await?;
+                        }
+                        last_init_key = Some(init_key.clone());
+                    }
+                    let mut seg_file =
+                        tokio::fs::File::open(to_windows_extended_path(seg_path)).await?;
+                    tokio::io::copy(&mut seg_file, &mut out_file).await?;
+                }
+                out_file.flush().await?;
+            }
+        }
+    }
+
+    // Best-effort purge of any stale segment files beyond `expected_specs.len()`.
+    let prefix = combined_out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let parent = combined_out.parent().unwrap_or_else(|| Path::new("."));
+    let mut extra_idx = expected_specs.len();
+    loop {
+        let stale = parent.join(format!("{prefix}_seg_{extra_idx:06}.bin"));
+        if !to_windows_extended_path(&stale).exists() {
+            break;
+        }
+        let _ = tokio::fs::remove_file(to_windows_extended_path(&stale)).await;
+        extra_idx += 1;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_or_cached_aes_key(
+    key_cache: &Arc<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<[u8; 16]>>>>>,
+    client: &Client,
+    key_uri: &str,
+    manifest_origin: &Url,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+) -> Result<[u8; 16], CoreError> {
+    let cell = {
+        let mut guard = key_cache.lock().await;
+        guard
+            .entry(key_uri.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone()
+    };
+    let key = cell
+        .get_or_try_init(|| async {
+            let fetched = fetch_bytes_with_retry(
+                client,
+                key_uri,
+                manifest_origin,
+                proxy,
+                None,
+                MAX_KEY_BYTES,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                cancel,
+                max_retries,
+                retry_base_ms,
+                |_| {},
+            )
+            .await?;
+            if fetched.len() != 16 {
+                return Err(CoreError::Media(format!(
+                    "invalid AES-128 key length {} from {}",
+                    fetched.len(),
+                    redact_url_userinfo(key_uri),
+                )));
+            }
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&fetched);
+            Ok(key)
+        })
+        .await?;
+    Ok(*key)
+}
+
+/// Merges segmented HLS WebVTT playlists without duplicating `WEBVTT` / `X-TIMESTAMP-MAP` headers.
+pub fn merge_vtt_segments(paths: &[PathBuf], out_path: &Path) -> Result<(), CoreError> {
+    let mut merged = String::new();
+    for (idx, seg_path) in paths.iter().enumerate() {
+        let raw = std::fs::read(to_windows_extended_path(seg_path))?;
+        let text_cow = String::from_utf8_lossy(&raw);
+        let text = text_cow.strip_prefix('\u{FEFF}').unwrap_or(&text_cow);
+        if idx == 0 {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !trimmed.starts_with("WEBVTT") {
+                    merged.push_str("WEBVTT\n\n");
+                }
+                merged.push_str(trimmed);
+                merged.push_str("\n\n");
+            }
+        } else {
+            let cues_part = strip_webvtt_segment_header(text);
+            if !cues_part.is_empty() {
+                if merged.is_empty() {
+                    merged.push_str("WEBVTT\n\n");
+                }
+                merged.push_str(cues_part);
+                merged.push_str("\n\n");
+            }
+        }
+    }
+    write_bytes_to_path(out_path, merged.as_bytes())
+}
+
+fn strip_webvtt_segment_header(raw: &str) -> &str {
+    let norm = raw.trim_start_matches(['\r', '\n']);
+    if !norm.starts_with("WEBVTT") {
+        return norm.trim();
+    }
+    // Skip through the first blank line terminating the segment header / X-TIMESTAMP-MAP block.
+    if let Some(pos) = norm.find("\r\n\r\n") {
+        return norm[pos + 4..].trim();
+    }
+    if let Some(pos) = norm.find("\n\n") {
+        return norm[pos + 2..].trim();
+    }
+    ""
+}
+
+/// Merges segmented DASH TTML XML documents into a single valid `<tt>...<body>...</body></tt>` file.
+pub fn merge_ttml_segments(paths: &[PathBuf], out_path: &Path) -> Result<(), CoreError> {
+    let mut prefix: Option<String> = None;
+    let mut suffix: String = "</body></tt>".to_string();
+    let mut body_chunks = String::new();
+    let mut raw_fallback = Vec::new();
+
+    for seg_path in paths {
+        let raw = std::fs::read(to_windows_extended_path(seg_path))?;
+        let text = String::from_utf8_lossy(&raw);
+        let lower = text.to_ascii_lowercase();
+        if let Some(body_start) = lower.find("<body")
+            && let Some(rel_gt) = text[body_start..].find('>')
+        {
+            let tag_str = &text[body_start..=body_start + rel_gt];
+            let content_start = body_start + rel_gt + 1;
+            if tag_str.ends_with("/>") {
+                if prefix.is_none() {
+                    let mut open_tag = tag_str.trim_end_matches("/>").trim_end().to_string();
+                    open_tag.push('>');
+                    prefix = Some(format!("{}{}", &text[..body_start], open_tag));
+                }
+                continue;
+            }
+            if let Some(body_end) = lower[content_start..].find("</body>") {
+                let inner = &text[content_start..content_start + body_end];
+                if prefix.is_none() {
+                    prefix = Some(text[..content_start].to_string());
+                    suffix = text[content_start + body_end..].to_string();
+                }
+                body_chunks.push_str(inner);
+                body_chunks.push('\n');
+                continue;
+            }
+        }
+        raw_fallback.extend_from_slice(&raw);
+    }
+
+    if let Some(pre) = prefix {
+        let mut combined = String::with_capacity(pre.len() + body_chunks.len() + suffix.len());
+        combined.push_str(&pre);
+        combined.push_str(&body_chunks);
+        combined.push_str(&suffix);
+        write_bytes_to_path(out_path, combined.as_bytes())
+    } else {
+        write_bytes_to_path(out_path, &raw_fallback)
+    }
+}
+
+/// Executes a full HLS or DASH download (segment fetch + AES-128 decrypt + subtitles + `ffmpeg` muxing into `.zingpart`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_hls_dash_download(
+    summary: &mut DownloadSummary,
+    part_path: &Path,
+    media_selection: Option<&MediaSelection>,
+    ffmpeg_configured_path: Option<&str>,
+    client: &Client,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    db: &StateDb,
+    vault: &CredentialVault,
+    limiter: &HierarchicalLimiter,
+    max_connections_live: &Arc<AtomicU32>,
+    max_connections_notify: &Arc<Notify>,
+    checkpoint_interval_ms: u64,
+    telemetry: &Arc<ActiveTelemetry>,
+    events_tx: &broadcast::Sender<ServerEvent>,
+    cancel: &CancellationToken,
+    max_retries: u32,
+    retry_base_ms: u64,
+) -> Result<(), CoreError> {
+    let ffmpeg_bin = resolve_ffmpeg_binary(ffmpeg_configured_path).ok_or_else(|| {
+        CoreError::FfmpegMissing(
+            "ffmpeg.exe not found on PATH or in Settings; required to mux HLS/DASH streams"
+                .to_string(),
+        )
+    })?;
+
+    let manifest_origin = parse_http_url(&summary.url)?;
+    let (final_url, manifest_body) = fetch_text(
+        client,
+        &summary.url,
+        &manifest_origin,
+        proxy,
+        headers,
+        cookies,
+        vault,
+        Some(cancel),
+    )
+    .await?;
+    let trimmed_manifest = manifest_body.trim_start();
+    // Sniff manifest body FIRST so extensionless DASH manifests with `media_selection` are never misrouted to HLS.
+    let is_hls = if trimmed_manifest.starts_with("#EXTM3U") {
+        true
+    } else if trimmed_manifest.starts_with('<') && trimmed_manifest.contains("<MPD") {
+        false
+    } else if final_url.to_ascii_lowercase().contains(".mpd") {
+        false
+    } else if final_url.to_ascii_lowercase().contains(".m3u8") {
+        true
+    } else {
+        summary.source_kind != zing_ipc::SourceKind::Dash
+    };
+
+    let scratch_dir = PathBuf::from(&summary.save_dir).join(format!(".zing_{}", summary.id));
+    tokio::fs::create_dir_all(to_windows_extended_path(&scratch_dir)).await?;
+
+    let container = media_selection
+        .map(|m| m.container.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "mp4".to_string());
+    let audio_only = matches!(container.as_str(), "mp3" | "m4a")
+        && media_selection
+            .and_then(|m| m.video_variant_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .is_none();
+
+    let downloaded_acc = Arc::new(AtomicU64::new(0));
+    let mut expected_duration_secs: Option<f64> = None;
+    let mut video_track_file: Option<PathBuf> = None;
+    let mut audio_track_file: Option<PathBuf> = None;
+    let mut subtitle_files: Vec<PathBuf> = Vec::new();
+    let requested_sub_ids: Vec<String> = media_selection
+        .map(|m| m.subtitle_track_ids.clone())
+        .unwrap_or_default();
+
+    if is_hls {
+        summary.source_kind = zing_ipc::SourceKind::Hls;
+        let (video_pl_url, audio_pl_url, subtitle_pl_urls) = if is_master_playlist(&manifest_body) {
+            let master = parse_master_playlist(&final_url, &manifest_body)?;
+            if master.drm_protected {
+                return Err(CoreError::DrmProtected(format!(
+                    "{} DRM stream cannot be downloaded",
+                    master.drm_system.as_deref().unwrap_or("Encrypted")
+                )));
+            }
+            let selected_var = media_selection
+                .and_then(|sel| sel.video_variant_id.as_deref())
+                .and_then(|vid| master.variants.iter().find(|v| v.summary.variant_id == vid))
+                .or_else(|| master.variants.first());
+
+            let a_url = media_selection
+                .and_then(|sel| sel.audio_track_id.as_deref())
+                .and_then(|aid| {
+                    master
+                        .audio_renditions
+                        .iter()
+                        .find(|a| a.summary.track_id == aid)
+                        .and_then(|a| a.playlist_url.clone())
+                })
+                .or_else(|| {
+                    selected_var
+                        .and_then(|v| v.audio_group.as_deref())
+                        .and_then(|grp| {
+                            master
+                                .audio_renditions
+                                .iter()
+                                .find(|a| a.group_id == grp && a.is_default)
+                                .or_else(|| {
+                                    master.audio_renditions.iter().find(|a| a.group_id == grp)
+                                })
+                                .and_then(|a| a.playlist_url.clone())
+                        })
+                })
+                .or_else(|| {
+                    if audio_only {
+                        master
+                            .audio_renditions
+                            .first()
+                            .and_then(|a| a.playlist_url.clone())
+                    } else {
+                        None
+                    }
+                });
+
+            // When `audio_only` is requested on a muxed master playlist with no separate
+            // `#EXT-X-MEDIA:TYPE=AUDIO` track, fall back to the lowest-bandwidth muxed variant
+            // so `ffmpeg -vn` extracts the embedded audio track cleanly.
+            let v_url = if audio_only {
+                if a_url.is_none() {
+                    master.variants.last().map(|v| v.playlist_url.clone())
+                } else {
+                    None
+                }
+            } else {
+                selected_var.map(|v| v.playlist_url.clone())
+            };
+
+            let sub_urls: Vec<(String, String)> = master
+                .subtitle_renditions
+                .iter()
+                .filter(|s| requested_sub_ids.iter().any(|id| id == &s.summary.track_id))
+                .filter_map(|s| {
+                    s.playlist_url
+                        .clone()
+                        .map(|u| (u, s.summary.format.clone()))
+                })
+                .collect();
+
+            (v_url, a_url, sub_urls)
+        } else {
+            (Some(final_url.clone()), None, Vec::new())
+        };
+
+        // Transition to Downloading (guard avoids duplicate StateChanged on proxy failover)
+        if summary.state != DownloadState::Downloading {
+            let prev = summary.state;
+            summary.state = DownloadState::Downloading;
+            summary.resumable = true;
+            telemetry.set_state(DownloadState::Downloading);
+            let _ = db
+                .update_download_state_async(summary.id, DownloadState::Downloading, None, None)
+                .await;
+            let _ = events_tx.send(ServerEvent::StateChanged {
+                id: summary.id,
+                prev_state: prev,
+                item: summary.clone(),
+            });
+        }
+
+        if let Some(v_url) = video_pl_url {
+            let (resolved_v_url, v_body) = fetch_text(
+                client,
+                &v_url,
+                &manifest_origin,
+                proxy,
+                headers,
+                cookies,
+                vault,
+                Some(cancel),
+            )
+            .await?;
+            let v_pl = parse_media_playlist(&resolved_v_url, &v_body)?;
+            if v_pl.drm_protected {
+                return Err(CoreError::DrmProtected(format!(
+                    "{} DRM stream cannot be downloaded",
+                    v_pl.drm_system.as_deref().unwrap_or("Encrypted")
+                )));
+            }
+            if v_pl.is_live {
+                return Err(CoreError::Media(
+                    "Live HLS streams without #EXT-X-ENDLIST cannot be downloaded as a finite file"
+                        .to_string(),
+                ));
+            }
+            if v_pl.total_duration_secs > 0.0 {
+                expected_duration_secs = Some(v_pl.total_duration_secs);
+            }
+            let tasks = hls_segments_to_tasks(&v_pl.segments, &scratch_dir, "video");
+            let out_track = scratch_dir.join("video.bin");
+            download_segment_list(
+                tasks,
+                TrackMergeMode::Media,
+                Some(&ffmpeg_bin),
+                &manifest_origin,
+                proxy,
+                &out_track,
+                summary.id,
+                db,
+                checkpoint_interval_ms,
+                client,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                max_connections_live,
+                max_connections_notify,
+                telemetry,
+                &downloaded_acc,
+                cancel,
+                max_retries,
+                retry_base_ms,
+            )
+            .await?;
+            video_track_file = Some(out_track);
+        }
+
+        if let Some(a_url) = audio_pl_url {
+            let (resolved_a_url, a_body) = fetch_text(
+                client,
+                &a_url,
+                &manifest_origin,
+                proxy,
+                headers,
+                cookies,
+                vault,
+                Some(cancel),
+            )
+            .await?;
+            let a_pl = parse_media_playlist(&resolved_a_url, &a_body)?;
+            if a_pl.drm_protected {
+                return Err(CoreError::DrmProtected(format!(
+                    "{} DRM stream cannot be downloaded",
+                    a_pl.drm_system.as_deref().unwrap_or("Encrypted")
+                )));
+            }
+            if a_pl.is_live {
+                return Err(CoreError::Media(
+                    "Live HLS audio streams without #EXT-X-ENDLIST cannot be downloaded as a finite file"
+                        .to_string(),
+                ));
+            }
+            if expected_duration_secs.is_none() && a_pl.total_duration_secs > 0.0 {
+                expected_duration_secs = Some(a_pl.total_duration_secs);
+            }
+            let tasks = hls_segments_to_tasks(&a_pl.segments, &scratch_dir, "audio");
+            let out_track = scratch_dir.join("audio.bin");
+            download_segment_list(
+                tasks,
+                TrackMergeMode::Media,
+                Some(&ffmpeg_bin),
+                &manifest_origin,
+                proxy,
+                &out_track,
+                summary.id,
+                db,
+                checkpoint_interval_ms,
+                client,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                max_connections_live,
+                max_connections_notify,
+                telemetry,
+                &downloaded_acc,
+                cancel,
+                max_retries,
+                retry_base_ms,
+            )
+            .await?;
+            audio_track_file = Some(out_track);
+        }
+
+        // Download requested HLS subtitle renditions (WebVTT/TTML playlists or direct `.vtt` files)
+        for (sub_idx, (sub_url, sub_fmt)) in subtitle_pl_urls.into_iter().enumerate() {
+            let (resolved_sub_url, sub_body) = fetch_text(
+                client,
+                &sub_url,
+                &manifest_origin,
+                proxy,
+                headers,
+                cookies,
+                vault,
+                Some(cancel),
+            )
+            .await?;
+            let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
+                ("ttml", TrackMergeMode::SubtitleTtml)
+            } else {
+                ("vtt", TrackMergeMode::SubtitleVtt)
+            };
+            let out_sub = scratch_dir.join(format!("sub_{sub_idx}.{ext}"));
+            if sub_body.trim_start().starts_with("#EXTM3U") {
+                let s_pl = parse_media_playlist(&resolved_sub_url, &sub_body)?;
+                if !s_pl.segments.is_empty() {
+                    let tasks =
+                        hls_segments_to_tasks(&s_pl.segments, &scratch_dir, &format!("sub{sub_idx}"));
+                    download_segment_list(
+                        tasks,
+                        sub_merge_mode,
+                        None,
+                        &manifest_origin,
+                        proxy,
+                        &out_sub,
+                        summary.id,
+                        db,
+                        checkpoint_interval_ms,
+                        client,
+                        headers,
+                        cookies,
+                        vault,
+                        limiter,
+                        max_connections_live,
+                        max_connections_notify,
+                        telemetry,
+                        &downloaded_acc,
+                        cancel,
+                        max_retries,
+                        retry_base_ms,
+                    )
+                    .await?;
+                    subtitle_files.push(out_sub);
+                }
+            } else if !sub_body.trim().is_empty() {
+                let out_sub_c = out_sub.clone();
+                let bytes = sub_body.into_bytes();
+                tokio::task::spawn_blocking(move || write_bytes_to_path(&out_sub_c, &bytes))
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+                subtitle_files.push(out_sub);
+            }
+        }
+    } else {
+        summary.source_kind = zing_ipc::SourceKind::Dash;
+        let mpd = parse_mpd(&final_url, &manifest_body)?;
+        if mpd.drm_protected {
+            return Err(CoreError::DrmProtected(format!(
+                "{} DRM stream cannot be downloaded",
+                mpd.drm_system.as_deref().unwrap_or("Encrypted")
+            )));
+        }
+        if mpd.is_live {
+            return Err(CoreError::Media(
+                "Live DASH (type=\"dynamic\") streams cannot be downloaded as a finite file"
+                    .to_string(),
+            ));
+        }
+        expected_duration_secs = mpd.duration_seconds;
+
+        let selected_audio = media_selection
+            .and_then(|sel| sel.audio_track_id.as_deref())
+            .and_then(|aid| mpd.audio_tracks.iter().find(|(a, _)| a.track_id == aid))
+            .or_else(|| mpd.audio_tracks.first())
+            .map(|(_, rep)| rep.clone());
+
+        let selected_video = if audio_only {
+            if selected_audio.is_none() {
+                mpd.video_variants.last().map(|(_, rep)| rep.clone())
+            } else {
+                None
+            }
+        } else {
+            media_selection
+                .and_then(|sel| sel.video_variant_id.as_deref())
+                .and_then(|vid| mpd.video_variants.iter().find(|(v, _)| v.variant_id == vid))
+                .or_else(|| mpd.video_variants.first())
+                .map(|(_, rep)| rep.clone())
+        };
+
+        let selected_subs: Vec<(String, crate::media::dash::DashRepresentation)> = mpd
+            .subtitle_tracks
+            .iter()
+            .filter(|(s, _)| requested_sub_ids.iter().any(|id| id == &s.track_id))
+            .map(|(s, rep)| (s.format.clone(), rep.clone()))
+            .collect();
+
+        if summary.state != DownloadState::Downloading {
+            let prev = summary.state;
+            summary.state = DownloadState::Downloading;
+            summary.resumable = true;
+            telemetry.set_state(DownloadState::Downloading);
+            let _ = db
+                .update_download_state_async(summary.id, DownloadState::Downloading, None, None)
+                .await;
+            let _ = events_tx.send(ServerEvent::StateChanged {
+                id: summary.id,
+                prev_state: prev,
+                item: summary.clone(),
+            });
+        }
+
+        if let Some(v_rep) = selected_video {
+            let init_map = v_rep.init_url.map(|u| (u, None));
+            let tasks: Vec<SegmentFetchTask> = v_rep
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| SegmentFetchTask {
+                    url: seg.url.clone(),
+                    byte_range: None,
+                    key: None,
+                    sequence: idx as u64,
+                    init_map: init_map.clone(),
+                    init_map_key: None,
+                    discontinuity_before: false,
+                    out_path: scratch_dir.join(format!("video_seg_{idx:06}.bin")),
+                })
+                .collect();
+            let out_track = scratch_dir.join("video.bin");
+            download_segment_list(
+                tasks,
+                TrackMergeMode::Media,
+                Some(&ffmpeg_bin),
+                &manifest_origin,
+                proxy,
+                &out_track,
+                summary.id,
+                db,
+                checkpoint_interval_ms,
+                client,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                max_connections_live,
+                max_connections_notify,
+                telemetry,
+                &downloaded_acc,
+                cancel,
+                max_retries,
+                retry_base_ms,
+            )
+            .await?;
+            video_track_file = Some(out_track);
+        }
+
+        if let Some(a_rep) = selected_audio {
+            let init_map = a_rep.init_url.map(|u| (u, None));
+            let tasks: Vec<SegmentFetchTask> = a_rep
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| SegmentFetchTask {
+                    url: seg.url.clone(),
+                    byte_range: None,
+                    key: None,
+                    sequence: idx as u64,
+                    init_map: init_map.clone(),
+                    init_map_key: None,
+                    discontinuity_before: false,
+                    out_path: scratch_dir.join(format!("audio_seg_{idx:06}.bin")),
+                })
+                .collect();
+            let out_track = scratch_dir.join("audio.bin");
+            download_segment_list(
+                tasks,
+                TrackMergeMode::Media,
+                Some(&ffmpeg_bin),
+                &manifest_origin,
+                proxy,
+                &out_track,
+                summary.id,
+                db,
+                checkpoint_interval_ms,
+                client,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                max_connections_live,
+                max_connections_notify,
+                telemetry,
+                &downloaded_acc,
+                cancel,
+                max_retries,
+                retry_base_ms,
+            )
+            .await?;
+            audio_track_file = Some(out_track);
+        }
+
+        for (sub_idx, (sub_fmt, sub_rep)) in selected_subs.into_iter().enumerate() {
+            if sub_rep.segments.is_empty() {
+                continue;
+            }
+            let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
+                ("ttml", TrackMergeMode::SubtitleTtml)
+            } else {
+                ("vtt", TrackMergeMode::SubtitleVtt)
+            };
+            let init_map = sub_rep.init_url.map(|u| (u, None));
+            let tasks: Vec<SegmentFetchTask> = sub_rep
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| SegmentFetchTask {
+                    url: seg.url.clone(),
+                    byte_range: None,
+                    key: None,
+                    sequence: idx as u64,
+                    init_map: init_map.clone(),
+                    init_map_key: None,
+                    discontinuity_before: false,
+                    out_path: scratch_dir.join(format!("sub{sub_idx}_seg_{idx:06}.bin")),
+                })
+                .collect();
+            let out_sub = scratch_dir.join(format!("sub_{sub_idx}.{ext}"));
+            download_segment_list(
+                tasks,
+                sub_merge_mode,
+                None,
+                &manifest_origin,
+                proxy,
+                &out_sub,
+                summary.id,
+                db,
+                checkpoint_interval_ms,
+                client,
+                headers,
+                cookies,
+                vault,
+                limiter,
+                max_connections_live,
+                max_connections_notify,
+                telemetry,
+                &downloaded_acc,
+                cancel,
+                max_retries,
+                retry_base_ms,
+            )
+            .await?;
+            subtitle_files.push(out_sub);
+        }
+    }
+
+    // Transition -> Merging
+    let prev = summary.state;
+    summary.state = DownloadState::Merging;
+    summary.downloaded_bytes = downloaded_acc.load(Ordering::Relaxed);
+    telemetry.set_state(DownloadState::Merging);
+    telemetry.set_stage_pct(Some(0.0));
+    let _ = db
+        .update_download_state_async(summary.id, DownloadState::Merging, None, None)
+        .await;
+    let _ = events_tx.send(ServerEvent::StateChanged {
+        id: summary.id,
+        prev_state: prev,
+        item: summary.clone(),
+    });
+
+    let telemetry_mux = telemetry.clone();
+    mux_media_streams(
+        MuxRequest {
+            ffmpeg_bin: &ffmpeg_bin,
+            video_input: video_track_file.as_deref(),
+            audio_input: audio_track_file.as_deref(),
+            subtitle_inputs: &subtitle_files,
+            output_path: part_path,
+            container: &container,
+            expected_duration_secs,
+        },
+        cancel.clone(),
+        move |pct| {
+            telemetry_mux.set_stage_pct(Some(pct));
+        },
+    )
+    .await?;
+
+    if let Ok(meta) = tokio::fs::metadata(to_windows_extended_path(part_path)).await {
+        summary.total_bytes = Some(meta.len());
+        summary.downloaded_bytes = meta.len();
+        telemetry.set_total_bytes(Some(meta.len()));
+        telemetry.set_downloaded_bytes(meta.len());
+    }
+    telemetry.set_stage_pct(None);
+
+    let _ = tokio::fs::remove_dir_all(to_windows_extended_path(&scratch_dir)).await;
+    Ok(())
+}
+
+fn hls_segments_to_tasks(
+    segments: &[HlsSegment],
+    scratch_dir: &Path,
+    prefix: &str,
+) -> Vec<SegmentFetchTask> {
+    segments
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| SegmentFetchTask {
+            url: seg.url.clone(),
+            byte_range: seg.byte_range,
+            key: seg.key.clone(),
+            sequence: seg.sequence,
+            init_map: seg
+                .init_map_url
+                .clone()
+                .map(|u| (u, seg.init_map_byte_range)),
+            init_map_key: seg.init_map_key.clone(),
+            discontinuity_before: seg.discontinuity,
+            out_path: scratch_dir.join(format!("{prefix}_seg_{idx:06}.bin")),
+        })
+        .collect()
+}

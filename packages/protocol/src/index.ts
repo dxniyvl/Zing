@@ -1,0 +1,653 @@
+/**
+ * @zing/protocol — 1:1 TypeScript mirror of `crates/zing-ipc` contracts (`docs/PROTOCOL.md`).
+ */
+
+export type ErrorCode =
+  | "INVALID_PARAMS"
+  | "NOT_FOUND"
+  | "INVALID_STATE_TRANSITION"
+  | "UNSUPPORTED_SCHEME"
+  | "DRM_PROTECTED"
+  | "DISK_FULL"
+  | "PATH_ACCESS_DENIED"
+  | "PROBE_FAILED"
+  | "AUTH_REQUIRED"
+  | "LINK_EXPIRED"
+  | "FFMPEG_MISSING"
+  | "CHECKSUM_MISMATCH"
+  | "ANTIVIRUS_DETECTED"
+  | "FILE_CONFLICT"
+  | "INTERNAL_ERROR";
+
+export interface RpcError {
+  code: ErrorCode;
+  message: string;
+  retryable: boolean;
+  details?: Record<string, unknown> | null;
+}
+
+export type DownloadState =
+  | "queued"
+  | "probing"
+  | "downloading"
+  | "paused"
+  | "error"
+  | "merging"
+  | "scanning"
+  | "completed";
+
+export type CategoryKind =
+  | "compressed"
+  | "documents"
+  | "music"
+  | "programs"
+  | "video"
+  | "general";
+
+export type SourceKind = "http" | "ftp" | "hls" | "dash" | "batch" | "yt_dlp";
+
+export type ProxyKind = "system" | "none" | "http" | "https" | "socks4" | "socks5";
+
+export interface ProxyConfig {
+  kind: ProxyKind;
+  host: string;
+  port: number;
+  username?: string | null;
+  password?: string | null;
+  no_proxy: string[];
+  fallback_proxies?: ProxyConfig[];
+  fallback_to_direct?: boolean;
+}
+
+export type FtpMode = "passive" | "active";
+
+export type ConflictPolicy = "auto_rename" | "overwrite" | "prompt" | "resume_existing";
+
+export type StartMode = "now" | "queue" | "paused";
+
+export type ChecksumAlgo = "sha256" | "md5";
+
+export interface ChecksumSpec {
+  algo: ChecksumAlgo;
+  hex: string;
+}
+
+export interface DownloadErrorInfo {
+  code: ErrorCode;
+  http_status: number | null;
+  message: string;
+  occurred_at_ms: number;
+  attempts: number;
+}
+
+export interface CookieSpec {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  http_only: boolean;
+  expires_at_ms?: number | null;
+}
+
+export interface MediaSelection {
+  stream_key: string;
+  video_variant_id?: string | null;
+  audio_track_id?: string | null;
+  subtitle_track_ids?: string[];
+  container?: string;
+}
+
+export interface AddDownloadParams {
+  url: string;
+  source_page_url?: string | null;
+  filename_override?: string | null;
+  save_dir_override?: string | null;
+  category_override?: CategoryKind | null;
+  queue_id?: string;
+  start_mode?: StartMode;
+  max_connections?: number | null;
+  speed_limit_bps?: number | null;
+  headers?: Record<string, string>;
+  cookies?: CookieSpec[];
+  expected_checksum?: ChecksumSpec | null;
+  proxy?: ProxyConfig | null;
+  ftp_mode?: FtpMode;
+  conflict_policy?: ConflictPolicy;
+  ephemeral_session?: boolean;
+  media_selection?: MediaSelection | null;
+}
+
+export interface DownloadSummary {
+  id: string;
+  url: string;
+  source_page_url: string | null;
+  filename: string;
+  save_dir: string;
+  category: CategoryKind;
+  queue_id: string;
+  state: DownloadState;
+  total_bytes: number | null;
+  downloaded_bytes: number;
+  resumable: boolean;
+  max_connections: number;
+  active_connections: number;
+  speed_bps: number;
+  eta_seconds: number | null;
+  speed_limit_bps: number | null;
+  source_kind: SourceKind;
+  etag: string | null;
+  last_modified: string | null;
+  expected_checksum: ChecksumSpec | null;
+  error: DownloadErrorInfo | null;
+  link_refresh_armed: boolean;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+}
+
+export interface SegmentSpan {
+  index: number;
+  start_byte: number;
+  end_byte: number;
+  downloaded_bytes: number;
+  active: boolean;
+}
+
+export interface ProbeResult {
+  final_url: string;
+  filename: string;
+  total_bytes: number | null;
+  resumable: boolean;
+  etag: string | null;
+  last_modified: string | null;
+  content_type: string | null;
+  category: CategoryKind;
+  disk_free_bytes: number | null;
+  duplicate_of_id: string | null;
+}
+
+export interface DownloadInspectorDetail {
+  item: DownloadSummary;
+  segments: SegmentSpan[];
+  request_headers: Record<string, string>;
+  retry_log: string[];
+  mux_log: string[];
+}
+
+export interface ZipEntryInfo {
+  index: number;
+  name: string;
+  is_dir: boolean;
+  compression_method: number;
+  compressed_size: number;
+  uncompressed_size: number;
+  crc32: number;
+  modified_timestamp_ms: number | null;
+  local_header_offset: number;
+}
+
+export interface ZipArchivePreview {
+  url: string;
+  total_archive_bytes: number;
+  bytes_fetched: number;
+  is_zip64: boolean;
+  comment: string;
+  entries: ZipEntryInfo[];
+}
+
+export interface CategoryRule {
+  id: string;
+  name: string;
+  kind: CategoryKind;
+  save_dir: string;
+  extensions: string[];
+  mime_patterns: string[];
+  domain_patterns: string[];
+  priority: number;
+  builtin: boolean;
+}
+
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+export interface ScheduleConfig {
+  enabled: boolean;
+  start_at_ms: number | null;
+  recurring_days: Weekday[];
+  daily_start_hhmm: [number, number] | null;
+  daily_stop_hhmm: [number, number] | null;
+}
+
+export type PostQueueAction =
+  | { action: "none" }
+  | { action: "exit_app" }
+  | { action: "sleep" }
+  | { action: "hibernate" }
+  | { action: "shutdown" }
+  | { action: "disable_network_adapter"; adapter_name: string };
+
+export interface QueueConfig {
+  id: string;
+  name: string;
+  max_concurrent: number;
+  max_retries: number;
+  speed_limit_bps: number | null;
+  schedule: ScheduleConfig;
+  post_action: PostQueueAction;
+  post_action_grace_secs: number;
+  running: boolean;
+}
+
+export interface BatchPreviewItem {
+  url: string;
+  suggested_filename: string;
+}
+
+export interface Ef2Entry {
+  url: string;
+  referer?: string | null;
+  cookies?: string | null;
+  user_agent?: string | null;
+  description?: string | null;
+  filename?: string | null;
+  save_dir?: string | null;
+  username?: string | null;
+  password?: string | null;
+}
+
+export interface AntivirusConfig {
+  enabled: boolean;
+  executable_path: string | null;
+  args_template: string[];
+  quarantine_on_detect: boolean;
+  timeout_secs: number;
+}
+
+export type ThemeMode = "system" | "dark" | "light";
+export type BackdropMode = "auto" | "mica" | "acrylic" | "solid";
+export type ReducedMotionMode = "system" | "always" | "never";
+
+export interface AppSettings {
+  theme: ThemeMode | string;
+  accent_hex: string;
+  locale: string;
+  backdrop_mode: BackdropMode | string;
+  reduced_motion: ReducedMotionMode | string;
+  default_save_dir: string;
+  default_connections: number;
+  global_speed_limit_bps: number | null;
+  auto_route_categories: boolean;
+  default_proxy: ProxyConfig | null;
+  antivirus: AntivirusConfig;
+  capture_extensions: string[];
+  bypass_domains: string[];
+  clipboard_watcher: boolean;
+  show_drop_basket: boolean;
+  show_complete_dialog: boolean;
+  close_to_tray: boolean;
+  launch_on_startup: boolean;
+  toolbar_items: string[];
+  ffmpeg_path?: string | null;
+  ytdlp_path?: string | null;
+  deno_path?: string | null;
+  ytdlp_enabled?: boolean;
+}
+
+export type TelemetryMode =
+  | "interactive_60hz"
+  | "balanced_30hz"
+  | "background_15hz"
+  | "basket_4hz"
+  | "idle_0hz";
+
+export interface ProgressDelta {
+  id: string;
+  dl_bytes: number;
+  total_bytes: number | null;
+  bps: number;
+  eta_s: number | null;
+  conn: number;
+  stage_pct: number | null;
+}
+
+export interface InspectedSegments {
+  id: string;
+  /** Compact 4-tuple `[start_byte, end_byte, downloaded_bytes, active_flag]` */
+  spans: Array<[number, number, number, number]>;
+}
+
+export interface ProgressTick {
+  tick_ms: number;
+  global_bps: number;
+  active_count: number;
+  queued_count: number;
+  overall_ratio?: number | null;
+  items?: ProgressDelta[];
+  inspected_segments?: InspectedSegments | null;
+}
+
+export type ServerEvent =
+  | { topic: "evt.item_added"; payload: { item: DownloadSummary } }
+  | {
+      topic: "evt.state_changed";
+      payload: { id: string; prev_state: DownloadState; item: DownloadSummary };
+    }
+  | { topic: "evt.item_removed"; payload: { ids: string[] } }
+  | { topic: "evt.queue_updated"; payload: { queue: QueueConfig } }
+  | {
+      topic: "evt.post_queue_action_pending";
+      payload: { queue_id: string; action: PostQueueAction; grace_secs: number };
+    }
+  | { topic: "evt.focus_ui"; payload: { window: "main" | "basket" | string } }
+  | { topic: "evt.media_detected"; payload: { tab_id: number; summary: MediaManifestSummary } }
+  | { topic: "evt.grabber_updated"; payload: { project: GrabberProject } }
+  | { topic: "evt.sync_updated"; payload: { item: SyncTrackedUrl } }
+  | { topic: "evt.tools_install_progress"; payload: ToolsInstallProgressEvent }
+  | { topic: "evt.progress_tick"; payload: ProgressTick };
+
+export type MediaToolKind = "ytdlp" | "ffmpeg" | "deno";
+export type MediaToolSource = "custom" | "managed" | "path" | "missing";
+export type ToolInstallStage =
+  | "resolving"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "completed"
+  | "error";
+
+export interface MediaToolStatusEntry {
+  tool: MediaToolKind;
+  installed: boolean;
+  source: MediaToolSource;
+  path?: string | null;
+  version?: string | null;
+  managed_version?: string | null;
+  latest_version?: string | null;
+  up_to_date?: boolean | null;
+  installed_at_ms?: number | null;
+}
+
+export interface MediaToolsStatus {
+  managed_dir: string;
+  installing: boolean;
+  ytdlp: MediaToolStatusEntry;
+  ffmpeg: MediaToolStatusEntry;
+  deno: MediaToolStatusEntry;
+}
+
+export interface ToolsInstallProgressEvent {
+  tool: MediaToolKind;
+  stage: ToolInstallStage;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  error?: string | null;
+}
+
+export interface SystemPingResult {
+  version: string;
+  pid: number;
+  uptime_ms: number;
+  ffmpeg_available: boolean;
+  ytdlp_available: boolean;
+  ytdlp_version?: string | null;
+  deno_available: boolean;
+  deno_version?: string | null;
+}
+
+export interface AppearanceState {
+  effective_theme: "dark" | "light";
+  effective_backdrop: "mica" | "acrylic" | "solid";
+  windows_build: number;
+}
+
+export interface ExtInterceptParams {
+  url: string;
+  final_url?: string | null;
+  method?: string;
+  tab_url?: string | null;
+  tab_title?: string | null;
+  referrer?: string | null;
+  mime_type?: string | null;
+  suggested_filename?: string | null;
+  content_length?: number | null;
+  user_agent?: string | null;
+  request_headers?: Record<string, string>;
+  cookies?: CookieSpec[];
+  ephemeral_session?: boolean;
+  ui_behavior?: "auto_start" | "prompt_dialog" | string;
+}
+
+export type ExtInterceptAction = "take_over" | "matched_refresh" | "ignore";
+
+export interface ExtInterceptResult {
+  action: ExtInterceptAction;
+  download_id?: string | null;
+  reason?: string | null;
+}
+
+export interface LinkRefreshWatcherInfo {
+  download_id: string;
+  source_page_url: string | null;
+  filename: string;
+  total_bytes: number | null;
+  etag: string | null;
+  armed_at_ms: number;
+  expires_at_ms: number;
+}
+
+export type BrowserTarget = "chrome" | "edge" | "brave" | "firefox";
+
+export interface BrowserRegistrationStatus {
+  browser: BrowserTarget;
+  registry_key: string;
+  manifest_path: string;
+  installed: boolean;
+  manifest_exists: boolean;
+  host_binary_exists: boolean;
+}
+
+export interface BrowserIntegrationStatus {
+  host_name: string;
+  host_binary_path: string;
+  browsers: BrowserRegistrationStatus[];
+}
+
+export interface ExtStatusResult {
+  connected: boolean;
+  version: string;
+  theme: string;
+  accent_hex: string;
+  active_count: number;
+  global_bps: number;
+  capture_extensions: string[];
+  bypass_domains: string[];
+  refresh_watchers: LinkRefreshWatcherInfo[];
+}
+
+export type MediaStreamKind = "hls" | "dash" | "progressive" | "extractor";
+
+export interface MediaVideoVariant {
+  variant_id: string;
+  width: number;
+  height: number;
+  fps?: number | null;
+  vcodec: string;
+  acodec?: string | null;
+  bandwidth_bps: number;
+  estimated_bytes?: number | null;
+}
+
+export interface MediaAudioTrack {
+  track_id: string;
+  language: string;
+  label: string;
+  acodec: string;
+  bandwidth_bps: number;
+}
+
+export interface MediaSubtitleTrack {
+  track_id: string;
+  language: string;
+  label: string;
+  format: string;
+}
+
+export interface MediaManifestSummary {
+  stream_key: string;
+  stream_type: MediaStreamKind;
+  manifest_url: string;
+  title: string;
+  thumbnail?: string | null;
+  duration_seconds?: number | null;
+  is_live: boolean;
+  drm_protected: boolean;
+  drm_system?: string | null;
+  aes_128_encrypted: boolean;
+  video_variants: MediaVideoVariant[];
+  audio_tracks: MediaAudioTrack[];
+  subtitle_tracks: MediaSubtitleTrack[];
+}
+
+export interface PlaylistEntry {
+  index: number;
+  id: string;
+  url: string;
+  title: string;
+  duration_seconds?: number | null;
+  thumbnail?: string | null;
+  uploader?: string | null;
+}
+
+export interface MediaPlaylistSummary {
+  url: string;
+  title: string;
+  uploader?: string | null;
+  entries: PlaylistEntry[];
+}
+
+export interface ExtReportMediaStreamParams {
+  tab_id?: number;
+  tab_url?: string | null;
+  page_title?: string | null;
+  manifest_url: string;
+  stream_type: MediaStreamKind;
+  mime_type?: string | null;
+  content_length?: number | null;
+  headers?: Record<string, string>;
+  cookies?: CookieSpec[];
+  ephemeral_session?: boolean;
+}
+
+export type GrabberTemplate =
+  | "all_images"
+  | "all_media"
+  | "all_documents"
+  | "offline_mirror"
+  | "custom";
+
+export type DomainScope = "same_domain" | "allow_subdomains" | "external_limited";
+
+export type SyncFrequency = "manual" | "hourly" | "daily" | "weekly";
+
+export interface PeriodicSyncConfig {
+  enabled: boolean;
+  frequency: SyncFrequency;
+  last_sync_ms?: number | null;
+  next_sync_ms?: number | null;
+}
+
+export type GrabberRunState =
+  | "idle"
+  | "crawling"
+  | "downloading"
+  | "rewriting"
+  | "completed"
+  | "cancelled"
+  | "error";
+
+export interface GrabberProject {
+  id: string;
+  name: string;
+  start_url: string;
+  save_dir: string;
+  template: GrabberTemplate;
+  max_depth: number;
+  domain_scope: DomainScope;
+  external_max_depth: number;
+  include_extensions: string[];
+  exclude_extensions: string[];
+  include_mime_patterns: string[];
+  exclude_mime_patterns: string[];
+  min_file_bytes?: number | null;
+  max_file_bytes?: number | null;
+  respect_robots_txt: boolean;
+  concurrency: number;
+  request_delay_ms: number;
+  max_files: number;
+  rewrite_links_offline: boolean;
+  sync: PeriodicSyncConfig;
+  state: GrabberRunState;
+  pages_crawled: number;
+  assets_matched: number;
+  assets_downloaded: number;
+  assets_skipped_unchanged: number;
+  last_error?: string | null;
+  created_at_ms: number;
+  last_run_at_ms?: number | null;
+}
+
+export interface GrabberDiscoveredLink {
+  url: string;
+  is_embedded_asset: boolean;
+}
+
+export interface GrabberAsset {
+  url: string;
+  local_rel_path: string;
+  content_type?: string | null;
+  size_bytes?: number | null;
+  depth: number;
+  status: string;
+  etag?: string | null;
+  last_modified?: string | null;
+  discovered_links?: GrabberDiscoveredLink[];
+}
+
+export interface GrabberRunReport {
+  project_id: string;
+  state: GrabberRunState;
+  pages_crawled: number;
+  assets_matched: number;
+  assets_downloaded: number;
+  assets_skipped_unchanged: number;
+  links_rewritten: number;
+  assets: GrabberAsset[];
+  error?: string | null;
+}
+
+export interface SyncTrackedUrl {
+  id: string;
+  url: string;
+  filename?: string | null;
+  save_dir: string;
+  queue_id: string;
+  sync: PeriodicSyncConfig;
+  last_etag?: string | null;
+  last_modified?: string | null;
+  last_content_length?: number | null;
+  last_status: string;
+  last_error?: string | null;
+  last_download_id?: string | null;
+  created_at_ms: number;
+}
+
+export interface SyncCheckOutcome {
+  id: string;
+  url: string;
+  updated: boolean;
+  status: string;
+  download_id?: string | null;
+  etag?: string | null;
+  last_modified?: string | null;
+  message?: string | null;
+}
+

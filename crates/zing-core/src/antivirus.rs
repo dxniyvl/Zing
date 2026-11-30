@@ -1,0 +1,276 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::process::Command;
+use zing_ipc::{AntivirusConfig, AntivirusScanOutcome};
+
+use crate::error::CoreError;
+
+const DEFENDER_EXIT_CLEAN: i32 = 0;
+const DEFENDER_EXIT_THREAT_DETECTED: i32 = 2;
+
+/// Parses a Windows Defender Platform version directory name (e.g. `"4.18.24090.11-0"`)
+/// into a numeric version tuple so version comparison is numerical rather than lexicographical.
+fn parse_version_tuple(dir_name: &str) -> Vec<u64> {
+    dir_name
+        .split(['.', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// Discovers the highest-versioned `MpCmdRun.exe` inside a Defender `Platform` directory,
+/// sorting version directories numerically by parsed version tuple.
+pub fn discover_windows_defender_in(platform_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(platform_dir).ok()?;
+    let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let exe = e.path().join("MpCmdRun.exe");
+            if !exe.is_file() {
+                return None;
+            }
+            let dir_name = e.file_name().to_string_lossy().into_owned();
+            let version = parse_version_tuple(&dir_name);
+            Some((version, dir_name, exe))
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+/// Discovers Windows Defender's `MpCmdRun.exe` (checking latest Platform dir first, then legacy path).
+pub fn discover_windows_defender() -> Option<PathBuf> {
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        let platform_dir = PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("Windows Defender")
+            .join("Platform");
+        if let Some(latest) = discover_windows_defender_in(&platform_dir) {
+            return Some(latest);
+        }
+    }
+
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        let legacy = PathBuf::from(program_files)
+            .join("Windows Defender")
+            .join("MpCmdRun.exe");
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+
+    None
+}
+
+/// Validates that the configured scanner executable is not a shell wrapper (`.bat`, `.cmd`,
+/// `cmd.exe`, PowerShell, etc.) vulnerable to `&`/`%`/`^` command injection.
+pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
+    let raw = exe.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(CoreError::Internal(
+            "antivirus scanner executable path is empty or invalid".to_string(),
+        ));
+    }
+
+    if let Some(ext) = exe.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        if matches!(
+            ext_lower.as_str(),
+            "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh"
+        ) {
+            return Err(CoreError::Internal(format!(
+                "refusing to invoke shell script wrapper '.{ext_lower}' as antivirus scanner (use a native executable)"
+            )));
+        }
+    }
+
+    if let Some(fname) = exe.file_name().and_then(|n| n.to_str()) {
+        let fname_lower = fname.to_ascii_lowercase();
+        if matches!(
+            fname_lower.as_str(),
+            "cmd"
+                | "cmd.exe"
+                | "command.com"
+                | "powershell"
+                | "powershell.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "wscript"
+                | "wscript.exe"
+                | "cscript"
+                | "cscript.exe"
+                | "sh"
+                | "bash"
+                | "bash.exe"
+        ) {
+            return Err(CoreError::Internal(format!(
+                "refusing to invoke shell interpreter '{fname}' as antivirus scanner (use a native executable)"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates that `args_template` contains `{file}` as a standalone argument token
+/// and never embeds `{file}` inside a composite string or shell command.
+pub fn validate_args_template(args_template: &[String]) -> Result<(), CoreError> {
+    let mut has_file_token = false;
+    for arg in args_template {
+        if arg.contains('\0') {
+            return Err(CoreError::Internal(
+                "antivirus args_template contains forbidden NUL byte".to_string(),
+            ));
+        }
+        if arg == "{file}" {
+            has_file_token = true;
+        } else if arg.contains("{file}") {
+            return Err(CoreError::Internal(format!(
+                "antivirus args_template must pass '{{file}}' as a standalone argument token, not interpolated inside '{arg}'"
+            )));
+        }
+    }
+    if !has_file_token {
+        return Err(CoreError::Internal(
+            "antivirus args_template must contain '{file}' as a standalone argument token"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the configured antivirus scanner (or Windows Defender `MpCmdRun.exe`) against `file_path`.
+///
+/// Exit code semantics (Windows Defender `MpCmdRun.exe` convention):
+/// - `0` -> `AntivirusScanOutcome::Clean`
+/// - `2` -> `AntivirusScanOutcome::ThreatDetected` (quarantines file when `quarantine_on_detect == true`)
+/// - any other non-zero exit code (e.g. `1`, lock/service errors) -> `AntivirusScanOutcome::ScanError`
+///   WITHOUT quarantining the file.
+pub async fn scan_file(
+    config: &AntivirusConfig,
+    file_path: &Path,
+) -> Result<AntivirusScanOutcome, CoreError> {
+    if !config.enabled {
+        return Ok(AntivirusScanOutcome::Skipped);
+    }
+
+    let exe = match &config.executable_path {
+        Some(custom) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
+        _ => discover_windows_defender().ok_or_else(|| {
+            CoreError::Internal(
+                "Windows Defender MpCmdRun.exe not found and no custom antivirus path configured"
+                    .to_string(),
+            )
+        })?,
+    };
+
+    validate_scanner_executable(&exe)?;
+    validate_args_template(&config.args_template)?;
+
+    let canonical_path = tokio::fs::canonicalize(file_path).await?;
+
+    let mut cmd = Command::new(&exe);
+    for arg in &config.args_template {
+        if arg == "{file}" {
+            cmd.arg(&canonical_path);
+        } else {
+            cmd.arg(arg);
+        }
+    }
+    cmd.kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let timeout = Duration::from_secs(config.timeout_secs.max(5));
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| {
+            CoreError::Internal(format!(
+                "antivirus scan timed out after {}s",
+                config.timeout_secs
+            ))
+        })?
+        .map_err(CoreError::Io)?;
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    if exit_code == DEFENDER_EXIT_CLEAN {
+        return Ok(AntivirusScanOutcome::Clean);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let details = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout} | {stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => format!("scanner exited with code {exit_code}"),
+    };
+
+    if exit_code == DEFENDER_EXIT_THREAT_DETECTED {
+        let quarantined_path = if config.quarantine_on_detect
+            && tokio::fs::try_exists(file_path).await.unwrap_or(false)
+        {
+            let mut q_os = file_path.as_os_str().to_os_string();
+            q_os.push(".zingquarantine");
+            let q_path = PathBuf::from(q_os);
+            if tokio::fs::try_exists(&q_path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&q_path).await;
+            }
+            tokio::fs::rename(file_path, &q_path).await?;
+            Some(q_path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        return Ok(AntivirusScanOutcome::ThreatDetected {
+            exit_code,
+            quarantined_path,
+            details,
+        });
+    }
+
+    // Exit code 1 or other non-zero codes indicate scanner/service/lock failures — never quarantine.
+    Ok(AntivirusScanOutcome::ScanError { exit_code, details })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn defender_discovery_sorts_versions_numerically() {
+        let tmp = TempDir::new().expect("tmp");
+        let older = tmp.path().join("4.18.9999.0-0");
+        let newer = tmp.path().join("4.18.24090.11-0");
+        let oldest = tmp.path().join("4.9.100.0-0");
+
+        for dir in [&older, &newer, &oldest] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            std::fs::write(dir.join("MpCmdRun.exe"), b"stub").expect("write");
+        }
+
+        let found = discover_windows_defender_in(tmp.path()).expect("found defender");
+        assert_eq!(found, newer.join("MpCmdRun.exe"));
+    }
+
+    #[test]
+    fn rejects_shell_wrappers_and_interpolated_file_templates() {
+        assert!(validate_scanner_executable(Path::new("cmd.exe")).is_err());
+        assert!(validate_scanner_executable(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+        assert!(validate_scanner_executable(Path::new("scan.bat")).is_err());
+        assert!(validate_scanner_executable(Path::new("scan.CMD")).is_err());
+        assert!(validate_scanner_executable(Path::new("MpCmdRun.exe")).is_ok());
+
+        assert!(validate_args_template(&["-Scan".into()]).is_err());
+        assert!(validate_args_template(&["-File={file}".into()]).is_err());
+        assert!(validate_args_template(&["echo {file}".into()]).is_err());
+        assert!(validate_args_template(&["-File".into(), "{file}".into()]).is_ok());
+    }
+}

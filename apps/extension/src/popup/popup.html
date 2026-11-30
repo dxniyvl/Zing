@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zing Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <!-- Header -->
+      <header class="header">
+        <div class="brand">
+          <img src="icons/32.png" alt="Zing" class="brand-icon" />
+          <div>
+            <div class="brand-name">Zing</div>
+            <div id="status-line" class="status-line">
+              <span id="status-dot" class="dot dot-off"></span>
+              <span id="status-text">Checking connection...</span>
+            </div>
+          </div>
+        </div>
+        <div class="speed-pill font-telemetry" id="speed-pill">0 KB/s</div>
+      </header>
+
+      <!-- Active Refresh Watcher Banner -->
+      <section id="refresh-banner" class="refresh-banner hidden">
+        <div class="refresh-title">Link Refresh Armed</div>
+        <div id="refresh-detail" class="refresh-detail"></div>
+      </section>
+
+      <!-- Capture Toggles -->
+      <section class="card">
+        <label class="row-toggle">
+          <span>
+            <span class="row-title">Capture Downloads</span>
+            <span class="row-sub">Hand off browser downloads &amp; cookies to Zing</span>
+          </span>
+          <input type="checkbox" id="toggle-enabled" class="switch" />
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="row-toggle" id="site-row">
+          <span>
+            <span class="row-title">Capture on this site</span>
+            <span id="current-host" class="row-sub font-telemetry">--</span>
+          </span>
+          <input type="checkbox" id="toggle-site" class="switch" />
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="row-toggle">
+          <span>
+            <span class="row-title">Floating Video Pill</span>
+            <span class="row-sub">Show in-page download pill near active videos</span>
+          </span>
+          <input type="checkbox" id="toggle-media-pill" class="switch" />
+        </label>
+      </section>
+
+      <!-- Quick URL Send -->
+      <form id="quick-form" class="quick-form">
+        <input
+          type="url"
+          id="quick-url"
+          placeholder="Paste direct download URL..."
+          class="input font-telemetry"
+        />
+        <button type="submit" class="btn-primary">Send</button>
+      </form>
+
+      <!-- Intercepted Extensions & Bypass Modifier -->
+      <section class="card stack">
+        <div class="field">
+          <div class="field-header">
+            <label for="ext-input" class="field-label">Intercepted Extensions</label>
+            <button type="button" id="ext-save" class="link-btn">Save</button>
+          </div>
+          <textarea
+            id="ext-input"
+            rows="2"
+            class="textarea font-telemetry"
+            placeholder="zip, rar, 7z, exe, mp4, mkv, mp3, pdf, iso"
+          ></textarea>
+        </div>
+
+        <div class="field-inline">
+          <label for="bypass-select" class="field-label">Hold to Bypass</label>
+          <select id="bypass-select" class="select">
+            <option value="alt">Alt Key</option>
+            <option value="ctrl_alt">Ctrl + Alt</option>
+            <option value="shift">Shift Key</option>
+            <option value="none">Disabled</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- Detected Media Streams -->
+      <section id="media-section" class="card stack hidden">
+        <div class="field-header">
+          <span class="field-label">Detected Video & Audio</span>
+          <span id="media-count" class="row-sub font-telemetry">0</span>
+        </div>
+        <div id="media-list" class="links-list"></div>
+      </section>
+
+      <!-- Page Links Batch Drawer -->
+      <section class="card stack">
+        <div class="field-header">
+          <span class="field-label">Page Links</span>
+          <button type="button" id="scan-links-btn" class="btn-ghost">
+            Scan Page Links
+          </button>
+        </div>
+        <div id="links-panel" class="links-panel hidden">
+          <div id="filter-chips" class="chips"></div>
+          <div id="links-list" class="links-list"></div>
+          <div class="links-footer">
+            <span id="links-count" class="row-sub font-telemetry">0 selected</span>
+            <button type="button" id="send-batch-btn" class="btn-primary">
+              Download Selected
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div id="toast" class="toast hidden"></div>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,748 @@
+mod common;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use zing_core::storage::db::StateDb;
+use zing_core::storage::file::{compute_sha256_file, part_path_for};
+use zing_core::{DownloadEngine, EngineConfig};
+use zing_ipc::{
+    AddDownloadParams, ConflictPolicy, DownloadState, ErrorCode, PostQueueAction, QueueConfig,
+    ScheduleConfig, SegmentSpan, StartMode,
+};
+
+use common::{MockHttpServer, expected_sha256, fill_deterministic};
+
+fn make_engine(tmp: &TempDir) -> DownloadEngine {
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("create save dir");
+    let mut cfg = EngineConfig::new(db_path, save_dir);
+    cfg.scheduler_tick_ms = 30;
+    DownloadEngine::new(cfg).expect("create engine")
+}
+
+#[tokio::test]
+async fn fast_failing_mms_and_404_tasks_do_not_deadlock_max_concurrent_1_queue() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "serial".to_string(),
+            name: "Serial Queue".to_string(),
+            max_concurrent: 1,
+            max_retries: 0,
+            speed_limit_bps: None,
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::None,
+            post_action_grace_secs: 0,
+            running: false,
+        })
+        .expect("upsert queue");
+
+    let mut failed_ids = Vec::new();
+    // Interleave synchronous-failure `mms://` URLs and fast HTTP 404s to stress the `running` map insert/remove race.
+    for i in 0..8 {
+        let url = if i % 2 == 0 {
+            format!("mms://stream.example.invalid/live_{i}.wmv")
+        } else {
+            server.url("/status/404")
+        };
+        let mut p = AddDownloadParams::new(url);
+        p.queue_id = "serial".to_string();
+        p.start_mode = StartMode::Queue;
+        failed_ids.push(engine.add_download(p).expect("enqueue bad").id);
+    }
+
+    let good_size: u64 = 256 * 1024;
+    let good_hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, good_size);
+    let mut p_good = AddDownloadParams::new(server.url(&format!("/range/{good_size}")));
+    p_good.queue_id = "serial".to_string();
+    p_good.start_mode = StartMode::Queue;
+    p_good.filename_override = Some("survivor.bin".to_string());
+    let good_id = engine.add_download(p_good).expect("enqueue good").id;
+
+    let started = engine.start_queue("serial").await.expect("start serial");
+    assert_eq!(started.len(), 1);
+
+    engine
+        .wait_for_queue_idle("serial", Duration::from_secs(15))
+        .await
+        .expect("serial queue must not deadlock after fast-failing items");
+
+    assert_eq!(engine.active_count_in_queue("serial"), 0);
+    for fid in failed_ids {
+        let item = engine.get_download(fid).expect("get failed");
+        assert_eq!(item.state, DownloadState::Error);
+    }
+
+    let good = engine.get_download(good_id).expect("get good");
+    assert_eq!(good.state, DownloadState::Completed);
+    assert_eq!(
+        compute_sha256_file(&Path::new(&good.save_dir).join(&good.filename)).expect("sha"),
+        good_hash
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn concurrent_start_queue_promotions_never_breach_max_concurrent_or_double_spawn() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = Arc::new(make_engine(&tmp));
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "strict".to_string(),
+            name: "Strict Queue".to_string(),
+            max_concurrent: 2,
+            max_retries: 2,
+            speed_limit_bps: Some(1_200_000),
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::None,
+            post_action_grace_secs: 0,
+            running: false,
+        })
+        .expect("upsert strict");
+
+    let size: u64 = 512 * 1024;
+    let hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, size);
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let mut p = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+        p.queue_id = "strict".to_string();
+        p.start_mode = StartMode::Queue;
+        p.filename_override = Some(format!("strict_{i}.bin"));
+        ids.push(engine.add_download(p).expect("enqueue").id);
+    }
+
+    // Hammer `start_queue` concurrently across 6 tasks while the scheduler loop is also ticking.
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let eng = engine.clone();
+        handles.push(tokio::spawn(async move {
+            eng.start_queue("strict").await.expect("start_queue")
+        }));
+    }
+
+    let mut all_started = Vec::new();
+    for h in handles {
+        all_started.extend(h.await.expect("join"));
+    }
+
+    let unique_started: HashSet<_> = all_started.iter().copied().collect();
+    assert_eq!(
+        unique_started.len(),
+        all_started.len(),
+        "concurrent start_queue double-spawned an item: {all_started:?}"
+    );
+    assert!(
+        all_started.len() <= 2,
+        "concurrent start_queue exceeded max_concurrent=2: started={}",
+        all_started.len()
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let active = engine.active_count_in_queue("strict");
+        assert!(active <= 2, "active={active} exceeded max_concurrent=2");
+        if ids
+            .iter()
+            .all(|id| engine.get_download(*id).expect("get").state == DownloadState::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "queue timed out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for id in ids {
+        let item = engine.get_download(id).expect("item");
+        assert_eq!(
+            compute_sha256_file(&Path::new(&item.save_dir).join(&item.filename)).expect("sha"),
+            hash
+        );
+    }
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn resume_existing_preserves_and_resumes_existing_zingpart() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+
+    // Case 1: Pre-existing standalone `.zingpart` containing the first 256 KiB of a 1 MiB file.
+    let size: u64 = 1024 * 1024;
+    let prefix_len: u64 = 256 * 1024;
+    let seed = 0xDEAD_BEEF_1337_C0DE;
+    let expected_hash = expected_sha256(seed, size);
+
+    let final_path = save_dir.join("existing_part.bin");
+    let part_path = part_path_for(&final_path);
+    let mut prefix = vec![0u8; prefix_len as usize];
+    fill_deterministic(seed, 0, &mut prefix);
+    std::fs::write(&part_path, &prefix).expect("write existing .zingpart");
+
+    {
+        server
+            .stats
+            .recorded_range_starts
+            .lock()
+            .expect("lock")
+            .clear();
+    }
+
+    let mut params = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("existing_part.bin".to_string());
+    params.conflict_policy = ConflictPolicy::ResumeExisting;
+    params.max_connections = Some(2);
+
+    let added = engine.add_download(params).expect("add resume existing");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(
+        compute_sha256_file(&final_path).expect("sha256"),
+        expected_hash
+    );
+
+    let starts = server
+        .stats
+        .recorded_range_starts
+        .lock()
+        .expect("lock")
+        .clone();
+    assert!(!starts.is_empty(), "expected range requests for remaining bytes");
+    assert!(
+        starts.iter().all(|&s| s >= prefix_len),
+        "ResumeExisting re-downloaded bytes below preserved prefix {prefix_len}: starts={starts:?}"
+    );
+
+    // Case 2: Paused download in SQLite + new download targeting same filename with ResumeExisting.
+    let size2: u64 = 4 * 1024 * 1024;
+    let hash2 = expected_sha256(seed, size2);
+    let mut p1 = AddDownloadParams::new(server.url(&format!("/range/{size2}")));
+    p1.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p1.filename_override = Some("db_resumed.bin".to_string());
+    p1.max_connections = Some(2);
+    p1.speed_limit_bps = Some(600 * 1024);
+
+    let d1 = engine.add_download(p1).expect("add d1");
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if engine.get_download(d1.id).expect("get").downloaded_bytes >= 256 * 1024 {
+            break;
+        }
+    }
+    engine.pause(d1.id).await.expect("pause d1");
+    let paused = engine.get_download(d1.id).expect("paused d1");
+    assert!(paused.downloaded_bytes >= 256 * 1024);
+    let paused_segs = engine.get_segments(d1.id).expect("d1 segments");
+    let expected_resume_offsets: HashSet<u64> = paused_segs
+        .iter()
+        .filter(|s| s.downloaded_bytes < s.end_byte - s.start_byte)
+        .map(|s| s.start_byte + s.downloaded_bytes)
+        .collect();
+    assert!(
+        paused_segs.iter().any(|s| s.downloaded_bytes > 0),
+        "expected at least one segment with persisted progress before ResumeExisting"
+    );
+
+    {
+        server
+            .stats
+            .recorded_range_starts
+            .lock()
+            .expect("lock")
+            .clear();
+    }
+
+    let mut p2 = AddDownloadParams::new(server.url(&format!("/range/{size2}")));
+    p2.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p2.filename_override = Some("db_resumed.bin".to_string());
+    p2.conflict_policy = ConflictPolicy::ResumeExisting;
+    p2.max_connections = Some(2);
+
+    let d2 = engine.add_download(p2).expect("add d2 resume existing");
+    let done2 = engine
+        .wait_for_terminal(d2.id, Duration::from_secs(15))
+        .await
+        .expect("wait d2");
+    assert_eq!(done2.state, DownloadState::Completed);
+    assert_eq!(
+        compute_sha256_file(&save_dir.join("db_resumed.bin")).expect("sha2"),
+        hash2
+    );
+
+    let starts2 = server
+        .stats
+        .recorded_range_starts
+        .lock()
+        .expect("lock")
+        .clone();
+    assert!(
+        expected_resume_offsets.iter().all(|off| starts2.contains(off)),
+        "DB-backed ResumeExisting did not resume from persisted offsets: expected={expected_resume_offsets:?}, actual={starts2:?}"
+    );
+    // Confirm the already-downloaded segment did NOT restart from its original start_byte.
+    for seg in &paused_segs {
+        if seg.downloaded_bytes > 0 {
+            assert!(
+                !starts2.contains(&seg.start_byte),
+                "DB-backed ResumeExisting restarted segment {} from start_byte {} despite {} persisted bytes: starts={starts2:?}",
+                seg.index,
+                seg.start_byte,
+                seg.downloaded_bytes
+            );
+        }
+    }
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn concurrent_identical_filename_downloads_do_not_overwrite_each_other() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+
+    // AutoRename: 6 concurrent downloads targeting the exact same filename with distinct payload sizes.
+    let sizes: Vec<u64> = (0..6).map(|i| 128 * 1024 + (i as u64) * 8192).collect();
+    let mut ids_and_hashes = Vec::new();
+    for &sz in &sizes {
+        let mut p = AddDownloadParams::new(server.url(&format!("/range/{sz}")));
+        p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+        p.filename_override = Some("collision.bin".to_string());
+        p.conflict_policy = ConflictPolicy::AutoRename;
+        p.max_connections = Some(2);
+        let added = engine.add_download(p).expect("add collision");
+        ids_and_hashes.push((added.id, expected_sha256(0xDEAD_BEEF_1337_C0DE, sz)));
+    }
+
+    let mut final_names = HashSet::new();
+    for (id, expected_hash) in ids_and_hashes {
+        let done = engine
+            .wait_for_terminal(id, Duration::from_secs(15))
+            .await
+            .expect("wait terminal");
+        assert_eq!(done.state, DownloadState::Completed);
+        assert!(
+            final_names.insert(done.filename.clone()),
+            "duplicate final filename produced: {}",
+            done.filename
+        );
+        let path = Path::new(&done.save_dir).join(&done.filename);
+        assert!(path.exists());
+        assert_eq!(compute_sha256_file(&path).expect("sha"), expected_hash);
+    }
+    assert_eq!(final_names.len(), 6);
+
+    // Prompt: 4 concurrent downloads targeting identical filename -> exactly 1 succeeds, 3 get FileConflict.
+    let mut prompt_ids = Vec::new();
+    for _ in 0..4 {
+        let mut p = AddDownloadParams::new(server.url("/range/131072"));
+        p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+        p.filename_override = Some("prompt_race.bin".to_string());
+        p.conflict_policy = ConflictPolicy::Prompt;
+        prompt_ids.push(engine.add_download(p).expect("add prompt").id);
+    }
+
+    let mut completed = 0usize;
+    let mut conflicts = 0usize;
+    for id in prompt_ids {
+        let done = engine
+            .wait_for_terminal(id, Duration::from_secs(15))
+            .await
+            .expect("wait prompt");
+        match done.state {
+            DownloadState::Completed => completed += 1,
+            DownloadState::Error => {
+                assert_eq!(done.error.expect("err").code, ErrorCode::FileConflict);
+                conflicts += 1;
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+    }
+    assert_eq!(completed, 1, "expected exactly 1 winner under Prompt");
+    assert_eq!(conflicts, 3, "expected 3 FileConflict errors under Prompt");
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn shared_queue_speed_cap_enforces_total_cap_and_survives_clearing_item_limit() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    let queue_cfg = QueueConfig {
+        id: "throttled-q".to_string(),
+        name: "Throttled Queue".to_string(),
+        max_concurrent: 4,
+        max_retries: 2,
+        speed_limit_bps: Some(400 * 1024),
+        schedule: ScheduleConfig::default(),
+        post_action: PostQueueAction::None,
+        post_action_grace_secs: 0,
+        running: false,
+    };
+    engine.upsert_queue(queue_cfg.clone()).expect("upsert queue");
+
+    let size: u64 = 2 * 1024 * 1024;
+    let expected_hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, size);
+
+    // Start two concurrent downloads via StartMode::Now in the capped queue, initially with per-item caps.
+    let mut pa = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+    pa.queue_id = "throttled-q".to_string();
+    pa.start_mode = StartMode::Now;
+    pa.filename_override = Some("qcap_a.bin".to_string());
+    pa.speed_limit_bps = Some(1_000_000);
+
+    let mut pb = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+    pb.queue_id = "throttled-q".to_string();
+    pb.start_mode = StartMode::Now;
+    pb.filename_override = Some("qcap_b.bin".to_string());
+    pb.speed_limit_bps = Some(1_000_000);
+
+    let da = engine.add_download(pa).expect("add a");
+    let db = engine.add_download(pb).expect("add b");
+
+    // Clear per-item limits on both downloads: the shared 400 KiB/s queue cap MUST remain in effect!
+    engine
+        .set_download_speed_limit(da.id, None)
+        .expect("clear a item cap");
+    engine
+        .set_download_speed_limit(db.id, None)
+        .expect("clear b item cap");
+
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let sum_a = engine.get_download(da.id).expect("a");
+    let sum_b = engine.get_download(db.id).expect("b");
+    let combined = sum_a.downloaded_bytes + sum_b.downloaded_bytes;
+
+    // 400 KiB/s * 0.9s = 360 KiB + small initial burst (~16 KiB) + one in-flight slab (~256 KiB per worker).
+    // If the queue cap were not shared or had been wiped by clearing item limits, 2 x 2 MiB on loopback
+    // would complete (4 MiB) in <50ms!
+    assert!(
+        combined < 1_500 * 1024,
+        "shared 400 KiB/s queue cap was breached after clearing item limits: combined={combined} bytes"
+    );
+    assert_ne!(sum_a.state, DownloadState::Completed);
+    assert_ne!(sum_b.state, DownloadState::Completed);
+
+    // Update the queue cap live via `upsert_queue` to unlimited -> both should complete rapidly.
+    let mut uncapped = queue_cfg;
+    uncapped.speed_limit_bps = None;
+    let lifted_at = Instant::now();
+    engine.upsert_queue(uncapped).expect("lift queue cap live");
+
+    let done_a = engine
+        .wait_for_terminal(da.id, Duration::from_secs(10))
+        .await
+        .expect("wait a");
+    let done_b = engine
+        .wait_for_terminal(db.id, Duration::from_secs(10))
+        .await
+        .expect("wait b");
+    assert_eq!(done_a.state, DownloadState::Completed);
+    assert_eq!(done_b.state, DownloadState::Completed);
+    assert!(
+        lifted_at.elapsed() < Duration::from_secs(4),
+        "live queue cap lift took too long: {:?}",
+        lifted_at.elapsed()
+    );
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done_a.save_dir).join(&done_a.filename)).expect("sha a"),
+        expected_hash
+    );
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done_b.save_dir).join(&done_b.filename)).expect("sha b"),
+        expected_hash
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn mismatched_206_content_range_errors_instead_of_corrupting() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    let size: u64 = 1024 * 1024;
+    let mut params = AddDownloadParams::new(server.url(&format!("/bad-content-range/{size}")));
+    params.filename_override = Some("corrupt_guard.bin".to_string());
+    params.max_connections = Some(2);
+
+    let added = engine.add_download(params).expect("add bad cr");
+    let failed = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(failed.state, DownloadState::Error);
+    let err = failed.error.expect("error info");
+    assert_eq!(err.code, ErrorCode::ChecksumMismatch);
+    assert!(
+        !Path::new(&failed.save_dir).join(&failed.filename).exists(),
+        "corrupted final file must never be exposed"
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn head_accept_ranges_bytes_with_get_200_ok_falls_back_cleanly() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    let size: u64 = 1_500_000;
+    let expected_hash = expected_sha256(0x2468_ACE0_1357_9BDF, size);
+
+    let mut params = AddDownloadParams::new(server.url(&format!("/lying-range/{size}")));
+    params.max_connections = Some(4);
+
+    let added = engine.add_download(params).expect("add lying range");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert!(!done.resumable);
+    assert_eq!(done.downloaded_bytes, size);
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done.save_dir).join(&done.filename)).expect("sha"),
+        expected_hash
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn max_connections_1_pause_and_resume_resumes_from_persisted_offset() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    let size: u64 = 4 * 1024 * 1024;
+    let expected_hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, size);
+
+    let mut params = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+    params.max_connections = Some(1);
+    params.speed_limit_bps = Some(700 * 1024);
+    params.filename_override = Some("single_conn_resume.bin".to_string());
+
+    let added = engine.add_download(params).expect("add 1-conn");
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if engine
+            .get_download(added.id)
+            .expect("get")
+            .downloaded_bytes
+            >= 300 * 1024
+        {
+            break;
+        }
+    }
+
+    engine.pause(added.id).await.expect("pause");
+    let paused = engine.get_download(added.id).expect("paused");
+    assert_eq!(paused.state, DownloadState::Paused);
+    assert!(paused.downloaded_bytes >= 300 * 1024 && paused.downloaded_bytes < size);
+
+    let segs = engine.get_segments(added.id).expect("segments");
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].downloaded_bytes, paused.downloaded_bytes);
+
+    {
+        server
+            .stats
+            .recorded_range_starts
+            .lock()
+            .expect("lock")
+            .clear();
+    }
+
+    engine
+        .set_download_speed_limit(added.id, None)
+        .expect("clear limit");
+    engine.resume(added.id).expect("resume");
+
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait terminal");
+    assert_eq!(done.state, DownloadState::Completed);
+
+    let resume_starts = server
+        .stats
+        .recorded_range_starts
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(
+        resume_starts,
+        vec![paused.downloaded_bytes],
+        "1-connection resume must request Range starting at persisted offset"
+    );
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done.save_dir).join(&done.filename)).expect("sha"),
+        expected_hash
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn unknown_size_resume_does_not_fabricate_empty_completed_download() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let size: u64 = 512 * 1024;
+    let expected_hash = expected_sha256(0xFACE_B00C_1234_5678, size);
+
+    let engine = DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir.clone()))
+        .expect("engine");
+
+    // Seed a paused download record with `total_bytes = None`, `downloaded_bytes = 65536`, and an
+    // existing `.zingpart` to simulate resuming an unknown-size transfer.
+    let mut p = AddDownloadParams::new(server.url(&format!("/unknown-size/{size}")));
+    p.start_mode = StartMode::Paused;
+    p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p.filename_override = Some("unknown_len.bin".to_string());
+    let added = engine.add_download(p).expect("add paused");
+
+    let part_path = part_path_for(&save_dir.join("unknown_len.bin"));
+    std::fs::write(&part_path, vec![0xAAu8; 65_536]).expect("write stale part");
+    let db = StateDb::open_with_save_dir(&db_path, &save_dir).expect("open db");
+    let mut rec = db
+        .load_download(added.id)
+        .expect("load")
+        .expect("exists");
+    rec.summary.downloaded_bytes = 65_536;
+    rec.summary.total_bytes = None;
+    rec.part_path = part_path.to_string_lossy().into_owned();
+    db.upsert_download(&rec).expect("upsert");
+
+    engine.resume(added.id).expect("resume unknown size");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(done.downloaded_bytes, size);
+    let final_path = save_dir.join("unknown_len.bin");
+    assert_eq!(std::fs::metadata(&final_path).expect("meta").len(), size);
+    assert_eq!(
+        compute_sha256_file(&final_path).expect("sha"),
+        expected_hash
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn resuming_with_more_segments_than_max_connections_completes_every_byte_range() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let size: u64 = 3 * 1024 * 1024;
+    let seed = 0xDEAD_BEEF_1337_C0DE;
+    let expected_hash = expected_sha256(seed, size);
+
+    let engine = DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir.clone()))
+        .expect("engine");
+
+    // Create a paused download with `max_connections = 2`, but 6 incomplete persisted segments
+    // (as happens after work-stealing or lowering `max_connections` before resume).
+    let mut p = AddDownloadParams::new(server.url(&format!("/range/{size}")));
+    p.start_mode = StartMode::Paused;
+    p.max_connections = Some(2);
+    p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p.filename_override = Some("many_segs.bin".to_string());
+    let added = engine.add_download(p).expect("add paused");
+
+    let part_path = part_path_for(&save_dir.join("many_segs.bin"));
+    let seg_len = size / 6;
+    let prefilled_per_seg: u64 = 64 * 1024;
+    let mut part_bytes = vec![0u8; size as usize];
+    let mut spans = Vec::new();
+    for i in 0..6u32 {
+        let start = u64::from(i) * seg_len;
+        let end = if i == 5 { size } else { start + seg_len };
+        fill_deterministic(
+            seed,
+            start,
+            &mut part_bytes[start as usize..(start + prefilled_per_seg) as usize],
+        );
+        spans.push(SegmentSpan {
+            index: i,
+            start_byte: start,
+            end_byte: end,
+            downloaded_bytes: prefilled_per_seg,
+            active: false,
+        });
+    }
+    std::fs::write(&part_path, &part_bytes).expect("write part");
+
+    let db = StateDb::open_with_save_dir(&db_path, &save_dir).expect("open db");
+    let mut rec = db
+        .load_download(added.id)
+        .expect("load")
+        .expect("exists");
+    rec.summary.total_bytes = Some(size);
+    rec.summary.downloaded_bytes = prefilled_per_seg * 6;
+    rec.summary.resumable = true;
+    rec.summary.etag = Some(format!("\"range-{size}\""));
+    rec.part_path = part_path.to_string_lossy().into_owned();
+    db.upsert_download(&rec).expect("upsert");
+    db.checkpoint_segments(added.id, rec.summary.downloaded_bytes, &spans)
+        .expect("checkpoint 6 spans");
+
+    engine.resume(added.id).expect("resume 6 segments on 2 workers");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(20))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(done.downloaded_bytes, size);
+
+    let final_spans = engine.get_segments(added.id).expect("final spans");
+    assert!(final_spans.len() >= 6);
+    assert!(
+        final_spans
+            .iter()
+            .all(|s| s.downloaded_bytes == s.end_byte - s.start_byte),
+        "incomplete orphaned segment detected: {final_spans:?}"
+    );
+    assert_eq!(
+        compute_sha256_file(&save_dir.join("many_segs.bin")).expect("sha"),
+        expected_hash
+    );
+
+    engine.shutdown_graceful().await;
+}

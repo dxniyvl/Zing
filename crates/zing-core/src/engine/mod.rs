@@ -1,0 +1,3895 @@
+pub mod segment;
+pub mod supervisor;
+pub mod telemetry;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{Local, Utc};
+use reqwest::Client;
+use serde_json::Value;
+use tokio::sync::{Notify, broadcast, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zing_ipc::{
+    AddDownloadParams, AntivirusConfig, AppSettings, CategoryKind, CategoryRule, ConflictPolicy,
+    CookieSpec, DownloadInspectorDetail, DownloadState, DownloadSummary, ExtInterceptAction,
+    ExtInterceptParams, ExtInterceptResult, FtpMode, GrabberAsset, GrabberProject,
+    GrabberRunReport, GrabberRunState, LinkRefreshWatcherInfo, PostQueueAction, ProbeResult,
+    ProgressTick, ProxyConfig, QueueConfig, SegmentSpan, ServerEvent, SourceKind, StartMode,
+    SyncCheckOutcome, SyncFrequency, SyncTrackedUrl, TelemetryMode, ZipArchivePreview,
+    ZipEntryInfo, is_sensitive_header_name, redact_url_userinfo,
+};
+#[cfg(windows)]
+use zing_ipc::SingleInstanceGuard;
+
+use crate::categories::{match_category, resolve_category_save_dir};
+use crate::engine::supervisor::{PendingSyncCommit, SupervisorConfig, run_download_supervisor};
+use crate::engine::telemetry::{ActiveTelemetry, TelemetryController};
+use crate::error::CoreError;
+use crate::limiter::{HierarchicalLimiter, TokenBucket};
+use crate::link_refresh::{
+    DEFAULT_REFRESH_TTL_MS, RefreshCandidate, score_refresh_candidate, verify_canary_integrity,
+};
+use crate::net::auth::build_basic_header;
+use crate::net::build_http_client;
+use crate::net::probe::{
+    infer_category, percent_decode, probe_url_with_context, sanitize_windows_filename,
+};
+use crate::net::proxy::build_http_client_with_proxy;
+use crate::scheduler::{
+    PowerActionExecutor, ScheduleDecision, WindowsPowerExecutor, active_window_key,
+    disarm_one_shot, evaluate_schedule_window,
+};
+use crate::storage::db::{PersistedDownload, StateDb};
+use crate::storage::file::{free_disk_space_bytes, part_path_for};
+use crate::storage::vault::{CredentialEntry, CredentialScope, CredentialVault};
+use crate::zip_preview::{extract_zip_entry, extract_zip_entry_to_root, zip_preview};
+
+/// Configuration for initializing `DownloadEngine`.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub db_path: PathBuf,
+    pub default_save_dir: PathBuf,
+    pub default_connections: u32,
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    pub checkpoint_interval_ms: u64,
+    pub global_speed_limit_bps: Option<u64>,
+    pub default_proxy: Option<ProxyConfig>,
+    pub auto_route_categories: bool,
+    pub antivirus: AntivirusConfig,
+    pub scheduler_tick_ms: u64,
+    /// When `false` (default), post-queue power actions (Sleep/Hibernate/Shutdown/etc.) are
+    /// suppressed if 0 items completed and every item in the run ended in `Error`.
+    pub trigger_post_action_on_all_failed: bool,
+    pub power_executor: Arc<dyn PowerActionExecutor>,
+    /// Optional override for the managed media tools directory (defaults to `%LOCALAPPDATA%\Zing\bin`).
+    pub managed_tools_dir: Option<PathBuf>,
+    /// Optional override for upstream managed tool endpoints (used in deterministic tests).
+    pub tool_endpoints: Option<crate::media::ToolEndpoints>,
+}
+
+impl EngineConfig {
+    pub fn new(db_path: PathBuf, default_save_dir: PathBuf) -> Self {
+        Self {
+            db_path,
+            default_save_dir,
+            default_connections: 8,
+            max_retries: 8,
+            retry_base_delay_ms: 80,
+            checkpoint_interval_ms: 500,
+            global_speed_limit_bps: None,
+            default_proxy: None,
+            auto_route_categories: true,
+            antivirus: AntivirusConfig::default(),
+            scheduler_tick_ms: 500,
+            trigger_post_action_on_all_failed: false,
+            power_executor: WindowsPowerExecutor::arc(),
+            managed_tools_dir: None,
+            tool_endpoints: None,
+        }
+    }
+}
+
+/// Query filters and cursor pagination parameters for `download.list`.
+#[derive(Debug, Clone, Default)]
+pub struct ListDownloadsQuery {
+    pub filter_state: Option<DownloadState>,
+    pub category: Option<CategoryKind>,
+    pub queue_id: Option<String>,
+    pub search: Option<String>,
+    pub cursor: Option<Uuid>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct EphemeralSecrets {
+    url: String,
+    headers: HashMap<String, String>,
+    cookies: Vec<CookieSpec>,
+    media_selection: Option<zing_ipc::MediaSelection>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct YtDlpStatusCache {
+    probed_path: Option<PathBuf>,
+    available: bool,
+    version: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct QueueRunStats {
+    started: u32,
+    completed: u32,
+    failed: u32,
+}
+
+struct RunningTask {
+    queue_id: String,
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+    item_limiter: Arc<TokenBucket>,
+    max_connections: Arc<AtomicU32>,
+    max_connections_notify: Arc<Notify>,
+}
+
+struct RuntimeSettings {
+    default_save_dir: PathBuf,
+    default_connections: u32,
+    auto_route_categories: bool,
+    default_proxy: Option<ProxyConfig>,
+    ffmpeg_path: Option<String>,
+    ytdlp_path: Option<String>,
+    deno_path: Option<String>,
+    ytdlp_enabled: bool,
+}
+
+struct EngineInner {
+    cfg: EngineConfig,
+    runtime_settings: Mutex<RuntimeSettings>,
+    ytdlp_status: Mutex<YtDlpStatusCache>,
+    deno_status: Mutex<YtDlpStatusCache>,
+    tools_manager: Arc<crate::media::ToolsManager>,
+    client: Client,
+    /// Declared BEFORE `_instance_guard` so SQLite connections close before releasing the OS mutex.
+    db: StateDb,
+    #[cfg(windows)]
+    _instance_guard: Option<SingleInstanceGuard>,
+    global_limiter: Arc<TokenBucket>,
+    queue_limiters: Mutex<HashMap<String, Arc<TokenBucket>>>,
+    active_ytdlp_global: Arc<AtomicU32>,
+    active_ytdlp_queues: Mutex<HashMap<String, Arc<AtomicU32>>>,
+    running: Mutex<HashMap<Uuid, RunningTask>>,
+    promote_lock: tokio::sync::Mutex<()>,
+    active_telemetry: Arc<Mutex<HashMap<Uuid, Arc<ActiveTelemetry>>>>,
+    queued_count: Arc<AtomicU32>,
+    telemetry_ctrl: Arc<TelemetryController>,
+    events_tx: broadcast::Sender<ServerEvent>,
+    antivirus: Mutex<AntivirusConfig>,
+    scheduler_wake: Arc<Notify>,
+    queue_run_stats: Mutex<HashMap<String, QueueRunStats>>,
+    suppressed_schedule_windows: Mutex<HashMap<String, String>>,
+    post_action_seq: AtomicU64,
+    post_action_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    /// RAM-only headers & cookies for `ephemeral_session == true` downloads (never persisted to SQLite).
+    ephemeral_secrets: Mutex<HashMap<Uuid, EphemeralSecrets>>,
+    /// Armed expired-link refresh watchers (`download_id -> watcher`).
+    refresh_watchers: Mutex<HashMap<Uuid, LinkRefreshWatcherInfo>>,
+    /// Active Site Grabber crawl cancellation tokens (`project_id -> (run_id, token)`).
+    running_grabbers: Mutex<HashMap<String, (Uuid, CancellationToken)>>,
+    /// Active periodic sync item checks (`sync_id`) to prevent concurrent overwrite races.
+    running_syncs: Mutex<std::collections::HashSet<String>>,
+    /// Pending validator commits (`download_id -> PendingSyncCommit`) committed only once the sync download completes.
+    pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
+    shutdown: CancellationToken,
+}
+
+/// Core headless download engine owning HTTP/FTP pool, SQLite WAL state, queues/scheduler,
+/// categories, antivirus scanner, limiters, and telemetry.
+pub struct DownloadEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl DownloadEngine {
+    /// Creates a new `DownloadEngine`, opens SQLite WAL, recovers interrupted rows, and spawns
+    /// background telemetry & queue scheduler loops.
+    pub fn new(cfg: EngineConfig) -> Result<Self, CoreError> {
+        #[cfg(windows)]
+        {
+            Self::new_internal(cfg, None)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new_internal(cfg)
+        }
+    }
+
+    /// Creates a `DownloadEngine` bound to an acquired `SingleInstanceGuard`, guaranteeing the
+    /// SQLite database is closed before the OS single-instance mutex is released on drop.
+    #[cfg(windows)]
+    pub fn new_with_guard(
+        cfg: EngineConfig,
+        guard: SingleInstanceGuard,
+    ) -> Result<Self, CoreError> {
+        Self::new_internal(cfg, Some(guard))
+    }
+
+    fn new_internal(
+        cfg: EngineConfig,
+        #[cfg(windows)] instance_guard: Option<SingleInstanceGuard>,
+    ) -> Result<Self, CoreError> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(CoreError::Internal(
+                "DownloadEngine::new must be called within an active Tokio runtime context"
+                    .to_string(),
+            ));
+        }
+
+        let client = build_http_client()?;
+        let db = StateDb::open_with_save_dir(&cfg.db_path, &cfg.default_save_dir)?;
+        db.recover_interrupted_on_startup()?;
+        let initial_queued = db.count_queued_downloads().unwrap_or(0);
+        let persisted_settings = db.load_settings().ok().flatten();
+
+        let effective_global_limit = cfg
+            .global_speed_limit_bps
+            .or_else(|| persisted_settings.as_ref().and_then(|s| s.global_speed_limit_bps));
+        let global_limiter = Arc::new(TokenBucket::new(effective_global_limit));
+        let mut initial_queue_limiters = HashMap::new();
+        if let Ok(queues) = db.list_queues() {
+            for q in queues {
+                initial_queue_limiters
+                    .insert(q.id, Arc::new(TokenBucket::new(q.speed_limit_bps)));
+            }
+        }
+        let active_telemetry = Arc::new(Mutex::new(HashMap::new()));
+        let queued_count = Arc::new(AtomicU32::new(initial_queued));
+        let shutdown = CancellationToken::new();
+        let telemetry_ctrl = TelemetryController::spawn(
+            active_telemetry.clone(),
+            queued_count.clone(),
+            shutdown.clone(),
+        );
+        let (events_tx, _) = broadcast::channel(512);
+        let av = if cfg.antivirus != AntivirusConfig::default() {
+            cfg.antivirus.clone()
+        } else {
+            persisted_settings
+                .as_ref()
+                .map(|s| s.antivirus.clone())
+                .unwrap_or_else(|| cfg.antivirus.clone())
+        };
+        let runtime_settings = match persisted_settings.as_ref() {
+            Some(saved) => RuntimeSettings {
+                default_save_dir: if saved.default_save_dir.is_empty() {
+                    cfg.default_save_dir.clone()
+                } else {
+                    PathBuf::from(&saved.default_save_dir)
+                },
+                default_connections: saved.default_connections.clamp(1, 32),
+                auto_route_categories: saved.auto_route_categories,
+                default_proxy: cfg
+                    .default_proxy
+                    .clone()
+                    .or_else(|| saved.default_proxy.clone()),
+                ffmpeg_path: saved.ffmpeg_path.clone(),
+                ytdlp_path: saved.ytdlp_path.clone(),
+                deno_path: saved.deno_path.clone(),
+                ytdlp_enabled: saved.ytdlp_enabled,
+            },
+            None => RuntimeSettings {
+                default_save_dir: cfg.default_save_dir.clone(),
+                default_connections: cfg.default_connections.clamp(1, 32),
+                auto_route_categories: cfg.auto_route_categories,
+                default_proxy: cfg.default_proxy.clone(),
+                ffmpeg_path: None,
+                ytdlp_path: None,
+                deno_path: None,
+                ytdlp_enabled: true,
+            },
+        };
+        let managed_tools_dir = cfg
+            .managed_tools_dir
+            .clone()
+            .unwrap_or_else(crate::media::default_managed_tools_dir);
+        let tool_endpoints = cfg.tool_endpoints.clone().unwrap_or_default();
+        let tools_manager = Arc::new(crate::media::ToolsManager::new(
+            managed_tools_dir.clone(),
+            tool_endpoints,
+        ));
+        let initial_ytdlp_bin = crate::media::resolve_ytdlp_binary_in(
+            runtime_settings.ytdlp_path.as_deref(),
+            Some(&managed_tools_dir),
+        )
+        .map(|(p, _)| p);
+        let initial_deno_bin = crate::media::resolve_deno_binary_in(
+            runtime_settings.deno_path.as_deref(),
+            Some(&managed_tools_dir),
+        )
+        .map(|(p, _)| p);
+
+        let inner = Arc::new(EngineInner {
+            cfg,
+            runtime_settings: Mutex::new(runtime_settings),
+            ytdlp_status: Mutex::new(YtDlpStatusCache::default()),
+            deno_status: Mutex::new(YtDlpStatusCache::default()),
+            tools_manager,
+            client,
+            db,
+            #[cfg(windows)]
+            _instance_guard: instance_guard,
+            global_limiter,
+            queue_limiters: Mutex::new(initial_queue_limiters),
+            active_ytdlp_global: Arc::new(AtomicU32::new(0)),
+            active_ytdlp_queues: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            promote_lock: tokio::sync::Mutex::new(()),
+            active_telemetry,
+            queued_count,
+            telemetry_ctrl,
+            events_tx,
+            antivirus: Mutex::new(av),
+            scheduler_wake: Arc::new(Notify::new()),
+            queue_run_stats: Mutex::new(HashMap::new()),
+            suppressed_schedule_windows: Mutex::new(HashMap::new()),
+            post_action_seq: AtomicU64::new(0),
+            post_action_cancels: Mutex::new(HashMap::new()),
+            ephemeral_secrets: Mutex::new(HashMap::new()),
+            refresh_watchers: Mutex::new(HashMap::new()),
+            running_grabbers: Mutex::new(HashMap::new()),
+            running_syncs: Mutex::new(std::collections::HashSet::new()),
+            pending_sync_commits: Arc::new(Mutex::new(HashMap::new())),
+            shutdown,
+        });
+
+        // Probe `yt-dlp --version` and `deno --version` asynchronously inside Windows Job Objects
+        // with timeout instead of blocking GUI / engine startup synchronously.
+        if let Some(bin_path) = initial_ytdlp_bin {
+            let probe_inner = inner.clone();
+            tokio::spawn(async move {
+                let (avail, ver) = match crate::media::verify_ytdlp_binary(&bin_path).await {
+                    Ok(v) => (true, Some(v)),
+                    Err(_) => (false, None),
+                };
+                if let Ok(mut g) = probe_inner.ytdlp_status.lock()
+                    && g.probed_path.is_none()
+                {
+                    *g = YtDlpStatusCache {
+                        probed_path: Some(bin_path),
+                        available: avail,
+                        version: ver,
+                    };
+                }
+            });
+        }
+        if let Some(bin_path) = initial_deno_bin {
+            let probe_inner = inner.clone();
+            tokio::spawn(async move {
+                let (avail, ver) = match crate::media::verify_deno_binary(&bin_path).await {
+                    Ok(v) => (true, Some(v)),
+                    Err(_) => (false, None),
+                };
+                if let Ok(mut g) = probe_inner.deno_status.lock()
+                    && g.probed_path.is_none()
+                {
+                    *g = YtDlpStatusCache {
+                        probed_path: Some(bin_path),
+                        available: avail,
+                        version: ver,
+                    };
+                }
+            });
+        }
+
+        let sched_inner = inner.clone();
+        tokio::spawn(async move {
+            run_scheduler_loop(sched_inner).await;
+        });
+
+        Ok(Self { inner })
+    }
+
+    /// Returns whether `ffmpeg` is currently resolved via custom path, managed dir, or `PATH`.
+    pub fn ffmpeg_available(&self) -> bool {
+        crate::media::resolve_ffmpeg_binary_in(
+            self.inner.ffmpeg_path().as_deref(),
+            Some(self.inner.tools_manager.managed_dir()),
+        )
+        .is_some()
+    }
+
+    /// Returns cached `(ytdlp_available, ytdlp_version)` without blocking the calling thread.
+    pub fn ytdlp_status(&self) -> (bool, Option<String>) {
+        let Some((bin_path, _)) = crate::media::resolve_ytdlp_binary_in(
+            self.inner.ytdlp_path().as_deref(),
+            Some(self.inner.tools_manager.managed_dir()),
+        ) else {
+            return (false, None);
+        };
+        if let Ok(g) = self.inner.ytdlp_status.lock()
+            && g.probed_path.as_deref() == Some(bin_path.as_path())
+        {
+            return (g.available, g.version.clone());
+        }
+        (true, None)
+    }
+
+    /// Asynchronously verifies `(ytdlp_available, ytdlp_version)` inside a Job Object with
+    /// timeout, caching both successes and failures per binary path so `system.ping` never
+    /// blocks Tokio workers or repeatedly spawns broken binaries.
+    pub async fn ytdlp_status_async(&self) -> (bool, Option<String>) {
+        let Some((bin_path, _)) = crate::media::resolve_ytdlp_binary_in(
+            self.inner.ytdlp_path().as_deref(),
+            Some(self.inner.tools_manager.managed_dir()),
+        ) else {
+            if let Ok(mut g) = self.inner.ytdlp_status.lock() {
+                *g = YtDlpStatusCache::default();
+            }
+            return (false, None);
+        };
+        if let Ok(g) = self.inner.ytdlp_status.lock()
+            && g.probed_path.as_deref() == Some(bin_path.as_path())
+        {
+            return (g.available, g.version.clone());
+        }
+        let (avail, ver) = match crate::media::verify_ytdlp_binary(&bin_path).await {
+            Ok(v) => (true, Some(v)),
+            Err(_) => (false, None),
+        };
+        if let Ok(mut g) = self.inner.ytdlp_status.lock() {
+            *g = YtDlpStatusCache {
+                probed_path: Some(bin_path),
+                available: avail,
+                version: ver.clone(),
+            };
+        }
+        (avail, ver)
+    }
+
+    /// Asynchronously verifies `(deno_available, deno_version)` inside a Job Object with timeout.
+    pub async fn deno_status_async(&self) -> (bool, Option<String>) {
+        let Some((bin_path, _)) = crate::media::resolve_deno_binary_in(
+            self.inner.deno_path().as_deref(),
+            Some(self.inner.tools_manager.managed_dir()),
+        ) else {
+            if let Ok(mut g) = self.inner.deno_status.lock() {
+                *g = YtDlpStatusCache::default();
+            }
+            return (false, None);
+        };
+        if let Ok(g) = self.inner.deno_status.lock()
+            && g.probed_path.as_deref() == Some(bin_path.as_path())
+        {
+            return (g.available, g.version.clone());
+        }
+        let (avail, ver) = match crate::media::verify_deno_binary(&bin_path).await {
+            Ok(v) => (true, Some(v)),
+            Err(_) => (false, None),
+        };
+        if let Ok(mut g) = self.inner.deno_status.lock() {
+            *g = YtDlpStatusCache {
+                probed_path: Some(bin_path),
+                available: avail,
+                version: ver.clone(),
+            };
+        }
+        (avail, ver)
+    }
+
+    /// Returns resolved status, source (`custom | managed | path | missing`), path, version,
+    /// and optional upstream up-to-date status for `yt-dlp`, `ffmpeg`, and `deno` (`tools.status`).
+    pub async fn tools_status_async(&self, check_updates: bool) -> zing_ipc::MediaToolsStatus {
+        let proxy = self.inner.default_proxy();
+        self.inner
+            .tools_manager
+            .status(
+                self.inner.ytdlp_path().as_deref(),
+                self.inner.ffmpeg_path().as_deref(),
+                self.inner.deno_path().as_deref(),
+                check_updates,
+                &self.inner.client,
+                proxy.as_ref(),
+            )
+            .await
+    }
+
+    /// Installs or updates the specified managed media tools into `%LOCALAPPDATA%\Zing\bin\`,
+    /// emitting live `evt.tools_install_progress` events and refreshing tool caches.
+    pub async fn install_tools_async(
+        &self,
+        tools: &[zing_ipc::MediaToolKind],
+    ) -> Result<zing_ipc::MediaToolsStatus, CoreError> {
+        let proxy = self.inner.default_proxy();
+        let inner_ref = self.inner.clone();
+        self.inner
+            .tools_manager
+            .install_tools(
+                tools,
+                &self.inner.client,
+                proxy.as_ref(),
+                &self.inner.events_tx,
+                &self.inner.shutdown,
+                move || inner_ref.has_active_media_task(),
+            )
+            .await?;
+
+        // Invalidate cached probes so `system.ping` and `tools.status` immediately reflect newly
+        // installed or updated managed binaries.
+        if let Ok(mut g) = self.inner.ytdlp_status.lock() {
+            *g = YtDlpStatusCache::default();
+        }
+        if let Ok(mut g) = self.inner.deno_status.lock() {
+            *g = YtDlpStatusCache::default();
+        }
+        Ok(self.tools_status_async(false).await)
+    }
+
+    /// Cancels any currently running managed tool installation (`tools.cancel`).
+    pub fn cancel_tools_install(&self) -> bool {
+        self.inner.tools_manager.cancel_install()
+    }
+
+    /// Returns whether `yt-dlp` extraction is enabled in Settings.
+    pub fn ytdlp_enabled(&self) -> bool {
+        self.inner.ytdlp_enabled()
+    }
+
+    /// Probes an HLS (`.m3u8`), DASH (`.mpd`), or `yt-dlp` extractor page URL into `MediaManifestSummary`.
+    pub async fn probe_media_manifest_async(
+        &self,
+        manifest_url: &str,
+        stream_hint: Option<zing_ipc::MediaStreamKind>,
+        title_hint: Option<&str>,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<zing_ipc::MediaManifestSummary, CoreError> {
+        self.probe_media_manifest_with_privacy_async(
+            manifest_url,
+            stream_hint,
+            title_hint,
+            headers,
+            cookies,
+            proxy,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_media_manifest_with_privacy_async(
+        &self,
+        manifest_url: &str,
+        stream_hint: Option<zing_ipc::MediaStreamKind>,
+        title_hint: Option<&str>,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        proxy: Option<&ProxyConfig>,
+        ephemeral_session: bool,
+    ) -> Result<zing_ipc::MediaManifestSummary, CoreError> {
+        let eff_proxy = proxy.cloned().or_else(|| self.inner.default_proxy());
+        let use_ytdlp = matches!(stream_hint, Some(zing_ipc::MediaStreamKind::Extractor))
+            || (stream_hint.is_none()
+                && self.inner.ytdlp_enabled()
+                && crate::media::is_ytdlp_extractor_url(manifest_url));
+
+        if use_ytdlp {
+            if !self.inner.ytdlp_enabled() {
+                return Err(CoreError::Media(
+                    "yt-dlp extractor is disabled in Settings -> General.".to_string(),
+                ));
+            }
+            let managed_dir = self.inner.tools_manager.managed_dir();
+            let (ytdlp_bin, _) = crate::media::resolve_ytdlp_binary_in(
+                self.inner.ytdlp_path().as_deref(),
+                Some(managed_dir),
+            )
+            .ok_or_else(|| {
+                CoreError::Media(
+                    "yt-dlp executable not found. Install media tools in Settings -> General or configure its path."
+                        .to_string(),
+                )
+            })?;
+            let cookie_dir = crate::media::private_cookie_temp_dir();
+            let deno_cfg = self.inner.deno_path();
+            return crate::media::extract_ytdlp_manifest(
+                &ytdlp_bin,
+                manifest_url,
+                title_hint,
+                eff_proxy.as_ref(),
+                headers,
+                cookies,
+                &cookie_dir,
+                ephemeral_session,
+                deno_cfg.as_deref(),
+                Some(managed_dir),
+            )
+            .await;
+        }
+
+        let client = match eff_proxy {
+            Some(ref p) => build_http_client_with_proxy(Some(p))?,
+            None => self.inner.client.clone(),
+        };
+        let vault = self.inner.db.vault()?;
+        crate::media::probe_media_manifest(
+            &client,
+            manifest_url,
+            stream_hint,
+            title_hint,
+            eff_proxy.as_ref(),
+            headers,
+            cookies,
+            &vault,
+        )
+        .await
+    }
+
+    /// Probes a playlist/channel URL using `yt-dlp --flat-playlist --dump-single-json`.
+    pub async fn probe_media_playlist_async(
+        &self,
+        playlist_url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<zing_ipc::MediaPlaylistSummary, CoreError> {
+        if !self.inner.ytdlp_enabled() {
+            return Err(CoreError::Media(
+                "yt-dlp extractor is disabled in Settings -> General.".to_string(),
+            ));
+        }
+        let managed_dir = self.inner.tools_manager.managed_dir();
+        let (ytdlp_bin, _) = crate::media::resolve_ytdlp_binary_in(
+            self.inner.ytdlp_path().as_deref(),
+            Some(managed_dir),
+        )
+        .ok_or_else(|| {
+            CoreError::Media(
+                "yt-dlp executable not found. Install media tools in Settings -> General or configure its path."
+                    .to_string(),
+            )
+        })?;
+        let eff_proxy = proxy.cloned().or_else(|| self.inner.default_proxy());
+        let cookie_dir = crate::media::private_cookie_temp_dir();
+        let deno_cfg = self.inner.deno_path();
+        crate::media::extract_ytdlp_playlist(
+            &ytdlp_bin,
+            playlist_url,
+            eff_proxy.as_ref(),
+            headers,
+            cookies,
+            &cookie_dir,
+            false,
+            deno_cfg.as_deref(),
+            Some(managed_dir),
+        )
+        .await
+    }
+
+    /// Handles `ext.report_media_stream` from `@zing/extension`, parsing the manifest and
+    /// broadcasting `evt.media_detected` (suppressed when `ephemeral_session == true` so
+    /// Incognito URLs/titles are never leaked over the global desktop event bus).
+    pub async fn report_media_stream_async(
+        &self,
+        params: zing_ipc::ExtReportMediaStreamParams,
+    ) -> Result<zing_ipc::MediaManifestSummary, CoreError> {
+        let summary = self
+            .probe_media_manifest_with_privacy_async(
+                &params.manifest_url,
+                Some(params.stream_type),
+                params.page_title.as_deref(),
+                &params.headers,
+                &params.cookies,
+                None,
+                params.ephemeral_session,
+            )
+            .await?;
+        if !params.ephemeral_session {
+            let _ = self.inner.events_tx.send(ServerEvent::MediaDetected {
+                tab_id: params.tab_id,
+                summary: summary.clone(),
+            });
+        }
+        Ok(summary)
+    }
+
+    /// Performs a non-committal probe (`download.probe`) returning metadata, free disk space,
+    /// and optional duplicate match against persisted downloads.
+    pub async fn probe_download(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        proxy: Option<&ProxyConfig>,
+        ftp_mode: FtpMode,
+    ) -> Result<ProbeResult, CoreError> {
+        let rt_proxy = self.inner.default_proxy();
+        let eff_proxy = proxy.or(rt_proxy.as_ref());
+        let client = match eff_proxy {
+            Some(p) => build_http_client_with_proxy(Some(p))?,
+            None => self.inner.client.clone(),
+        };
+        let vault = self.inner.db.vault()?;
+        let mut res = probe_url_with_context(
+            &client,
+            url,
+            headers,
+            cookies,
+            ftp_mode,
+            eff_proxy,
+            Some(&vault),
+        )
+        .await?;
+
+        let save_dir = self.inner.default_save_dir();
+        let free_bytes =
+            tokio::task::spawn_blocking(move || free_disk_space_bytes(&save_dir))
+                .await
+                .ok()
+                .flatten();
+        res.disk_free_bytes = free_bytes;
+        res.duplicate_of_id = self
+            .inner
+            .db
+            .find_duplicate_by_url_async(res.final_url.clone())
+            .await
+            .ok()
+            .flatten();
+        Ok(res)
+    }
+
+    /// Adds a new download and starts it immediately when `start_mode == Now`.
+    pub fn add_download(&self, params: AddDownloadParams) -> Result<DownloadSummary, CoreError> {
+        let categories = self.inner.db.list_categories().unwrap_or_default();
+        let start_mode = params.start_mode;
+        let (rec, vault_entry, ephemeral) = self.inner.prepare_download_record(params, &categories);
+
+        if let Some(entry) = vault_entry {
+            let vault = self.inner.db.vault()?;
+            vault.save(&entry)?;
+        }
+
+        self.inner.db.upsert_download(&rec)?;
+
+        if let Some(secrets) = ephemeral
+            && let Ok(mut guard) = self.inner.ephemeral_secrets.lock()
+        {
+            guard.insert(rec.summary.id, secrets);
+        }
+
+        let summary = rec.summary.clone();
+        let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
+            item: summary.clone(),
+        });
+
+        if start_mode == StartMode::Now {
+            self.inner.spawn_supervisor(rec, false, None)?;
+        } else if start_mode == StartMode::Queue {
+            self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
+            self.inner.scheduler_wake.notify_one();
+        }
+
+        Ok(summary)
+    }
+
+    /// Async counterpart of `add_download` avoiding any blocking SQLite calls on Tokio workers.
+    pub async fn add_download_async(
+        &self,
+        params: AddDownloadParams,
+    ) -> Result<DownloadSummary, CoreError> {
+        let categories = self
+            .inner
+            .db
+            .list_categories_async()
+            .await
+            .unwrap_or_default();
+        let start_mode = params.start_mode;
+        let (rec, vault_entry, ephemeral) = self.inner.prepare_download_record(params, &categories);
+
+        if let Some(entry) = vault_entry {
+            let vault = self.inner.db.vault()?;
+            vault.save_async(entry).await?;
+        }
+
+        self.inner.db.upsert_download_async(rec.clone()).await?;
+
+        if let Some(secrets) = ephemeral
+            && let Ok(mut guard) = self.inner.ephemeral_secrets.lock()
+        {
+            guard.insert(rec.summary.id, secrets);
+        }
+
+        let summary = rec.summary.clone();
+        let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
+            item: summary.clone(),
+        });
+
+        if start_mode == StartMode::Now {
+            self.inner.spawn_supervisor_async(rec, false, None).await?;
+        } else if start_mode == StartMode::Queue {
+            self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
+            self.inner.scheduler_wake.notify_one();
+        }
+
+        Ok(summary)
+    }
+
+    /// Adds a batch of downloads atomically inside a single SQLite transaction.
+    pub fn add_batch(
+        &self,
+        items: Vec<AddDownloadParams>,
+    ) -> Result<Vec<DownloadSummary>, CoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let categories = self.inner.db.list_categories().unwrap_or_default();
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut recs = Vec::with_capacity(items.len());
+        let mut vault_entries = Vec::new();
+
+        for item in items {
+            let start_mode = item.start_mode;
+            let (rec, vault_entry, ephemeral) =
+                self.inner.prepare_download_record(item, &categories);
+            if let Some(entry) = vault_entry {
+                vault_entries.push(entry);
+            }
+            recs.push(rec.clone());
+            prepared.push((rec, start_mode, ephemeral));
+        }
+
+        if !vault_entries.is_empty() {
+            let vault = self.inner.db.vault()?;
+            for entry in vault_entries {
+                vault.save(&entry)?;
+            }
+        }
+
+        // Single atomic SQLite transaction for the entire batch!
+        self.inner.db.upsert_downloads_batch(&recs)?;
+
+        let mut added = Vec::with_capacity(prepared.len());
+        let mut any_queued = false;
+        for (rec, start_mode, ephemeral) in prepared {
+            if let Some(secrets) = ephemeral
+                && let Ok(mut guard) = self.inner.ephemeral_secrets.lock()
+            {
+                guard.insert(rec.summary.id, secrets);
+            }
+            let summary = rec.summary.clone();
+            let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
+                item: summary.clone(),
+            });
+            if start_mode == StartMode::Now {
+                self.inner.spawn_supervisor(rec, false, None)?;
+            } else if start_mode == StartMode::Queue {
+                self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
+                any_queued = true;
+            }
+            added.push(summary);
+        }
+        if any_queued {
+            self.inner.scheduler_wake.notify_one();
+        }
+
+        Ok(added)
+    }
+
+    /// Async counterpart of `add_batch` inserting all items in a single SQLite transaction.
+    pub async fn add_batch_async(
+        &self,
+        items: Vec<AddDownloadParams>,
+    ) -> Result<Vec<DownloadSummary>, CoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let categories = self
+            .inner
+            .db
+            .list_categories_async()
+            .await
+            .unwrap_or_default();
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut recs = Vec::with_capacity(items.len());
+        let mut vault_entries = Vec::new();
+
+        for item in items {
+            let start_mode = item.start_mode;
+            let (rec, vault_entry, ephemeral) =
+                self.inner.prepare_download_record(item, &categories);
+            if let Some(entry) = vault_entry {
+                vault_entries.push(entry);
+            }
+            recs.push(rec.clone());
+            prepared.push((rec, start_mode, ephemeral));
+        }
+
+        if !vault_entries.is_empty() {
+            let vault = self.inner.db.vault()?;
+            for entry in vault_entries {
+                vault.save_async(entry).await?;
+            }
+        }
+
+        self.inner.db.upsert_downloads_batch_async(recs).await?;
+
+        let mut added = Vec::with_capacity(prepared.len());
+        let mut any_queued = false;
+        for (rec, start_mode, ephemeral) in prepared {
+            if let Some(secrets) = ephemeral
+                && let Ok(mut guard) = self.inner.ephemeral_secrets.lock()
+            {
+                guard.insert(rec.summary.id, secrets);
+            }
+            let summary = rec.summary.clone();
+            let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
+                item: summary.clone(),
+            });
+            if start_mode == StartMode::Now {
+                self.inner.spawn_supervisor_async(rec, false, None).await?;
+            } else if start_mode == StartMode::Queue {
+                self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
+                any_queued = true;
+            }
+            added.push(summary);
+        }
+        if any_queued {
+            self.inner.scheduler_wake.notify_one();
+        }
+
+        Ok(added)
+    }
+
+    /// Pauses an active download cleanly, flushing disk buffers and SQLite segment offsets.
+    pub async fn pause(&self, id: Uuid) -> Result<(), CoreError> {
+        let task = {
+            let mut guard = self
+                .inner
+                .running
+                .lock()
+                .map_err(|_| CoreError::Internal("running map poisoned".to_string()))?;
+            guard.remove(&id)
+        };
+
+        if let Some(t) = task {
+            t.cancel.cancel();
+            let _ = t.handle.await;
+            self.inner.scheduler_wake.notify_one();
+            return Ok(());
+        }
+
+        let Some(rec) = self.inner.db.load_download_async(id).await? else {
+            return Err(CoreError::NotFound(id));
+        };
+        if rec.summary.state == DownloadState::Queued {
+            self.inner.decrement_queued();
+            self.inner
+                .db
+                .update_download_state_async(id, DownloadState::Paused, None, None)
+                .await?;
+            let mut updated = rec.summary;
+            updated.state = DownloadState::Paused;
+            let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
+                id,
+                prev_state: DownloadState::Queued,
+                item: updated,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resumes a `Paused`, `Queued`, or `Error` download from persisted byte offsets immediately.
+    pub fn resume(&self, id: Uuid) -> Result<(), CoreError> {
+        if self
+            .inner
+            .running
+            .lock()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        let mut rec = self
+            .inner
+            .db
+            .load_download(id)?
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.attach_ephemeral_secrets(&mut rec);
+        if rec.summary.state == DownloadState::Completed {
+            return Err(CoreError::InvalidStateTransition {
+                from: DownloadState::Completed,
+                to: DownloadState::Downloading,
+            });
+        }
+        if rec.summary.state == DownloadState::Queued {
+            self.inner.decrement_queued();
+        }
+
+        let media_scratch_exists = matches!(
+            rec.summary.source_kind,
+            SourceKind::YtDlp | SourceKind::Hls | SourceKind::Dash
+        ) && !rec.summary.save_dir.is_empty()
+            && crate::storage::file::to_windows_extended_path(
+                &PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id)),
+            )
+            .exists();
+        let is_resume = (rec.summary.downloaded_bytes > 0 || media_scratch_exists)
+            && !rec.part_path.is_empty()
+            && crate::storage::file::to_windows_extended_path(Path::new(&rec.part_path)).exists();
+        self.inner.spawn_supervisor(rec, is_resume, None)
+    }
+
+    /// Async resume supporting `force == true` (start immediately bypassing queue cap)
+    /// and `force == false` (enqueue cleanly respecting queue concurrency).
+    pub async fn resume_async(&self, id: Uuid, force: bool) -> Result<(), CoreError> {
+        if self
+            .inner
+            .running
+            .lock()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        let mut rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.attach_ephemeral_secrets(&mut rec);
+        if rec.summary.state == DownloadState::Completed {
+            return Err(CoreError::InvalidStateTransition {
+                from: DownloadState::Completed,
+                to: DownloadState::Downloading,
+            });
+        }
+
+        if !force {
+            if rec.summary.state != DownloadState::Queued {
+                let prev = rec.summary.state;
+                self.inner
+                    .db
+                    .update_download_state_async(id, DownloadState::Queued, None, None)
+                    .await?;
+                self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
+                rec.summary.state = DownloadState::Queued;
+                rec.summary.error = None;
+                let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
+                    id,
+                    prev_state: prev,
+                    item: rec.summary,
+                });
+                self.inner.scheduler_wake.notify_one();
+            }
+            return Ok(());
+        }
+
+        if rec.summary.state == DownloadState::Queued {
+            self.inner.decrement_queued();
+        }
+
+        let part_exists = if rec.part_path.is_empty() {
+            false
+        } else {
+            tokio::fs::try_exists(crate::storage::file::to_windows_extended_path(Path::new(
+                &rec.part_path,
+            )))
+            .await
+            .unwrap_or(false)
+        };
+        let media_scratch_exists = matches!(
+            rec.summary.source_kind,
+            SourceKind::YtDlp | SourceKind::Hls | SourceKind::Dash
+        ) && !rec.summary.save_dir.is_empty()
+            && tokio::fs::try_exists(crate::storage::file::to_windows_extended_path(
+                &PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id)),
+            ))
+            .await
+            .unwrap_or(false);
+        let is_resume = (rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists;
+        self.inner
+            .spawn_supervisor_async(rec, is_resume, None)
+            .await
+    }
+
+    /// Retries a download currently in `Error` (or `Paused`) state.
+    pub fn retry(&self, id: Uuid) -> Result<(), CoreError> {
+        self.resume(id)
+    }
+
+    /// Async retry for `download.retry` RPC.
+    pub async fn retry_async(&self, id: Uuid) -> Result<(), CoreError> {
+        self.resume_async(id, true).await
+    }
+
+    /// Pauses every currently active download cleanly.
+    pub async fn pause_all_async(&self) -> Result<Vec<Uuid>, CoreError> {
+        let active_ids: Vec<Uuid> = self
+            .inner
+            .running
+            .lock()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default();
+        for id in &active_ids {
+            let _ = self.pause(*id).await;
+        }
+        Ok(active_ids)
+    }
+
+    /// Resumes all paused or errored downloads (up to queue or force-start semantics).
+    pub async fn resume_all_async(&self) -> Result<Vec<Uuid>, CoreError> {
+        let all = self.inner.db.load_all_downloads_async().await?;
+        let mut resumed = Vec::new();
+        for rec in all {
+            if matches!(
+                rec.summary.state,
+                DownloadState::Paused | DownloadState::Error | DownloadState::Queued
+            ) && self.resume_async(rec.summary.id, true).await.is_ok()
+            {
+                resumed.push(rec.summary.id);
+            }
+        }
+        Ok(resumed)
+    }
+
+    /// Reassigns a download to a different named queue and notifies subscribers.
+    pub async fn move_download_to_queue_async(
+        &self,
+        id: Uuid,
+        queue_id: &str,
+    ) -> Result<DownloadSummary, CoreError> {
+        if self.inner.db.get_queue_async(queue_id).await?.is_none() {
+            return Err(CoreError::InvalidUrl(format!("unknown queue '{queue_id}'")));
+        }
+        self.inner
+            .db
+            .update_download_queue_async(id, queue_id.to_string())
+            .await?;
+        let mut summary = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .map(|r| r.summary)
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.overlay_live_telemetry(&mut summary);
+        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
+            id,
+            prev_state: summary.state,
+            item: summary.clone(),
+        });
+        self.inner.scheduler_wake.notify_one();
+        Ok(summary)
+    }
+
+    /// Arms an expired-link refresh watcher (10-minute TTL) for `id`, persists
+    /// `link_refresh_armed = true`, and emits `ServerEvent::StateChanged`.
+    pub async fn arm_link_refresh_async(
+        &self,
+        id: Uuid,
+    ) -> Result<LinkRefreshWatcherInfo, CoreError> {
+        let mut rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let watcher = LinkRefreshWatcherInfo {
+            download_id: id,
+            source_page_url: rec.summary.source_page_url.clone(),
+            filename: rec.summary.filename.clone(),
+            total_bytes: rec.summary.total_bytes,
+            etag: rec.summary.etag.clone(),
+            armed_at_ms: now_ms,
+            expires_at_ms: now_ms + DEFAULT_REFRESH_TTL_MS,
+        };
+
+        self.inner
+            .db
+            .update_download_url_async(id, None, true)
+            .await?;
+
+        if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
+            guard.insert(id, watcher.clone());
+        }
+
+        rec.summary.link_refresh_armed = true;
+        self.inner.overlay_live_telemetry(&mut rec.summary);
+        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
+            id,
+            prev_state: rec.summary.state,
+            item: rec.summary,
+        });
+        Ok(watcher)
+    }
+
+    /// Returns all currently active (non-expired) expired-link refresh watchers.
+    pub fn list_refresh_watchers(&self) -> Vec<LinkRefreshWatcherInfo> {
+        let now_ms = Utc::now().timestamp_millis();
+        if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
+            guard.retain(|_, w| w.expires_at_ms > now_ms);
+            return guard.values().cloned().collect();
+        }
+        Vec::new()
+    }
+
+    /// Updates a download's URL (or arms link refresh when `new_url` is `None`) and optionally resumes.
+    pub async fn refresh_download_address_async(
+        &self,
+        id: Uuid,
+        new_url: Option<String>,
+        resume: bool,
+    ) -> Result<DownloadSummary, CoreError> {
+        self.refresh_download_address_with_context_async(id, new_url, None, None, resume)
+            .await
+    }
+
+    /// Updates a download's URL alongside fresh browser headers & cookies, enforcing the
+    /// mandatory 64-byte canary integrity check against existing `.zingpart` bytes before
+    /// swapping URL and resuming.
+    pub async fn refresh_download_address_with_context_async(
+        &self,
+        id: Uuid,
+        new_url: Option<String>,
+        headers: Option<HashMap<String, String>>,
+        cookies: Option<Vec<CookieSpec>>,
+        resume: bool,
+    ) -> Result<DownloadSummary, CoreError> {
+        let Some(raw_url) = new_url else {
+            let _ = self.arm_link_refresh_async(id).await?;
+            return self.get_download_async(id).await;
+        };
+
+        let parsed = url::Url::parse(&raw_url)
+            .map_err(|e| CoreError::InvalidUrl(format!("invalid refresh URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps") {
+            return Err(CoreError::InvalidUrl(format!(
+                "unsupported scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+
+        // Pause any active supervisor before validating and swapping URL.
+        let _ = self.pause(id).await;
+
+        let mut rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        let segments = self.inner.db.load_segments_async(id).await?;
+
+        // Merge fresh headers/cookies while keeping existing values for keys not replaced.
+        let mut effective_headers = if rec.ephemeral_session {
+            self.inner
+                .ephemeral_secrets
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&id).map(|s| s.headers.clone()))
+                .unwrap_or_default()
+        } else {
+            rec.headers.clone()
+        };
+        if let Some(new_h) = headers {
+            for (k, v) in new_h {
+                effective_headers.insert(k, v);
+            }
+        }
+        let effective_cookies = if let Some(new_c) = cookies {
+            new_c
+        } else if rec.ephemeral_session {
+            self.inner
+                .ephemeral_secrets
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&id).map(|s| s.cookies.clone()))
+                .unwrap_or_default()
+        } else {
+            rec.cookies.clone()
+        };
+
+        // Mandatory 64-byte canary check against `.zingpart` when partial bytes already exist on disk.
+        if matches!(parsed.scheme(), "http" | "https")
+            && rec.summary.downloaded_bytes >= 64
+            && !rec.part_path.is_empty()
+        {
+            let proxy = rec.proxy.clone().or_else(|| self.inner.default_proxy());
+            let client = match proxy.as_ref() {
+                Some(p) => build_http_client_with_proxy(Some(p))?,
+                None => self.inner.client.clone(),
+            };
+            let vault = self.inner.db.vault()?;
+            verify_canary_integrity(
+                &client,
+                &raw_url,
+                &effective_headers,
+                &effective_cookies,
+                proxy.as_ref(),
+                Some(&vault),
+                Path::new(&rec.part_path),
+                &segments,
+                rec.summary.downloaded_bytes,
+            )
+            .await?;
+        }
+
+        let prev_state = rec.summary.state;
+        rec.summary.url = redact_url_userinfo(&raw_url);
+        rec.summary.link_refresh_armed = false;
+        rec.summary.error = None;
+        if rec.ephemeral_session {
+            if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
+                guard.insert(
+                    id,
+                    EphemeralSecrets {
+                        url: rec.summary.url.clone(),
+                        headers: effective_headers,
+                        cookies: effective_cookies,
+                        media_selection: rec.media_selection.clone(),
+                    },
+                );
+            }
+            rec.headers.clear();
+            rec.cookies.clear();
+        } else {
+            rec.headers = effective_headers;
+            rec.cookies = effective_cookies;
+        }
+        self.inner.db.upsert_download_async(rec.clone()).await?;
+
+        if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
+            guard.remove(&id);
+        }
+
+        if resume {
+            self.resume_async(id, true).await?;
+        }
+
+        let mut summary = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .map(|r| r.summary)
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.overlay_live_telemetry(&mut summary);
+        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
+            id,
+            prev_state,
+            item: summary.clone(),
+        });
+        Ok(summary)
+    }
+
+    /// Handles browser extension download interception (`ext.intercept_download`):
+    /// 1. Evaluates armed `LinkRefreshWatcher`s first (with mandatory 64-byte canary verification).
+    /// 2. Respects configured `bypass_domains`.
+    /// 3. Captures URL, `source_page_url`, headers (`Referer`, `User-Agent`), cookies, and
+    ///    `ephemeral_session` (RAM-only for Incognito/Private tabs).
+    pub async fn ext_intercept_download_async(
+        &self,
+        params: ExtInterceptParams,
+    ) -> Result<ExtInterceptResult, CoreError> {
+        let effective_url = params
+            .final_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(params.url.trim())
+            .to_string();
+
+        let parsed = url::Url::parse(&effective_url)
+            .map_err(|e| CoreError::InvalidUrl(format!("invalid intercepted URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps") {
+            return Ok(ExtInterceptResult {
+                action: ExtInterceptAction::Ignore,
+                download_id: None,
+                reason: Some(format!("unsupported_scheme:{}", parsed.scheme())),
+            });
+        }
+
+        let mut merged_headers = params.request_headers.clone();
+        if let Some(ref ua) = params.user_agent
+            && !ua.trim().is_empty()
+            && !merged_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("user-agent"))
+        {
+            merged_headers.insert("User-Agent".to_string(), ua.clone());
+        }
+        if let Some(ref referer) = params.referrer
+            && !referer.trim().is_empty()
+            && !merged_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("referer"))
+        {
+            merged_headers.insert("Referer".to_string(), referer.clone());
+        }
+
+        // 1. Check armed LinkRefreshWatchers before creating a new download
+        let watchers = self.list_refresh_watchers();
+        if !watchers.is_empty()
+            && let Ok(probe) = self
+                .probe_download(
+                    &effective_url,
+                    &merged_headers,
+                    &params.cookies,
+                    None,
+                    FtpMode::Passive,
+                )
+                .await
+        {
+            let candidate = RefreshCandidate {
+                url: &effective_url,
+                tab_url: params.tab_url.as_deref(),
+                suggested_filename: params.suggested_filename.as_deref(),
+                probe: &probe,
+            };
+            let best_match = watchers
+                .iter()
+                .filter_map(|w| score_refresh_candidate(w, &candidate).map(|score| (w, score)))
+                .filter(|(_, score)| *score >= 50)
+                .max_by_key(|(_, score)| *score);
+
+            if let Some((watcher, _score)) = best_match {
+                let updated = self
+                    .refresh_download_address_with_context_async(
+                        watcher.download_id,
+                        Some(effective_url),
+                        Some(merged_headers),
+                        Some(params.cookies),
+                        true,
+                    )
+                    .await?;
+                return Ok(ExtInterceptResult {
+                    action: ExtInterceptAction::MatchedRefresh,
+                    download_id: Some(updated.id),
+                    reason: None,
+                });
+            }
+        }
+
+        // 2. Check user bypass_domains rules
+        let settings = self.get_settings_async().await.unwrap_or_default();
+        if let Some(host) = parsed.host_str() {
+            let host_lower = host.to_ascii_lowercase();
+            let bypassed = settings.bypass_domains.iter().any(|rule| {
+                let r = rule.trim().trim_start_matches("*.").to_ascii_lowercase();
+                !r.is_empty() && (host_lower == r || host_lower.ends_with(&format!(".{r}")))
+            });
+            if bypassed {
+                return Ok(ExtInterceptResult {
+                    action: ExtInterceptAction::Ignore,
+                    download_id: None,
+                    reason: Some("bypass_domain".to_string()),
+                });
+            }
+        }
+
+        // 3. Create download preserving source_page_url, cookies, headers, and ephemeral_session
+        let mut add = AddDownloadParams::new(effective_url);
+        add.source_page_url = params.tab_url;
+        add.filename_override = params.suggested_filename;
+        add.headers = merged_headers;
+        add.cookies = params.cookies;
+        add.ephemeral_session = params.ephemeral_session;
+        add.start_mode = if params.ui_behavior == "paused" {
+            StartMode::Paused
+        } else {
+            StartMode::Now
+        };
+
+        let item = self.add_download_async(add).await?;
+        Ok(ExtInterceptResult {
+            action: ExtInterceptAction::TakeOver,
+            download_id: Some(item.id),
+            reason: None,
+        })
+    }
+
+    /// Returns aggregate live active transfer count and global speed (for extension popup).
+    pub fn live_transfer_stats(&self) -> (u32, u64) {
+        if let Ok(guard) = self.inner.active_telemetry.lock() {
+            let count = guard.len() as u32;
+            let bps: u64 = guard
+                .values()
+                .map(|t| t.speed_bps.load(Ordering::Relaxed))
+                .sum();
+            return (count, bps);
+        }
+        (0, 0)
+    }
+
+    /// Removes a download from SQLite and optionally deletes partial/completed files on disk.
+    pub async fn remove(&self, id: Uuid, delete_files: bool) -> Result<(), CoreError> {
+        // Cancel and join any active supervisor first without emitting a spurious Paused transition.
+        let task = {
+            self.inner
+                .running
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&id))
+        };
+        if let Some(t) = task {
+            t.cancel.cancel();
+            let _ = t.handle.await;
+        }
+
+        if let Some(rec) = self.inner.db.load_download_async(id).await? {
+            if rec.summary.state == DownloadState::Queued {
+                self.inner.decrement_queued();
+            }
+            if !rec.summary.save_dir.is_empty() {
+                let scratch_dir =
+                    PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", id));
+                let _ = tokio::fs::remove_dir_all(
+                    crate::storage::file::to_windows_extended_path(&scratch_dir),
+                )
+                .await;
+            }
+            if !rec.part_path.is_empty() {
+                let _ = tokio::fs::remove_file(crate::storage::file::to_windows_extended_path(
+                    Path::new(&rec.part_path),
+                ))
+                .await;
+            }
+            if delete_files && !rec.summary.filename.is_empty() {
+                let final_path = PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
+                let _ = tokio::fs::remove_file(crate::storage::file::to_windows_extended_path(
+                    &final_path,
+                ))
+                .await;
+            }
+            self.inner.db.delete_download_async(id).await?;
+            if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
+                guard.remove(&id);
+            }
+            if let Ok(mut guard) = self.inner.pending_sync_commits.lock() {
+                guard.remove(&id);
+            }
+            let _ = self
+                .inner
+                .events_tx
+                .send(ServerEvent::ItemRemoved { ids: vec![id] });
+            self.inner.scheduler_wake.notify_one();
+            Ok(())
+        } else {
+            Err(CoreError::NotFound(id))
+        }
+    }
+
+    // --- Categories ---
+
+    pub fn list_categories(&self) -> Result<Vec<CategoryRule>, CoreError> {
+        self.inner.db.list_categories()
+    }
+
+    pub async fn list_categories_async(&self) -> Result<Vec<CategoryRule>, CoreError> {
+        self.inner.db.list_categories_async().await
+    }
+
+    pub fn upsert_category(&self, rule: CategoryRule) -> Result<(), CoreError> {
+        self.inner.db.upsert_category(&rule)
+    }
+
+    pub async fn upsert_category_async(&self, rule: CategoryRule) -> Result<(), CoreError> {
+        self.inner.db.upsert_category_async(rule).await
+    }
+
+    pub fn delete_category(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_category(id)
+    }
+
+    pub async fn delete_category_async(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_category_async(id.to_string()).await
+    }
+
+    pub fn match_category_for(
+        &self,
+        url: &str,
+        filename: &str,
+        content_type: Option<&str>,
+    ) -> Result<Option<CategoryRule>, CoreError> {
+        let rules = self.inner.db.list_categories()?;
+        Ok(match_category(&rules, url, filename, content_type))
+    }
+
+    // --- Queues & Smart Scheduler ---
+
+    pub fn list_queues(&self) -> Result<Vec<QueueConfig>, CoreError> {
+        self.inner.db.list_queues()
+    }
+
+    pub async fn list_queues_async(&self) -> Result<Vec<QueueConfig>, CoreError> {
+        self.inner.db.list_queues_async().await
+    }
+
+    pub fn get_queue(&self, id: &str) -> Result<Option<QueueConfig>, CoreError> {
+        self.inner.db.get_queue(id)
+    }
+
+    pub async fn get_queue_async(&self, id: &str) -> Result<Option<QueueConfig>, CoreError> {
+        self.inner.db.get_queue_async(id).await
+    }
+
+    pub fn upsert_queue(&self, cfg: QueueConfig) -> Result<(), CoreError> {
+        self.inner.db.upsert_queue(&cfg)?;
+        self.inner
+            .set_queue_speed_limit(&cfg.id, cfg.speed_limit_bps);
+        if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
+            sup.remove(&cfg.id);
+        }
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::QueueUpdated { queue: cfg });
+        self.inner.scheduler_wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn upsert_queue_async(&self, cfg: QueueConfig) -> Result<QueueConfig, CoreError> {
+        self.inner.db.upsert_queue_async(cfg.clone()).await?;
+        self.inner
+            .set_queue_speed_limit(&cfg.id, cfg.speed_limit_bps);
+        if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
+            sup.remove(&cfg.id);
+        }
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::QueueUpdated { queue: cfg.clone() });
+        self.inner.scheduler_wake.notify_one();
+        Ok(cfg)
+    }
+
+    pub fn delete_queue(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_queue(id)?;
+        if let Ok(mut guard) = self.inner.queue_limiters.lock()
+            && let Some(bucket) = guard.remove(id)
+        {
+            bucket.set_limit(None);
+        }
+        if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
+            sup.remove(id);
+        }
+        self.inner.scheduler_wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn delete_queue_async(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_queue_async(id.to_string()).await?;
+        if let Ok(mut guard) = self.inner.queue_limiters.lock()
+            && let Some(bucket) = guard.remove(id)
+        {
+            bucket.set_limit(None);
+        }
+        if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
+            sup.remove(id);
+        }
+        self.inner.scheduler_wake.notify_one();
+        Ok(())
+    }
+
+    /// Marks `queue_id` as running and promotes queued downloads up to `queue.max_concurrent`.
+    /// Remaining queued items are promoted automatically as slots complete.
+    pub async fn start_queue(&self, queue_id: &str) -> Result<Vec<Uuid>, CoreError> {
+        let (_, started) = self.start_queue_with_state(queue_id).await?;
+        Ok(started)
+    }
+
+    /// Starts `queue_id` and returns both the updated `QueueConfig` and initially promoted IDs.
+    pub async fn start_queue_with_state(
+        &self,
+        queue_id: &str,
+    ) -> Result<(QueueConfig, Vec<Uuid>), CoreError> {
+        let (queue, started) = {
+            let _promote_guard = self.inner.promote_lock.lock().await;
+            let mut q = self
+                .inner
+                .db
+                .get_queue_async(queue_id)
+                .await?
+                .unwrap_or_else(|| QueueConfig {
+                    id: queue_id.to_string(),
+                    name: queue_id.to_string(),
+                    max_concurrent: 4,
+                    max_retries: self.inner.cfg.max_retries,
+                    speed_limit_bps: None,
+                    schedule: Default::default(),
+                    post_action: PostQueueAction::None,
+                    post_action_grace_secs: 30,
+                    running: true,
+                });
+            q.running = true;
+            if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
+                sup.remove(&q.id);
+            }
+            self.inner.db.upsert_queue_async(q.clone()).await?;
+            self.inner.set_queue_speed_limit(&q.id, q.speed_limit_bps);
+            let _ = self
+                .inner
+                .events_tx
+                .send(ServerEvent::QueueUpdated { queue: q.clone() });
+
+            let started = self.inner.promote_queue_slots_locked(&q).await?;
+            (q, started)
+        };
+        self.inner.scheduler_wake.notify_one();
+        Ok((queue, started))
+    }
+
+    /// Stops `queue_id`, suppresses schedule auto-restart for the current active window instance,
+    /// cancels any pending post-queue action, and pauses all active downloads in that queue.
+    pub async fn stop_queue(&self, queue_id: &str) -> Result<(), CoreError> {
+        let _ = self.stop_queue_with_state(queue_id).await?;
+        Ok(())
+    }
+
+    /// Stops `queue_id` and returns the updated `QueueConfig` if the queue existed.
+    pub async fn stop_queue_with_state(
+        &self,
+        queue_id: &str,
+    ) -> Result<Option<QueueConfig>, CoreError> {
+        let updated_queue = {
+            let _promote_guard = self.inner.promote_lock.lock().await;
+            if let Some(mut q) = self.inner.db.get_queue_async(queue_id).await? {
+                q.running = false;
+                if let Some(win_key) = active_window_key(&q.schedule, Local::now())
+                    && let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock()
+                {
+                    sup.insert(q.id.clone(), win_key);
+                }
+                if let Ok(mut stats) = self.inner.queue_run_stats.lock() {
+                    stats.remove(&q.id);
+                }
+                self.inner.db.upsert_queue_async(q.clone()).await?;
+                let _ = self
+                    .inner
+                    .events_tx
+                    .send(ServerEvent::QueueUpdated { queue: q.clone() });
+                Some(q)
+            } else {
+                None
+            }
+        };
+        self.cancel_post_queue_action(queue_id);
+        self.inner.pause_tasks_in_queue(queue_id).await;
+        Ok(updated_queue)
+    }
+
+    /// Cancels a pending post-queue grace timer (e.g. user clicked "Cancel Shutdown").
+    pub fn cancel_post_queue_action(&self, queue_id: &str) -> bool {
+        if let Ok(mut guard) = self.inner.post_action_cancels.lock()
+            && let Some((_, tok)) = guard.remove(queue_id)
+        {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Awaits until `queue_id` has zero active tasks and zero queued items remaining.
+    pub async fn wait_for_queue_idle(
+        &self,
+        queue_id: &str,
+        timeout: Duration,
+    ) -> Result<(), CoreError> {
+        self.wait_for_queue_idle_opt(queue_id, Some(timeout)).await
+    }
+
+    /// Awaits until `queue_id` drains, with an optional timeout (`None` waits indefinitely).
+    pub async fn wait_for_queue_idle_opt(
+        &self,
+        queue_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(), CoreError> {
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        loop {
+            let active = self.inner.active_count_in_queue(queue_id);
+            let queued = self
+                .inner
+                .db
+                .load_queued_in_queue_async(queue_id)
+                .await?
+                .len();
+            if active == 0 && queued == 0 {
+                return Ok(());
+            }
+            if self.inner.shutdown.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            if let Some(dl) = deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return Err(CoreError::Internal(format!(
+                    "timed out waiting for queue '{queue_id}' to drain (active={active}, queued={queued})"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // --- Antivirus & Settings ---
+
+    pub fn set_antivirus_config(&self, cfg: AntivirusConfig) {
+        if let Ok(mut g) = self.inner.antivirus.lock() {
+            *g = cfg;
+        }
+    }
+
+    pub fn antivirus_config(&self) -> AntivirusConfig {
+        self.inner
+            .antivirus
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective persisted `AppSettings` (seeded from `EngineConfig` if unset).
+    pub async fn get_settings_async(&self) -> Result<AppSettings, CoreError> {
+        if let Some(saved) = self.inner.db.load_settings_async().await? {
+            return Ok(saved);
+        }
+        Ok(self.inner.current_settings_snapshot())
+    }
+
+    /// Merges a partial JSON patch into `AppSettings`, persists to SQLite, and applies live
+    /// runtime settings (speed limits, antivirus, default connections, proxy, auto-routing).
+    pub async fn update_settings_async(&self, patch: Value) -> Result<AppSettings, CoreError> {
+        let current = self.get_settings_async().await?;
+        let mut base = serde_json::to_value(&current)
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        let Some(base_obj) = base.as_object_mut() else {
+            return Err(CoreError::Internal("settings object invalid".to_string()));
+        };
+        let Some(patch_obj) = patch.as_object() else {
+            return Err(CoreError::InvalidUrl(
+                "settings.update params must be a JSON object".to_string(),
+            ));
+        };
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        let mut updated: AppSettings = serde_json::from_value(base)
+            .map_err(|e| CoreError::Internal(format!("invalid settings payload: {e}")))?;
+        updated.default_connections = updated.default_connections.clamp(1, 32);
+
+        if let Some(ref raw_ffmpeg) = updated.ffmpeg_path {
+            if let Some(candidate) = crate::media::validate_configured_ffmpeg_path(raw_ffmpeg)? {
+                if candidate.is_file() {
+                    crate::media::verify_ffmpeg_binary(&candidate).await?;
+                }
+            } else {
+                updated.ffmpeg_path = None;
+            }
+        }
+
+        let mut verified_ytdlp: Option<(PathBuf, String)> = None;
+        if let Some(ref raw_ytdlp) = updated.ytdlp_path {
+            if let Some(candidate) = crate::media::validate_configured_ytdlp_path(raw_ytdlp)? {
+                if !candidate.is_file() {
+                    return Err(CoreError::InvalidUrl(format!(
+                        "configured yt-dlp binary does not exist at {}",
+                        candidate.display()
+                    )));
+                }
+                let ver = crate::media::verify_ytdlp_binary(&candidate).await?;
+                verified_ytdlp = Some((candidate, ver));
+            } else {
+                updated.ytdlp_path = None;
+            }
+        }
+
+        let mut verified_deno: Option<(PathBuf, String)> = None;
+        if let Some(ref raw_deno) = updated.deno_path {
+            if let Some(candidate) = crate::media::validate_configured_deno_path(raw_deno)? {
+                if !candidate.is_file() {
+                    return Err(CoreError::InvalidUrl(format!(
+                        "configured deno binary does not exist at {}",
+                        candidate.display()
+                    )));
+                }
+                let ver = crate::media::verify_deno_binary(&candidate).await?;
+                verified_deno = Some((candidate, ver));
+            } else {
+                updated.deno_path = None;
+            }
+        }
+
+        self.inner.db.save_settings_async(updated.clone()).await?;
+
+        // Apply live runtime configuration.
+        self.inner
+            .global_limiter
+            .set_limit(updated.global_speed_limit_bps);
+        self.set_antivirus_config(updated.antivirus.clone());
+        if let Ok(mut rt) = self.inner.runtime_settings.lock() {
+            if !updated.default_save_dir.is_empty() {
+                rt.default_save_dir = PathBuf::from(&updated.default_save_dir);
+            }
+            rt.default_connections = updated.default_connections;
+            rt.auto_route_categories = updated.auto_route_categories;
+            rt.default_proxy = updated.default_proxy.clone();
+            rt.ffmpeg_path = updated.ffmpeg_path.clone();
+            rt.ytdlp_path = updated.ytdlp_path.clone();
+            rt.deno_path = updated.deno_path.clone();
+            rt.ytdlp_enabled = updated.ytdlp_enabled;
+        }
+        if let Ok(mut cache) = self.inner.ytdlp_status.lock() {
+            *cache = match verified_ytdlp {
+                Some((path, ver)) => YtDlpStatusCache {
+                    probed_path: Some(path),
+                    available: true,
+                    version: Some(ver),
+                },
+                None => YtDlpStatusCache::default(),
+            };
+        }
+        if let Ok(mut cache) = self.inner.deno_status.lock() {
+            *cache = match verified_deno {
+                Some((path, ver)) => YtDlpStatusCache {
+                    probed_path: Some(path),
+                    available: true,
+                    version: Some(ver),
+                },
+                None => YtDlpStatusCache::default(),
+            };
+        }
+        Ok(updated)
+    }
+
+    /// Emits `evt.focus_ui` so the desktop shell restores/foregrounds `"main"` or `"basket"`.
+    pub fn focus_ui(&self, window: &str) -> Result<(), CoreError> {
+        if !matches!(window, "main" | "basket") {
+            return Err(CoreError::InvalidUrl(format!(
+                "invalid window '{window}' (expected 'main' or 'basket')"
+            )));
+        }
+        let _ = self.inner.events_tx.send(ServerEvent::FocusUi {
+            window: window.to_string(),
+        });
+        Ok(())
+    }
+
+    // --- Vault, ZIP Preview, Speed Limits & Inspection ---
+
+    pub fn vault(&self) -> Result<CredentialVault, CoreError> {
+        self.inner.db.vault()
+    }
+
+    pub async fn preview_remote_zip(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+    ) -> Result<ZipArchivePreview, CoreError> {
+        let proxy = self.inner.default_proxy();
+        let client = match proxy.as_ref() {
+            Some(p) => build_http_client_with_proxy(Some(p))?,
+            None => self.inner.client.clone(),
+        };
+        let vault = self.inner.db.vault()?;
+        zip_preview(&client, url, headers, cookies, proxy.as_ref(), Some(&vault)).await
+    }
+
+    pub async fn extract_remote_zip_entry(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        entry: &ZipEntryInfo,
+        dest_path: &Path,
+    ) -> Result<u64, CoreError> {
+        let proxy = self.inner.default_proxy();
+        let client = match proxy.as_ref() {
+            Some(p) => build_http_client_with_proxy(Some(p))?,
+            None => self.inner.client.clone(),
+        };
+        let vault = self.inner.db.vault()?;
+        extract_zip_entry(
+            &client,
+            url,
+            headers,
+            cookies,
+            proxy.as_ref(),
+            Some(&vault),
+            entry,
+            dest_path,
+        )
+        .await
+    }
+
+    pub async fn extract_remote_zip_entry_to_dir(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        entry: &ZipEntryInfo,
+        root_dir: &Path,
+    ) -> Result<PathBuf, CoreError> {
+        let proxy = self.inner.default_proxy();
+        let client = match proxy.as_ref() {
+            Some(p) => build_http_client_with_proxy(Some(p))?,
+            None => self.inner.client.clone(),
+        };
+        let vault = self.inner.db.vault()?;
+        extract_zip_entry_to_root(
+            &client,
+            url,
+            headers,
+            cookies,
+            proxy.as_ref(),
+            Some(&vault),
+            entry,
+            root_dir,
+        )
+        .await
+    }
+
+    pub fn set_global_speed_limit(&self, bps: Option<u64>) {
+        self.inner.global_limiter.set_limit(bps);
+    }
+
+    pub fn global_speed_limit(&self) -> Option<u64> {
+        self.inner.global_limiter.limit()
+    }
+
+    pub fn set_download_speed_limit(&self, id: Uuid, bps: Option<u64>) -> Result<(), CoreError> {
+        self.inner.db.update_speed_limit(id, bps)?;
+        if let Ok(guard) = self.inner.running.lock()
+            && let Some(task) = guard.get(&id)
+        {
+            task.item_limiter.set_limit(bps);
+        }
+        Ok(())
+    }
+
+    pub async fn set_download_speed_limit_async(
+        &self,
+        id: Uuid,
+        bps: Option<u64>,
+    ) -> Result<(), CoreError> {
+        self.inner.db.update_speed_limit_async(id, bps).await?;
+        if let Ok(guard) = self.inner.running.lock()
+            && let Some(task) = guard.get(&id)
+        {
+            task.item_limiter.set_limit(bps);
+        }
+        Ok(())
+    }
+
+    /// Live-adjusts `max_connections` (`1..=32`) for a download in SQLite and on any active supervisor.
+    pub async fn set_download_connections_async(
+        &self,
+        id: Uuid,
+        max_connections: u32,
+    ) -> Result<(), CoreError> {
+        let clamped = max_connections.clamp(1, 32);
+        self.inner
+            .db
+            .update_max_connections_async(id, clamped)
+            .await?;
+        if let Ok(guard) = self.inner.running.lock()
+            && let Some(task) = guard.get(&id)
+        {
+            task.max_connections.store(clamped, Ordering::Relaxed);
+            task.max_connections_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn get_download(&self, id: Uuid) -> Result<DownloadSummary, CoreError> {
+        let mut summary = self
+            .inner
+            .db
+            .load_download(id)?
+            .map(|r| r.summary)
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.overlay_live_telemetry(&mut summary);
+        Ok(summary)
+    }
+
+    pub async fn get_download_async(&self, id: Uuid) -> Result<DownloadSummary, CoreError> {
+        let mut summary = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .map(|r| r.summary)
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.overlay_live_telemetry(&mut summary);
+        Ok(summary)
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadSummary>, CoreError> {
+        let recs = self.inner.db.load_all_downloads()?;
+        let mut items: Vec<DownloadSummary> = recs.into_iter().map(|r| r.summary).collect();
+        for item in &mut items {
+            self.inner.overlay_live_telemetry(item);
+        }
+        Ok(items)
+    }
+
+    /// Filtered & cursor-paginated download listing (`download.list`) with live telemetry overlaid.
+    pub async fn list_downloads_filtered_async(
+        &self,
+        query: ListDownloadsQuery,
+    ) -> Result<(Vec<DownloadSummary>, Option<String>), CoreError> {
+        let recs = self.inner.db.load_all_downloads_async().await?;
+        let search_lower = query
+            .search
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut items: Vec<DownloadSummary> = recs
+            .into_iter()
+            .map(|r| {
+                let mut s = r.summary;
+                self.inner.overlay_live_telemetry(&mut s);
+                s
+            })
+            .filter(|s| {
+                if let Some(st) = query.filter_state
+                    && s.state != st
+                {
+                    return false;
+                }
+                if let Some(cat) = query.category
+                    && s.category != cat
+                {
+                    return false;
+                }
+                if let Some(ref qid) = query.queue_id
+                    && s.queue_id != *qid
+                {
+                    return false;
+                }
+                if let Some(ref needle) = search_lower {
+                    let hay_name = s.filename.to_ascii_lowercase();
+                    let hay_url = s.url.to_ascii_lowercase();
+                    let hay_dir = s.save_dir.to_ascii_lowercase();
+                    if !hay_name.contains(needle)
+                        && !hay_url.contains(needle)
+                        && !hay_dir.contains(needle)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if let Some(cursor_id) = query.cursor {
+            if let Some(pos) = items.iter().position(|i| i.id == cursor_id) {
+                items = items.split_off(pos + 1);
+            } else {
+                items.clear();
+            }
+        }
+
+        let next_cursor = if let Some(limit) = query.limit {
+            let capped = limit.clamp(1, 1000);
+            if items.len() > capped {
+                items.truncate(capped);
+                items.last().map(|last| last.id.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok((items, next_cursor))
+    }
+
+    /// Returns detailed inspector metadata (`download.inspect`) with sensitive headers redacted.
+    pub async fn inspect_download_async(
+        &self,
+        id: Uuid,
+    ) -> Result<DownloadInspectorDetail, CoreError> {
+        let mut rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner.attach_ephemeral_secrets(&mut rec);
+        self.inner.overlay_live_telemetry(&mut rec.summary);
+
+        let segments = self.get_segments_async(id).await?;
+        let request_headers: HashMap<String, String> = rec
+            .headers
+            .into_iter()
+            .map(|(k, v)| {
+                let safe_v = if is_sensitive_header_name(&k) {
+                    "[REDACTED]".to_string()
+                } else {
+                    v
+                };
+                (k, safe_v)
+            })
+            .collect();
+
+        let mut retry_log = Vec::new();
+        if let Some(ref err) = rec.summary.error {
+            retry_log.push(format!(
+                "[{:?}] attempt {}: {}",
+                err.code, err.attempts, err.message
+            ));
+        }
+
+        Ok(DownloadInspectorDetail {
+            item: rec.summary,
+            segments,
+            request_headers,
+            retry_log,
+            mux_log: Vec::new(),
+        })
+    }
+
+    pub fn get_segments(&self, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
+        if let Ok(guard) = self.inner.active_telemetry.lock()
+            && let Some(t) = guard.get(&id)
+            && let Some(pool) = t.segment_pool.lock().ok().and_then(|g| g.clone())
+        {
+            return Ok(pool.snapshot_spans());
+        }
+        self.inner.db.load_segments(id)
+    }
+
+    pub async fn get_segments_async(&self, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
+        if let Ok(guard) = self.inner.active_telemetry.lock()
+            && let Some(t) = guard.get(&id)
+            && let Some(pool) = t.segment_pool.lock().ok().and_then(|g| g.clone())
+        {
+            return Ok(pool.snapshot_spans());
+        }
+        self.inner.db.load_segments_async(id).await
+    }
+
+    pub fn active_count_in_queue(&self, queue_id: &str) -> usize {
+        self.inner.active_count_in_queue(queue_id)
+    }
+
+    pub fn queued_count(&self) -> u32 {
+        self.inner.queued_count.load(Ordering::Relaxed)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.inner.events_tx.subscribe()
+    }
+
+    pub fn subscribe_progress(&self) -> watch::Receiver<Option<ProgressTick>> {
+        self.inner.telemetry_ctrl.subscribe()
+    }
+
+    pub fn set_telemetry_mode(&self, mode: TelemetryMode) {
+        self.inner.telemetry_ctrl.set_mode(mode);
+    }
+
+    pub fn telemetry_mode(&self) -> TelemetryMode {
+        self.inner.telemetry_ctrl.mode()
+    }
+
+    pub fn set_inspected_download(&self, id: Option<Uuid>) {
+        self.inner.telemetry_ctrl.set_inspected_download(id);
+    }
+
+    pub async fn wait_for_terminal(
+        &self,
+        id: Uuid,
+        timeout: Duration,
+    ) -> Result<DownloadSummary, CoreError> {
+        self.wait_for_terminal_opt(id, Some(timeout)).await
+    }
+
+    /// Awaits until download `id` reaches a terminal state (`Completed` or `Error`),
+    /// with an optional timeout (`None` waits indefinitely).
+    pub async fn wait_for_terminal_opt(
+        &self,
+        id: Uuid,
+        timeout: Option<Duration>,
+    ) -> Result<DownloadSummary, CoreError> {
+        let mut rx = self.inner.events_tx.subscribe();
+        let current = self.get_download_async(id).await?;
+        if current.state.is_terminal() {
+            return Ok(current);
+        }
+
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+
+        loop {
+            let sleep_fut = async {
+                match deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = sleep_fut => {
+                    return Err(CoreError::Internal(format!("timed out waiting for download {id}")));
+                }
+                _ = self.inner.shutdown.cancelled() => {
+                    return self.get_download_async(id).await;
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(ServerEvent::StateChanged { id: ev_id, item, .. }) if ev_id == id && item.state.is_terminal() => {
+                            return Ok(item);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let latest = self.get_download_async(id).await?;
+                            if latest.state.is_terminal() {
+                                return Ok(latest);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return self.get_download_async(id).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown_graceful(&self) {
+        self.inner.shutdown_graceful().await;
+    }
+
+    // --- Site Grabber Projects & Periodic Sync ---
+
+    pub async fn list_grabber_projects_async(&self) -> Result<Vec<GrabberProject>, CoreError> {
+        self.inner.db.list_grabber_projects_async().await
+    }
+
+    pub async fn upsert_grabber_project_async(
+        &self,
+        project: GrabberProject,
+    ) -> Result<GrabberProject, CoreError> {
+        let normalized =
+            crate::grabber::normalize_grabber_project(project, &self.inner.default_save_dir());
+        self.inner
+            .db
+            .upsert_grabber_project_async(normalized.clone())
+            .await?;
+        let _ = self.inner.events_tx.send(ServerEvent::GrabberUpdated {
+            project: normalized.clone(),
+        });
+        Ok(normalized)
+    }
+
+    pub async fn delete_grabber_project_async(&self, id: &str) -> Result<(), CoreError> {
+        self.cancel_grabber_project(id);
+        self.inner
+            .db
+            .delete_grabber_project_async(id.to_string())
+            .await
+    }
+
+    pub async fn list_grabber_assets_async(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<GrabberAsset>, CoreError> {
+        self.inner
+            .db
+            .list_grabber_assets_async(project_id.to_string())
+            .await
+    }
+
+    pub fn cancel_grabber_project(&self, project_id: &str) -> bool {
+        if let Ok(mut guard) = self.inner.running_grabbers.lock()
+            && let Some((_, tok)) = guard.remove(project_id)
+        {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Starts a Site Grabber project asynchronously in the background, emitting live
+    /// `ServerEvent::GrabberUpdated` frames as pages and assets are processed.
+    pub async fn start_grabber_project_background(
+        &self,
+        project_id: &str,
+    ) -> Result<GrabberProject, CoreError> {
+        let mut project = self
+            .inner
+            .db
+            .get_grabber_project_async(project_id.to_string())
+            .await?
+            .ok_or_else(|| CoreError::ResourceNotFound(format!("grabber project '{project_id}'")))?;
+
+        let Some((run_id, cancel)) = try_register_grabber_run(&self.inner, project_id) else {
+            return Ok(project);
+        };
+
+        project.state = GrabberRunState::Crawling;
+        project.last_error = None;
+        if let Err(err) = self
+            .inner
+            .db
+            .upsert_grabber_project_async(project.clone())
+            .await
+        {
+            release_grabber_run(&self.inner, project_id, run_id);
+            return Err(err);
+        }
+        let _ = self.inner.events_tx.send(ServerEvent::GrabberUpdated {
+            project: project.clone(),
+        });
+
+        let inner = self.inner.clone();
+        let pid = project_id.to_string();
+        tokio::spawn(async move {
+            let _ = execute_grabber_project_with_run(inner, &pid, Some((run_id, cancel))).await;
+        });
+        Ok(project)
+    }
+
+    /// Executes a Site Grabber project to completion and returns its full `GrabberRunReport`.
+    pub async fn run_grabber_project_async(
+        &self,
+        project_id: &str,
+    ) -> Result<GrabberRunReport, CoreError> {
+        execute_grabber_project_with_run(self.inner.clone(), project_id, None).await
+    }
+
+    pub async fn list_sync_items_async(&self) -> Result<Vec<SyncTrackedUrl>, CoreError> {
+        self.inner.db.list_sync_items_async().await
+    }
+
+    pub async fn upsert_sync_item_async(
+        &self,
+        item: SyncTrackedUrl,
+    ) -> Result<SyncTrackedUrl, CoreError> {
+        let normalized =
+            crate::sync::normalize_sync_item(item, &self.inner.default_save_dir());
+        self.inner
+            .db
+            .upsert_sync_item_async(normalized.clone())
+            .await?;
+        let _ = self.inner.events_tx.send(ServerEvent::SyncUpdated {
+            item: normalized.clone(),
+        });
+        Ok(normalized)
+    }
+
+    pub async fn delete_sync_item_async(&self, id: &str) -> Result<(), CoreError> {
+        self.inner.db.delete_sync_item_async(id.to_string()).await
+    }
+
+    /// Checks a tracked URL with `If-None-Match` / `If-Modified-Since` / `HEAD` and enqueues
+    /// a fresh download only when the remote file is new or modified (or missing locally).
+    pub async fn run_sync_item_async(&self, id: &str) -> Result<SyncCheckOutcome, CoreError> {
+        execute_sync_item(self.inner.clone(), id).await
+    }
+
+    /// Evaluates all due periodic sync items and Grabber Projects as of `now_ms`.
+    pub async fn evaluate_periodic_sync_once_async(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<SyncCheckOutcome>, CoreError> {
+        evaluate_due_periodic_sync(self.inner.clone(), now_ms, true).await
+    }
+
+    pub fn abort_all_for_crash_simulation(&self) {
+        if let Ok(mut guard) = self.inner.running.lock() {
+            for (_, task) in guard.drain() {
+                task.handle.abort();
+            }
+        }
+        self.inner.shutdown.cancel();
+    }
+}
+
+impl EngineInner {
+    fn default_save_dir(&self) -> PathBuf {
+        self.runtime_settings
+            .lock()
+            .map(|r| r.default_save_dir.clone())
+            .unwrap_or_else(|_| self.cfg.default_save_dir.clone())
+    }
+
+    fn default_connections(&self) -> u32 {
+        self.runtime_settings
+            .lock()
+            .map(|r| r.default_connections)
+            .unwrap_or(self.cfg.default_connections)
+            .clamp(1, 32)
+    }
+
+    fn auto_route_categories(&self) -> bool {
+        self.runtime_settings
+            .lock()
+            .map(|r| r.auto_route_categories)
+            .unwrap_or(self.cfg.auto_route_categories)
+    }
+
+    fn default_proxy(&self) -> Option<ProxyConfig> {
+        self.runtime_settings
+            .lock()
+            .map(|r| r.default_proxy.clone())
+            .unwrap_or_else(|_| self.cfg.default_proxy.clone())
+    }
+
+    fn ffmpeg_path(&self) -> Option<String> {
+        self.runtime_settings
+            .lock()
+            .ok()
+            .and_then(|r| r.ffmpeg_path.clone())
+    }
+
+    fn ytdlp_path(&self) -> Option<String> {
+        self.runtime_settings
+            .lock()
+            .ok()
+            .and_then(|r| r.ytdlp_path.clone())
+    }
+
+    fn deno_path(&self) -> Option<String> {
+        self.runtime_settings
+            .lock()
+            .ok()
+            .and_then(|r| r.deno_path.clone())
+    }
+
+    fn has_active_media_task(&self) -> bool {
+        if self.active_ytdlp_global.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        if let Ok(guard) = self.active_telemetry.lock() {
+            for telem in guard.values() {
+                if let Ok(st) = telem.state.lock()
+                    && *st == DownloadState::Merging
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn ytdlp_enabled(&self) -> bool {
+        self.runtime_settings
+            .lock()
+            .map(|r| r.ytdlp_enabled)
+            .unwrap_or(true)
+    }
+
+    fn current_settings_snapshot(&self) -> AppSettings {
+        let rt = self.runtime_settings.lock().ok();
+        let default_save_dir = rt
+            .as_ref()
+            .map(|r| r.default_save_dir.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.cfg.default_save_dir.to_string_lossy().into_owned());
+        let default_connections = rt
+            .as_ref()
+            .map(|r| r.default_connections)
+            .unwrap_or(self.cfg.default_connections);
+        let auto_route_categories = rt
+            .as_ref()
+            .map(|r| r.auto_route_categories)
+            .unwrap_or(self.cfg.auto_route_categories);
+        let default_proxy = rt
+            .as_ref()
+            .and_then(|r| r.default_proxy.clone())
+            .or_else(|| self.cfg.default_proxy.clone());
+        let ffmpeg_path = rt.as_ref().and_then(|r| r.ffmpeg_path.clone());
+        let ytdlp_path = rt.as_ref().and_then(|r| r.ytdlp_path.clone());
+        let deno_path = rt.as_ref().and_then(|r| r.deno_path.clone());
+        let ytdlp_enabled = rt.as_ref().map(|r| r.ytdlp_enabled).unwrap_or(true);
+        drop(rt);
+        let antivirus = self
+            .antivirus
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        AppSettings {
+            default_save_dir,
+            default_connections,
+            global_speed_limit_bps: self.global_limiter.limit(),
+            auto_route_categories,
+            default_proxy,
+            antivirus,
+            ffmpeg_path,
+            ytdlp_path,
+            deno_path,
+            ytdlp_enabled,
+            ..AppSettings::default()
+        }
+    }
+
+    fn overlay_live_telemetry(&self, summary: &mut DownloadSummary) {
+        if let Ok(guard) = self.active_telemetry.lock()
+            && let Some(t) = guard.get(&summary.id)
+        {
+            summary.downloaded_bytes = t.downloaded_bytes.load(Ordering::Relaxed);
+            summary.active_connections = t.active_connections.load(Ordering::Relaxed);
+            summary.speed_bps = t.speed_bps.load(Ordering::Relaxed);
+            summary.eta_seconds = t.eta_seconds();
+            if let Ok(st) = t.state.lock() {
+                summary.state = *st;
+            }
+        }
+    }
+
+    fn prepare_download_record(
+        &self,
+        params: AddDownloadParams,
+        categories: &[CategoryRule],
+    ) -> (
+        PersistedDownload,
+        Option<CredentialEntry>,
+        Option<EphemeralSecrets>,
+    ) {
+        let id = Uuid::now_v7();
+        let explicit_save_dir = params.save_dir_override.is_some();
+        let explicit_category = params.category_override.is_some();
+
+        let filename = params
+            .filename_override
+            .as_deref()
+            .map(sanitize_windows_filename)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        let category = params.category_override.unwrap_or_else(|| {
+            if filename.is_empty() {
+                CategoryKind::General
+            } else {
+                infer_category(&filename, None)
+            }
+        });
+
+        let save_dir = if let Some(dir) = params.save_dir_override.clone() {
+            dir
+        } else if explicit_category && self.auto_route_categories() {
+            resolve_category_save_dir(categories, category)
+                .unwrap_or_else(|| self.default_save_dir().to_string_lossy().into_owned())
+        } else {
+            self.default_save_dir().to_string_lossy().into_owned()
+        };
+
+        let initial_state = match params.start_mode {
+            StartMode::Now | StartMode::Queue => DownloadState::Queued,
+            StartMode::Paused => DownloadState::Paused,
+        };
+
+        let max_connections = params
+            .max_connections
+            .unwrap_or_else(|| self.default_connections())
+            .clamp(1, 32);
+
+        let mut headers = params.headers;
+        let cookies = params.cookies;
+        let ephemeral_session = params.ephemeral_session;
+        let mut vault_entry = None;
+
+        // Strip embedded URL userinfo (`user:pass@`) before storing in SQLite or exposing in
+        // `DownloadSummary`, saving extracted credentials in the DPAPI-encrypted `CredentialVault`
+        // (or keeping them RAM-only when `ephemeral_session == true`).
+        if let Ok(parsed_url) = url::Url::parse(&params.url)
+            && (!parsed_url.username().is_empty() || parsed_url.password().is_some())
+        {
+            let user = percent_decode(parsed_url.username());
+            let pass = parsed_url
+                .password()
+                .map(percent_decode)
+                .unwrap_or_default();
+            if ephemeral_session {
+                let has_auth_hdr = headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"));
+                if !has_auth_hdr
+                    && matches!(parsed_url.scheme(), "http" | "https")
+                    && !user.is_empty()
+                {
+                    headers.insert("Authorization".to_string(), build_basic_header(&user, &pass));
+                }
+            } else if let Some(host) = parsed_url.host_str()
+                && !user.is_empty()
+            {
+                vault_entry = Some(CredentialEntry {
+                    scope: CredentialScope::Site,
+                    host: host.to_string(),
+                    realm: String::new(),
+                    scheme: None,
+                    domain: None,
+                    username: user,
+                    password: pass,
+                });
+            }
+        }
+
+        let safe_url = redact_url_userinfo(&params.url);
+        let safe_source_page_url = if ephemeral_session {
+            None
+        } else {
+            params.source_page_url.as_deref().map(redact_url_userinfo)
+        };
+
+        let url_path_lower = url::Url::parse(&safe_url)
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_else(|_| safe_url.to_ascii_lowercase());
+        let is_extractor_url = crate::media::is_ytdlp_extractor_url(&safe_url);
+        let ytdlp_ready = self.ytdlp_enabled()
+            && crate::media::resolve_ytdlp_binary_in(
+                self.ytdlp_path().as_deref(),
+                Some(self.tools_manager.managed_dir()),
+            )
+            .is_some();
+        let source_kind = if safe_url.to_ascii_lowercase().starts_with("ftp://")
+            || safe_url.to_ascii_lowercase().starts_with("ftps://")
+        {
+            SourceKind::Ftp
+        } else if url_path_lower.ends_with(".m3u8") {
+            SourceKind::Hls
+        } else if url_path_lower.ends_with(".mpd") {
+            SourceKind::Dash
+        } else if is_extractor_url && (ytdlp_ready || params.media_selection.is_some()) {
+            SourceKind::YtDlp
+        } else if params.media_selection.is_some() {
+            SourceKind::Hls
+        } else {
+            SourceKind::Http
+        };
+
+        let mut filename = filename;
+        let mut category = category;
+        if matches!(
+            source_kind,
+            SourceKind::Hls | SourceKind::Dash | SourceKind::YtDlp
+        ) {
+            let ext = params
+                .media_selection
+                .as_ref()
+                .map(|m| m.container.as_str())
+                .unwrap_or("mp4");
+            if filename.is_empty() {
+                filename = sanitize_windows_filename(&format!("video.{ext}"));
+            } else {
+                let lower_fn = filename.to_ascii_lowercase();
+                if lower_fn.ends_with(".m3u8") || lower_fn.ends_with(".mpd") {
+                    let stem = filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(&filename);
+                    filename = sanitize_windows_filename(&format!("{stem}.{ext}"));
+                } else if source_kind == SourceKind::YtDlp
+                    && !lower_fn.ends_with(&format!(".{ext}"))
+                    && !matches!(
+                        lower_fn.rsplit_once('.').map(|(_, e)| e),
+                        Some("mp4" | "mkv" | "webm" | "mp3" | "m4a" | "opus" | "flac")
+                    )
+                {
+                    filename = sanitize_windows_filename(&format!("{filename}.{ext}"));
+                }
+            }
+            if !explicit_category {
+                category = if matches!(ext, "mp3" | "m4a") {
+                    CategoryKind::Music
+                } else {
+                    CategoryKind::Video
+                };
+            }
+        }
+        let part_path = if filename.is_empty() {
+            String::new()
+        } else {
+            part_path_for(&PathBuf::from(&save_dir).join(&filename))
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let summary = DownloadSummary {
+            id,
+            url: safe_url,
+            source_page_url: safe_source_page_url,
+            filename,
+            save_dir,
+            category,
+            queue_id: params.queue_id,
+            state: initial_state,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            resumable: false,
+            max_connections,
+            active_connections: 0,
+            speed_bps: 0,
+            eta_seconds: None,
+            speed_limit_bps: params.speed_limit_bps,
+            source_kind,
+            etag: None,
+            last_modified: None,
+            expected_checksum: params.expected_checksum,
+            error: None,
+            link_refresh_armed: false,
+            created_at_ms: Utc::now().timestamp_millis(),
+            completed_at_ms: None,
+        };
+
+        let ephemeral = if ephemeral_session {
+            Some(EphemeralSecrets {
+                url: summary.url.clone(),
+                headers: headers.clone(),
+                cookies: cookies.clone(),
+                media_selection: params.media_selection.clone(),
+            })
+        } else {
+            None
+        };
+
+        let rec = PersistedDownload {
+            summary,
+            headers,
+            cookies,
+            part_path,
+            proxy: params.proxy,
+            ftp_mode: params.ftp_mode,
+            conflict_policy: params.conflict_policy,
+            explicit_save_dir,
+            explicit_category,
+            ephemeral_session,
+            media_selection: params.media_selection,
+        };
+
+        (rec, vault_entry, ephemeral)
+    }
+
+    fn attach_ephemeral_secrets(&self, rec: &mut PersistedDownload) {
+        if rec.ephemeral_session
+            && let Ok(guard) = self.ephemeral_secrets.lock()
+            && let Some(secrets) = guard.get(&rec.summary.id)
+        {
+            if rec.summary.url == "ephemeral://redacted" || rec.summary.url.is_empty() {
+                rec.summary.url = secrets.url.clone();
+            }
+            if rec.headers.is_empty() {
+                rec.headers = secrets.headers.clone();
+            }
+            if rec.cookies.is_empty() {
+                rec.cookies = secrets.cookies.clone();
+            }
+            if rec.media_selection.is_none() {
+                rec.media_selection = secrets.media_selection.clone();
+            }
+        }
+    }
+
+    fn decrement_queued(&self) {
+        let mut cur = self.queued_count.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.queued_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn active_count_in_queue(&self, queue_id: &str) -> usize {
+        self.running
+            .lock()
+            .map(|g| g.values().filter(|t| t.queue_id == queue_id).count())
+            .unwrap_or(0)
+    }
+
+    async fn pause_tasks_in_queue(&self, queue_id: &str) {
+        let tasks: Vec<RunningTask> = {
+            let Ok(mut guard) = self.running.lock() else {
+                return;
+            };
+            let ids: Vec<Uuid> = guard
+                .iter()
+                .filter(|(_, t)| t.queue_id == queue_id)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+        };
+        for t in &tasks {
+            t.cancel.cancel();
+        }
+        for t in tasks {
+            let _ = t.handle.await;
+        }
+    }
+
+    fn queue_limiter(&self, queue_id: &str, default_bps: Option<u64>) -> Arc<TokenBucket> {
+        if let Ok(mut guard) = self.queue_limiters.lock() {
+            if let Some(bucket) = guard.get(queue_id) {
+                return bucket.clone();
+            }
+            let bucket = Arc::new(TokenBucket::new(default_bps));
+            guard.insert(queue_id.to_string(), bucket.clone());
+            bucket
+        } else {
+            Arc::new(TokenBucket::new(default_bps))
+        }
+    }
+
+    fn set_queue_speed_limit(&self, queue_id: &str, bps: Option<u64>) {
+        if let Ok(mut guard) = self.queue_limiters.lock() {
+            if let Some(bucket) = guard.get(queue_id) {
+                bucket.set_limit(bps);
+            } else {
+                guard.insert(queue_id.to_string(), Arc::new(TokenBucket::new(bps)));
+            }
+        }
+    }
+
+    async fn promote_queue_by_id(
+        self: &Arc<Self>,
+        queue_id: &str,
+    ) -> Result<Vec<Uuid>, CoreError> {
+        let mut post_action_to_spawn: Option<QueueConfig> = None;
+        let started = {
+            let _promote_guard = self.promote_lock.lock().await;
+            let Some(mut queue) = self.db.get_queue_async(queue_id).await? else {
+                return Ok(Vec::new());
+            };
+            if !queue.running {
+                return Ok(Vec::new());
+            }
+            let started = self.promote_queue_slots_locked(&queue).await?;
+            let active = self.active_count_in_queue(&queue.id);
+            let queued = self
+                .db
+                .load_queued_in_queue_async(&queue.id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if active == 0 && queued == 0 {
+                let stats = self
+                    .queue_run_stats
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.remove(&queue.id))
+                    .unwrap_or_default();
+                queue.running = false;
+                let _ = self.db.upsert_queue_async(queue.clone()).await;
+                let _ = self
+                    .events_tx
+                    .send(ServerEvent::QueueUpdated { queue: queue.clone() });
+                let should_trigger_power = queue.post_action != PostQueueAction::None
+                    && stats.started > 0
+                    && (stats.completed > 0
+                        || (self.cfg.trigger_post_action_on_all_failed && stats.failed > 0));
+                if should_trigger_power {
+                    post_action_to_spawn = Some(queue);
+                }
+            }
+            started
+        };
+        if let Some(q) = post_action_to_spawn {
+            spawn_post_queue_action(self.clone(), q);
+        }
+        Ok(started)
+    }
+
+    async fn promote_queue_slots_locked(
+        self: &Arc<Self>,
+        queue: &QueueConfig,
+    ) -> Result<Vec<Uuid>, CoreError> {
+        let active = self.active_count_in_queue(&queue.id);
+        let max_slots = queue.max_concurrent.max(1) as usize;
+        if active >= max_slots {
+            return Ok(Vec::new());
+        }
+        let open_slots = max_slots - active;
+        let queued = self.db.load_queued_in_queue_async(&queue.id).await?;
+        let mut started = Vec::new();
+
+        for mut rec in queued.into_iter().take(open_slots) {
+            let id = rec.summary.id;
+            if self
+                .running
+                .lock()
+                .map(|g| g.contains_key(&id))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            self.attach_ephemeral_secrets(&mut rec);
+            self.decrement_queued();
+            let part_exists = if rec.part_path.is_empty() {
+                false
+            } else {
+                tokio::fs::try_exists(crate::storage::file::to_windows_extended_path(Path::new(
+                    &rec.part_path,
+                )))
+                .await
+                .unwrap_or(false)
+            };
+            let media_scratch_exists = matches!(
+                rec.summary.source_kind,
+                SourceKind::YtDlp | SourceKind::Hls | SourceKind::Dash
+            ) && !rec.summary.save_dir.is_empty()
+                && tokio::fs::try_exists(crate::storage::file::to_windows_extended_path(
+                    &PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id)),
+                ))
+                .await
+                .unwrap_or(false);
+            let is_resume =
+                (rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists;
+            self.spawn_supervisor_async(rec, is_resume, Some(queue))
+                .await?;
+            started.push(id);
+        }
+
+        if !started.is_empty()
+            && let Ok(mut stats) = self.queue_run_stats.lock()
+        {
+            let entry = stats.entry(queue.id.clone()).or_default();
+            entry.started = entry.started.saturating_add(started.len() as u32);
+        }
+
+        Ok(started)
+    }
+
+    fn spawn_supervisor(
+        self: &Arc<Self>,
+        rec: PersistedDownload,
+        is_resume: bool,
+        queue_override: Option<&QueueConfig>,
+    ) -> Result<(), CoreError> {
+        let id = rec.summary.id;
+        if self
+            .running
+            .lock()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        // Transition out of `queued` synchronously in SQLite before spawning so the
+        // background scheduler can never double-promote the same download row.
+        if rec.summary.state == DownloadState::Queued {
+            self.db
+                .update_download_state(id, DownloadState::Probing, None, None)?;
+        }
+        let loaded_queue = if queue_override.is_none() {
+            self.db.get_queue(&rec.summary.queue_id).ok().flatten()
+        } else {
+            None
+        };
+        let eff_queue = queue_override.or(loaded_queue.as_ref());
+        self.spawn_supervisor_inner(rec, is_resume, eff_queue)
+    }
+
+    async fn spawn_supervisor_async(
+        self: &Arc<Self>,
+        rec: PersistedDownload,
+        is_resume: bool,
+        queue_override: Option<&QueueConfig>,
+    ) -> Result<(), CoreError> {
+        let id = rec.summary.id;
+        if self
+            .running
+            .lock()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        if rec.summary.state == DownloadState::Queued {
+            self.db
+                .update_download_state_async(id, DownloadState::Probing, None, None)
+                .await?;
+        }
+        let loaded_queue = if queue_override.is_none() {
+            self.db
+                .get_queue_async(&rec.summary.queue_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let eff_queue = queue_override.or(loaded_queue.as_ref());
+        self.spawn_supervisor_inner(rec, is_resume, eff_queue)
+    }
+
+    fn spawn_supervisor_inner(
+        self: &Arc<Self>,
+        rec: PersistedDownload,
+        is_resume: bool,
+        eff_queue: Option<&QueueConfig>,
+    ) -> Result<(), CoreError> {
+        let id = rec.summary.id;
+        let queue_id = rec.summary.queue_id.clone();
+        let cancel = self.shutdown.child_token();
+
+        let queue_limiter = self.queue_limiter(&queue_id, eff_queue.and_then(|q| q.speed_limit_bps));
+        let item_limiter = Arc::new(TokenBucket::new(rec.summary.speed_limit_bps));
+        let limiter = HierarchicalLimiter::new(
+            self.global_limiter.clone(),
+            queue_limiter,
+            item_limiter.clone(),
+        );
+        let max_connections = Arc::new(AtomicU32::new(rec.summary.max_connections.clamp(1, 32)));
+        let max_connections_notify = Arc::new(Notify::new());
+
+        let telemetry = Arc::new(ActiveTelemetry::new(
+            id,
+            rec.summary.total_bytes,
+            rec.summary.downloaded_bytes,
+            rec.summary.state,
+        ));
+
+        let client = self.client.clone();
+        let default_proxy = self.default_proxy();
+        let db = self.db.clone();
+        let vault = self.db.vault()?;
+        let events_tx = self.events_tx.clone();
+        let inner_weak = Arc::downgrade(self);
+        let sup_cancel = cancel.clone();
+        let antivirus = self
+            .antivirus
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let active_ytdlp_queue = {
+            let mut map = self
+                .active_ytdlp_queues
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.entry(queue_id.clone())
+                .or_insert_with(|| Arc::new(AtomicU32::new(0)))
+                .clone()
+        };
+        let sup_cfg = SupervisorConfig {
+            max_retries: eff_queue
+                .map(|q| q.max_retries)
+                .unwrap_or(self.cfg.max_retries),
+            retry_base_delay_ms: self.cfg.retry_base_delay_ms,
+            checkpoint_interval_ms: self.cfg.checkpoint_interval_ms,
+            auto_route_categories: self.auto_route_categories(),
+            antivirus,
+            ffmpeg_path: self.ffmpeg_path(),
+            ytdlp_path: self.ytdlp_path(),
+            deno_path: self.deno_path(),
+            managed_tools_dir: Some(self.tools_manager.managed_dir().to_path_buf()),
+            active_ytdlp_global: self.active_ytdlp_global.clone(),
+            active_ytdlp_queue,
+            pending_sync_commits: self.pending_sync_commits.clone(),
+        };
+
+        // Hold `self.running` across `tokio::spawn` and `guard.insert(id, ...)` so a fast-failing
+        // task can NEVER execute `guard.remove(&id)` before `id` has been inserted.
+        let mut guard = self
+            .running
+            .lock()
+            .map_err(|_| CoreError::Internal("running map poisoned".to_string()))?;
+        if guard.contains_key(&id) {
+            return Ok(());
+        }
+
+        if let Ok(mut telem_guard) = self.active_telemetry.lock() {
+            telem_guard.insert(id, telemetry.clone());
+        }
+        self.telemetry_ctrl.notify_activity();
+
+        let hook_queue_id = queue_id.clone();
+        let sup_max_conns = max_connections.clone();
+        let sup_max_conns_notify = max_connections_notify.clone();
+        let handle = tokio::spawn(async move {
+            let final_summary = run_download_supervisor(
+                rec,
+                is_resume,
+                client,
+                default_proxy,
+                db,
+                vault,
+                limiter,
+                sup_max_conns,
+                sup_max_conns_notify,
+                telemetry,
+                events_tx,
+                sup_cancel,
+                sup_cfg,
+            )
+            .await;
+
+            if let Some(inner) = inner_weak.upgrade() {
+                if let Ok(mut stats) = inner.queue_run_stats.lock()
+                    && let Some(entry) = stats.get_mut(&hook_queue_id)
+                {
+                    match final_summary.state {
+                        DownloadState::Completed => {
+                            entry.completed = entry.completed.saturating_add(1);
+                        }
+                        DownloadState::Error => {
+                            entry.failed = entry.failed.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                if final_summary.state == DownloadState::Completed
+                    && let Ok(mut guard) = inner.ephemeral_secrets.lock()
+                {
+                    guard.remove(&id);
+                }
+                if let Ok(mut guard) = inner.running.lock() {
+                    guard.remove(&id);
+                }
+                if let Ok(mut guard) = inner.active_telemetry.lock() {
+                    guard.remove(&id);
+                }
+                inner.telemetry_ctrl.notify_activity();
+                if !inner.shutdown.is_cancelled() {
+                    let _ = inner.promote_queue_by_id(&hook_queue_id).await;
+                }
+                inner.scheduler_wake.notify_one();
+            }
+        });
+
+        guard.insert(
+            id,
+            RunningTask {
+                queue_id,
+                cancel,
+                handle,
+                item_limiter,
+                max_connections,
+                max_connections_notify,
+            },
+        );
+        Ok(())
+    }
+
+    async fn shutdown_graceful(&self) {
+        self.shutdown.cancel();
+        if let Ok(mut grabbers) = self.running_grabbers.lock() {
+            for (_, (_, tok)) in grabbers.drain() {
+                tok.cancel();
+            }
+        }
+        if let Ok(mut cancels) = self.post_action_cancels.lock() {
+            for (_, (_, tok)) in cancels.drain() {
+                tok.cancel();
+            }
+        }
+        let tasks: Vec<RunningTask> = {
+            let Ok(mut guard) = self.running.lock() else {
+                return;
+            };
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for t in &tasks {
+            t.cancel.cancel();
+        }
+        for t in tasks {
+            let _ = t.handle.await;
+        }
+        if let Ok(mut guard) = self.ephemeral_secrets.lock() {
+            guard.clear();
+        }
+    }
+}
+
+async fn run_scheduler_loop(inner: Arc<EngineInner>) {
+    let tick_dur = Duration::from_millis(inner.cfg.scheduler_tick_ms.max(25));
+
+    loop {
+        if inner.shutdown.is_cancelled() {
+            break;
+        }
+
+        if let Ok(queues) = inner.db.list_queues_async().await {
+            let now = Local::now();
+            for q_snapshot in queues {
+                let mut should_pause_queue = false;
+                let mut post_action_to_spawn: Option<QueueConfig> = None;
+
+                {
+                    let _promote_guard = inner.promote_lock.lock().await;
+                    let Ok(Some(mut q)) = inner.db.get_queue_async(&q_snapshot.id).await else {
+                        continue;
+                    };
+
+                    // 1. Evaluate schedule window transitions in local wall-clock time
+                    match evaluate_schedule_window(&q.schedule, now) {
+                        ScheduleDecision::Active => {
+                            let win_key = active_window_key(&q.schedule, now);
+                            let suppressed = inner
+                                .suppressed_schedule_windows
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.get(&q.id).cloned())
+                                .is_some_and(|k| Some(k) == win_key);
+
+                            if !suppressed {
+                                if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
+                                    sup.remove(&q.id);
+                                }
+                                let mut changed = false;
+                                // Disarm one-shot `start_at_ms` once triggered so later additions
+                                // do not auto-start indefinitely.
+                                if disarm_one_shot(&mut q.schedule) {
+                                    changed = true;
+                                }
+                                if !q.running {
+                                    let has_queued = inner
+                                        .db
+                                        .load_queued_in_queue_async(&q.id)
+                                        .await
+                                        .map(|v| !v.is_empty())
+                                        .unwrap_or(false);
+                                    if has_queued {
+                                        q.running = true;
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    let _ = inner.db.upsert_queue_async(q.clone()).await;
+                                    let _ = inner
+                                        .events_tx
+                                        .send(ServerEvent::QueueUpdated { queue: q.clone() });
+                                }
+                            }
+                        }
+                        ScheduleDecision::Inactive => {
+                            if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
+                                sup.remove(&q.id);
+                            }
+                            if q.schedule.enabled && q.running {
+                                q.running = false;
+                                let _ = inner.db.upsert_queue_async(q.clone()).await;
+                                let _ = inner
+                                    .events_tx
+                                    .send(ServerEvent::QueueUpdated { queue: q.clone() });
+                                should_pause_queue = true;
+                            }
+                        }
+                        ScheduleDecision::Disabled => {
+                            if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
+                                sup.remove(&q.id);
+                            }
+                        }
+                    }
+
+                    // 2. Enforce per-queue max_concurrent slots for running queues
+                    if !should_pause_queue && q.running {
+                        let _ = inner.promote_queue_slots_locked(&q).await;
+
+                        let active = inner.active_count_in_queue(&q.id);
+                        let queued = inner
+                            .db
+                            .load_queued_in_queue_async(&q.id)
+                            .await
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+
+                        // 3. Queue drained -> mark stopped & schedule post-queue action with cancellable grace timer
+                        if active == 0 && queued == 0 {
+                            let stats = inner
+                                .queue_run_stats
+                                .lock()
+                                .ok()
+                                .and_then(|mut s| s.remove(&q.id))
+                                .unwrap_or_default();
+
+                            q.running = false;
+                            let _ = inner.db.upsert_queue_async(q.clone()).await;
+                            let _ = inner
+                                .events_tx
+                                .send(ServerEvent::QueueUpdated { queue: q.clone() });
+
+                            let should_trigger_power = q.post_action != PostQueueAction::None
+                                && stats.started > 0
+                                && (stats.completed > 0
+                                    || (inner.cfg.trigger_post_action_on_all_failed
+                                        && stats.failed > 0));
+                            if should_trigger_power {
+                                post_action_to_spawn = Some(q.clone());
+                            }
+                        }
+                    }
+                }
+
+                if should_pause_queue {
+                    inner.pause_tasks_in_queue(&q_snapshot.id).await;
+                    continue;
+                }
+                if let Some(q) = post_action_to_spawn {
+                    spawn_post_queue_action(inner.clone(), q);
+                }
+            }
+        }
+
+        // 4. Evaluate due periodic sync items & scheduled Grabber Projects (non-blocking background triggers)
+        let now_ms = Utc::now().timestamp_millis();
+        let _ = evaluate_due_periodic_sync(inner.clone(), now_ms, false).await;
+
+        tokio::select! {
+            _ = inner.shutdown.cancelled() => break,
+            _ = inner.scheduler_wake.notified() => {}
+            _ = tokio::time::sleep(tick_dur) => {}
+        }
+    }
+}
+
+fn try_register_grabber_run(
+    inner: &Arc<EngineInner>,
+    project_id: &str,
+) -> Option<(Uuid, CancellationToken)> {
+    let mut guard = inner.running_grabbers.lock().ok()?;
+    if guard.contains_key(project_id) {
+        return None;
+    }
+    let run_id = Uuid::now_v7();
+    let tok = inner.shutdown.child_token();
+    guard.insert(project_id.to_string(), (run_id, tok.clone()));
+    Some((run_id, tok))
+}
+
+fn release_grabber_run(inner: &Arc<EngineInner>, project_id: &str, run_id: Uuid) {
+    if let Ok(mut guard) = inner.running_grabbers.lock()
+        && guard.get(project_id).is_some_and(|(id, _)| *id == run_id)
+    {
+        guard.remove(project_id);
+    }
+}
+
+struct GrabberRunGuard {
+    inner: Arc<EngineInner>,
+    project_id: String,
+    run_id: Uuid,
+}
+
+impl Drop for GrabberRunGuard {
+    fn drop(&mut self) {
+        release_grabber_run(&self.inner, &self.project_id, self.run_id);
+    }
+}
+
+async fn execute_grabber_project_with_run(
+    inner: Arc<EngineInner>,
+    project_id: &str,
+    pre_registered: Option<(Uuid, CancellationToken)>,
+) -> Result<GrabberRunReport, CoreError> {
+    let (run_id, cancel) = match pre_registered {
+        Some(pair) => pair,
+        None => {
+            let run_id = Uuid::now_v7();
+            let cancel = inner.shutdown.child_token();
+            if let Ok(mut guard) = inner.running_grabbers.lock()
+                && let Some((_, prev)) = guard.insert(project_id.to_string(), (run_id, cancel.clone()))
+            {
+                prev.cancel();
+            }
+            (run_id, cancel)
+        }
+    };
+    let _run_guard = GrabberRunGuard {
+        inner: inner.clone(),
+        project_id: project_id.to_string(),
+        run_id,
+    };
+
+    let mut project = inner
+        .db
+        .get_grabber_project_async(project_id.to_string())
+        .await?
+        .ok_or_else(|| CoreError::ResourceNotFound(format!("grabber project '{project_id}'")))?;
+
+    let prior_list = inner
+        .db
+        .list_grabber_assets_async(project_id.to_string())
+        .await
+        .unwrap_or_default();
+    let prior_map: HashMap<String, GrabberAsset> = prior_list
+        .into_iter()
+        .map(|a| (a.url.clone(), a))
+        .collect();
+
+    // Use a non-redirecting HTTP client for Site Grabber so every redirect hop is validated
+    // against DomainScope, robots.txt, and SSRF boundaries before following.
+    let client = crate::net::proxy::build_http_client_no_redirect_with_proxy(
+        inner.default_proxy().as_ref(),
+    )?;
+
+    let events_tx = inner.events_tx.clone();
+    let mut progress_proj = project.clone();
+    let crawl_res = crate::grabber::run_grabber_crawl(
+        &project,
+        &client,
+        &prior_map,
+        cancel.clone(),
+        |state, pages, matched, dl, skipped| {
+            progress_proj.state = state;
+            progress_proj.pages_crawled = pages;
+            progress_proj.assets_matched = matched;
+            progress_proj.assets_downloaded = dl;
+            progress_proj.assets_skipped_unchanged = skipped;
+            let _ = events_tx.send(ServerEvent::GrabberUpdated {
+                project: progress_proj.clone(),
+            });
+        },
+    )
+    .await;
+
+    let now_ms = Utc::now().timestamp_millis();
+    match crawl_res {
+        Ok(report) => {
+            project.state = report.state;
+            project.pages_crawled = report.pages_crawled;
+            project.assets_matched = report.assets_matched;
+            project.assets_downloaded = report.assets_downloaded;
+            project.assets_skipped_unchanged = report.assets_skipped_unchanged;
+            project.last_error = report.error.clone();
+            project.last_run_at_ms = Some(now_ms);
+            if project.sync.enabled {
+                project.sync.last_sync_ms = Some(now_ms);
+                project.sync.next_sync_ms =
+                    crate::grabber::compute_next_sync_ms(&project.sync, now_ms);
+            }
+            let _ = inner
+                .db
+                .upsert_grabber_project_async(project.clone())
+                .await;
+            if !report.assets.is_empty() {
+                let _ = inner
+                    .db
+                    .upsert_grabber_assets_async(project.id.clone(), report.assets.clone())
+                    .await;
+            }
+            let _ = inner
+                .events_tx
+                .send(ServerEvent::GrabberUpdated { project });
+            Ok(report)
+        }
+        Err(err) => {
+            project.state = GrabberRunState::Error;
+            project.last_error = Some(err.to_string());
+            project.last_run_at_ms = Some(now_ms);
+            if project.sync.enabled {
+                project.sync.last_sync_ms = Some(now_ms);
+                project.sync.next_sync_ms =
+                    crate::grabber::compute_next_sync_ms(&project.sync, now_ms);
+            }
+            let _ = inner
+                .db
+                .upsert_grabber_project_async(project.clone())
+                .await;
+            let _ = inner
+                .events_tx
+                .send(ServerEvent::GrabberUpdated { project });
+            Err(err)
+        }
+    }
+}
+
+async fn execute_sync_item(
+    inner: Arc<EngineInner>,
+    id: &str,
+) -> Result<SyncCheckOutcome, CoreError> {
+    struct SyncGuard {
+        inner: Arc<EngineInner>,
+        id: String,
+    }
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.inner.running_syncs.lock() {
+                g.remove(&self.id);
+            }
+        }
+    }
+
+    let acquired = {
+        let mut guard = inner
+            .running_syncs
+            .lock()
+            .map_err(|_| CoreError::Internal("running_syncs mutex poisoned".to_string()))?;
+        guard.insert(id.to_string())
+    };
+    if !acquired {
+        let existing = inner.db.get_sync_item_async(id.to_string()).await?;
+        let url = existing.as_ref().map(|i| i.url.clone()).unwrap_or_default();
+        return Ok(SyncCheckOutcome {
+            id: id.to_string(),
+            url,
+            updated: false,
+            status: "in_progress".to_string(),
+            download_id: existing.and_then(|i| i.last_download_id),
+            etag: None,
+            last_modified: None,
+            message: Some("Sync check already in progress".to_string()),
+        });
+    }
+    let _sync_guard = SyncGuard {
+        inner: inner.clone(),
+        id: id.to_string(),
+    };
+
+    let mut item = inner
+        .db
+        .get_sync_item_async(id.to_string())
+        .await?
+        .ok_or_else(|| CoreError::ResourceNotFound(format!("sync item '{id}'")))?;
+
+    // Skip if the previous sync download for this tracked URL is still actively running
+    if let Some(prev_dl_id) = item.last_download_id
+        && inner
+            .running
+            .lock()
+            .ok()
+            .is_some_and(|r| r.contains_key(&prev_dl_id))
+    {
+        return Ok(SyncCheckOutcome {
+            id: item.id,
+            url: item.url,
+            updated: false,
+            status: "in_progress".to_string(),
+            download_id: Some(prev_dl_id),
+            etag: item.last_etag,
+            last_modified: item.last_modified,
+            message: Some("Previous sync download still active".to_string()),
+        });
+    }
+
+    let client = match inner.default_proxy() {
+        Some(ref p) => build_http_client_with_proxy(Some(p))?,
+        None => inner.client.clone(),
+    };
+
+    // Determine whether the previously downloaded file still exists locally
+    let local_exists = if let Some(ref fname) = item.filename {
+        crate::storage::file::to_windows_extended_path(&Path::new(&item.save_dir).join(fname))
+            .is_file()
+    } else if let Some(prev_id) = item.last_download_id
+        && let Ok(Some(prev)) = inner.db.load_download_async(prev_id).await
+    {
+        crate::storage::file::to_windows_extended_path(
+            &Path::new(&prev.summary.save_dir).join(&prev.summary.filename),
+        )
+        .is_file()
+    } else {
+        false
+    };
+
+    let now_ms = Utc::now().timestamp_millis();
+    let check_res = crate::sync::check_url_freshness(&client, &item, local_exists).await;
+
+    match check_res {
+        Ok(probe) => {
+            item.sync.last_sync_ms = Some(now_ms);
+            if item.sync.enabled {
+                item.sync.next_sync_ms = crate::grabber::compute_next_sync_ms(&item.sync, now_ms);
+            }
+
+            if !probe.updated {
+                item.last_status = "unchanged".to_string();
+                item.last_error = None;
+                let _ = inner.db.upsert_sync_item_async(item.clone()).await;
+                let _ = inner
+                    .events_tx
+                    .send(ServerEvent::SyncUpdated { item: item.clone() });
+                return Ok(SyncCheckOutcome {
+                    id: item.id,
+                    url: item.url,
+                    updated: false,
+                    status: "unchanged".to_string(),
+                    download_id: item.last_download_id,
+                    etag: item.last_etag,
+                    last_modified: item.last_modified,
+                    message: Some(probe.reason),
+                });
+            }
+
+            // Enqueue download as Paused first so `pending_sync_commits` is registered
+            // deterministically BEFORE starting execution, guaranteeing validators are
+            // committed only once the transfer actually completes.
+            let engine_handle = DownloadEngine {
+                inner: inner.clone(),
+            };
+            let mut params = AddDownloadParams::new(item.url.clone());
+            params.filename_override = item.filename.clone();
+            params.save_dir_override = Some(item.save_dir.clone());
+            params.queue_id = item.queue_id.clone();
+            params.start_mode = StartMode::Paused;
+            params.conflict_policy = ConflictPolicy::Overwrite;
+
+            let summary = engine_handle.add_download_async(params).await?;
+
+            if let Ok(mut guard) = inner.pending_sync_commits.lock() {
+                guard.insert(
+                    summary.id,
+                    PendingSyncCommit {
+                        sync_item_id: item.id.clone(),
+                        etag: probe.etag.clone(),
+                        last_modified: probe.last_modified.clone(),
+                        content_length: probe.content_length,
+                    },
+                );
+            }
+
+            item.last_download_id = Some(summary.id);
+            item.last_status = "downloading".to_string();
+            item.last_error = None;
+            let _ = inner.db.upsert_sync_item_async(item.clone()).await;
+            let _ = inner
+                .events_tx
+                .send(ServerEvent::SyncUpdated { item: item.clone() });
+
+            engine_handle.resume_async(summary.id, true).await?;
+
+            Ok(SyncCheckOutcome {
+                id: item.id,
+                url: item.url,
+                updated: true,
+                status: "updated".to_string(),
+                download_id: Some(summary.id),
+                etag: probe.etag,
+                last_modified: probe.last_modified,
+                message: Some(probe.reason),
+            })
+        }
+        Err(err) => {
+            item.sync.last_sync_ms = Some(now_ms);
+            if item.sync.enabled {
+                item.sync.next_sync_ms = crate::grabber::compute_next_sync_ms(&item.sync, now_ms);
+            }
+            item.last_status = "error".to_string();
+            item.last_error = Some(err.to_string());
+            let _ = inner.db.upsert_sync_item_async(item.clone()).await;
+            let _ = inner
+                .events_tx
+                .send(ServerEvent::SyncUpdated { item: item.clone() });
+            Ok(SyncCheckOutcome {
+                id: item.id,
+                url: item.url,
+                updated: false,
+                status: "error".to_string(),
+                download_id: item.last_download_id,
+                etag: item.last_etag,
+                last_modified: item.last_modified,
+                message: Some(err.to_string()),
+            })
+        }
+    }
+}
+
+async fn evaluate_due_periodic_sync(
+    inner: Arc<EngineInner>,
+    now_ms: i64,
+    await_tasks: bool,
+) -> Result<Vec<SyncCheckOutcome>, CoreError> {
+    let mut outcomes = Vec::new();
+
+    if let Ok(items) = inner.db.list_sync_items_async().await {
+        for item in items {
+            if !item.sync.enabled || item.sync.frequency == SyncFrequency::Manual {
+                continue;
+            }
+            let due = item.sync.next_sync_ms.is_none_or(|t| now_ms >= t);
+            if !due {
+                continue;
+            }
+            if await_tasks {
+                if let Ok(out) = execute_sync_item(inner.clone(), &item.id).await {
+                    outcomes.push(out);
+                }
+            } else {
+                let already_running = inner
+                    .running_syncs
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| s.contains(&item.id));
+                if already_running {
+                    continue;
+                }
+                // Advance next_sync_ms optimistically before spawning so slow hosts never
+                // stall `run_scheduler_loop` or re-trigger on the next 500 ms tick.
+                let mut updated = item.clone();
+                updated.sync.next_sync_ms =
+                    crate::grabber::compute_next_sync_ms(&updated.sync, now_ms);
+                let _ = inner.db.upsert_sync_item_async(updated).await;
+                let inner_c = inner.clone();
+                let sid = item.id.clone();
+                tokio::spawn(async move {
+                    let _ = execute_sync_item(inner_c, &sid).await;
+                });
+            }
+        }
+    }
+
+    if let Ok(projects) = inner.db.list_grabber_projects_async().await {
+        for proj in projects {
+            if !proj.sync.enabled || proj.sync.frequency == SyncFrequency::Manual {
+                continue;
+            }
+            let due = proj.sync.next_sync_ms.is_none_or(|t| now_ms >= t);
+            if !due {
+                continue;
+            }
+            let already_running = inner
+                .running_grabbers
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains_key(&proj.id));
+            if already_running {
+                continue;
+            }
+            if await_tasks {
+                let _ = execute_grabber_project_with_run(inner.clone(), &proj.id, None).await;
+            } else {
+                let Some((run_id, cancel)) = try_register_grabber_run(&inner, &proj.id) else {
+                    continue;
+                };
+                // Advance next_sync_ms optimistically before spawning so the next scheduler tick
+                // never double-triggers the same project.
+                let mut updated = proj.clone();
+                updated.sync.next_sync_ms =
+                    crate::grabber::compute_next_sync_ms(&updated.sync, now_ms);
+                let _ = inner.db.upsert_grabber_project_async(updated).await;
+                let inner_c = inner.clone();
+                let pid = proj.id.clone();
+                tokio::spawn(async move {
+                    let _ = execute_grabber_project_with_run(inner_c, &pid, Some((run_id, cancel))).await;
+                });
+            }
+        }
+    }
+
+    Ok(outcomes)
+}
+
+fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
+    let gen_id = inner.post_action_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let grace_tok = inner.shutdown.child_token();
+    if let Ok(mut guard) = inner.post_action_cancels.lock()
+        && let Some((_, prev)) = guard.insert(queue.id.clone(), (gen_id, grace_tok.clone()))
+    {
+        prev.cancel();
+    }
+
+    let _ = inner.events_tx.send(ServerEvent::PostQueueActionPending {
+        queue_id: queue.id.clone(),
+        action: queue.post_action.clone(),
+        grace_secs: queue.post_action_grace_secs,
+    });
+
+    tokio::spawn(async move {
+        let grace = Duration::from_secs(u64::from(queue.post_action_grace_secs));
+        let cancelled = tokio::select! {
+            _ = grace_tok.cancelled() => true,
+            _ = tokio::time::sleep(grace) => false,
+        };
+
+        // Only remove our own generation entry so a replaced old task can never delete
+        // a newer task's cancellation token.
+        if let Ok(mut guard) = inner.post_action_cancels.lock()
+            && guard.get(&queue.id).is_some_and(|(id, _)| *id == gen_id)
+        {
+            guard.remove(&queue.id);
+        }
+
+        if cancelled {
+            return;
+        }
+
+        let executor = inner.cfg.power_executor.clone();
+        let action = queue.post_action.clone();
+        let _ = tokio::task::spawn_blocking(move || executor.execute(&action)).await;
+    });
+}

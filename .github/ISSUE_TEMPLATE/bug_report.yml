@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a crash, download issue, UI glitch, or browser extension bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+      placeholder: Describe the issue...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Open Zing and click Add URL
+        2. Paste ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: zing_version
+    attributes:
+      label: Zing version
+      description: Check Settings -> About inside Zing.
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows version
+      description: Run `winver` to see your Windows version and OS build.
+      placeholder: "Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Install type
+      options:
+        - NSIS Setup (.exe)
+        - MSI Installer (.msi)
+        - Portable (.zip)
+        - Built from source
+    validations:
+      required: true
+
+  - type: dropdown
+    id: browser
+    attributes:
+      label: Browser (if relevant)
+      options:
+        - Not applicable (desktop app only)
+        - Google Chrome
+        - Microsoft Edge
+        - Brave
+        - Mozilla Firefox
+        - Other Chromium browser
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & diagnostic output
+      description: >
+        Paste any error messages from the Inspector Drawer (Headers & Log tab),
+        crash logs from `%LOCALAPPDATA%\Zing\logs\crash.log` (or `.\data\logs\crash.log` in Portable mode),
+        or extension console output. Please redact cookies, tokens, or private URLs.
+      render: text
+    validations:
+      required: false

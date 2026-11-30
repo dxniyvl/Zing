@@ -1,0 +1,28 @@
+{
+  "name": "zing-monorepo",
+  "version": "1.0.0",
+  "author": "dxniyvl",
+  "repository": "https://github.com/dxniyvl/zing",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev:desktop": "pnpm --filter @zing/desktop tauri dev",
+    "build:desktop": "npm --prefix apps/desktop run build",
+    "dev:extension:chrome": "pnpm --filter @zing/extension dev:chrome",
+    "dev:extension:firefox": "pnpm --filter @zing/extension dev:firefox",
+    "build:extension": "npm --prefix apps/extension run build",
+    "build": "npm --prefix packages/protocol run typecheck && npm --prefix apps/desktop run build && npm --prefix apps/extension run build",
+    "test": "npm --prefix apps/desktop test && npm --prefix apps/extension test",
+    "typecheck": "npm --prefix packages/protocol run typecheck && npm --prefix apps/desktop run typecheck && npm --prefix apps/extension run typecheck",
+    "package:windows": "powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
+    "package:portable": "powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -PortableOnly",
+    "lint": "pnpm -r lint"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

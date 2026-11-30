@@ -1,0 +1,837 @@
+import React, { useEffect, useState } from "react";
+import { motion } from "motion/react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  Clock,
+  Film,
+  FolderOpen,
+  HardDrive,
+  ListVideo,
+  Loader2,
+  Music,
+  Play,
+  Search,
+  Subtitles,
+  X,
+} from "lucide-react";
+import type {
+  AddDownloadParams,
+  CategoryKind,
+  ConflictPolicy,
+  MediaManifestSummary,
+  MediaPlaylistSummary,
+  MediaSelection,
+  MediaVideoVariant,
+  ProbeResult,
+  QueueConfig,
+} from "@zing/protocol";
+import { formatBytes } from "../lib/format";
+import { api, isTauriRuntime } from "../lib/ipc";
+import { looksLikeMediaManifestUrl, looksLikePlaylistUrl } from "../lib/mediaUrl";
+import { useI18n } from "../i18n";
+import { useZingMotion } from "../lib/motion";
+
+interface AddDownloadModalProps {
+  initialUrl?: string;
+  defaultSaveDir: string;
+  defaultConnections: number;
+  queues: QueueConfig[];
+  reducedMotion: string;
+  onClose: () => void;
+  onSubmitted: (params: AddDownloadParams) => Promise<void>;
+  onSubmittedBatch?: (
+    items: AddDownloadParams[],
+    queueId?: string,
+    startImmediately?: boolean
+  ) => Promise<void>;
+  onOpenZipPreview: (url: string) => void;
+}
+
+const CATEGORY_OPTIONS: CategoryKind[] = [
+  "general",
+  "compressed",
+  "documents",
+  "music",
+  "programs",
+  "video",
+];
+
+type MediaContainer = "mp4" | "mkv" | "m4a" | "mp3";
+
+function sanitizeMediaFilename(title: string, ext: string): string {
+  const clean = title
+    .replace(/[<>:"/\\|?*]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  return `${clean || "video"}.${ext}`;
+}
+
+function formatDuration(secs?: number | null): string {
+  if (secs == null || !Number.isFinite(secs) || secs <= 0) return "--:--";
+  const total = Math.round(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatVariantOption(v: MediaVideoVariant): string {
+  const highFps = v.fps != null && v.fps >= 50 ? `${Math.round(v.fps)}` : "";
+  const res =
+    v.height >= 2160
+      ? `4K${highFps}`
+      : v.height > 0
+        ? `${v.height}p${highFps}`
+        : v.bandwidth_bps > 0
+          ? `${Math.round(v.bandwidth_bps / 1000)}k`
+          : "Best";
+  const codec = v.vcodec && v.vcodec !== "none" ? ` · ${v.vcodec.split(".")[0]}` : "";
+  const size = v.estimated_bytes != null ? ` (${formatBytes(v.estimated_bytes)})` : "";
+  return `${res}${codec}${size}`;
+}
+
+export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
+  initialUrl = "",
+  defaultSaveDir,
+  defaultConnections,
+  queues,
+  reducedMotion,
+  onClose,
+  onSubmitted,
+  onSubmittedBatch,
+  onOpenZipPreview,
+}) => {
+  const { t } = useI18n();
+  const { silk, exit, reduced } = useZingMotion(reducedMotion);
+
+  const [url, setUrl] = useState(initialUrl);
+  const [filename, setFilename] = useState("");
+  const [saveDir, setSaveDir] = useState(defaultSaveDir);
+  const [category, setCategory] = useState<CategoryKind>("general");
+  const [queueId, setQueueId] = useState(queues[0]?.id ?? "main");
+  const [connections, setConnections] = useState(defaultConnections);
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>("auto_rename");
+  const [checksumAlgo, setChecksumAlgo] = useState<"sha256" | "md5">("sha256");
+  const [checksumHex, setChecksumHex] = useState("");
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState<ProbeResult | null>(null);
+  const [mediaManifest, setMediaManifest] = useState<MediaManifestSummary | null>(null);
+  const [playlist, setPlaylist] = useState<MediaPlaylistSummary | null>(null);
+  const [selectedPlaylistIndices, setSelectedPlaylistIndices] = useState<Set<number>>(new Set());
+  const [selectedVariantId, setSelectedVariantId] = useState<string>("");
+  const [selectedAudioId, setSelectedAudioId] = useState<string>("");
+  const [selectedSubtitles, setSelectedSubtitles] = useState<string[]>([]);
+  const [mediaContainer, setMediaContainer] = useState<MediaContainer>("mp4");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const isAudioOnly = mediaContainer === "mp3" || mediaContainer === "m4a";
+
+  const handleContainerChange = (next: MediaContainer) => {
+    setMediaContainer(next);
+    const audioOnly = next === "mp3" || next === "m4a";
+    setCategory(audioOnly ? "music" : "video");
+    if (mediaManifest) {
+      setFilename(sanitizeMediaFilename(mediaManifest.title, next));
+    }
+  };
+
+  const toggleSubtitle = (trackId: string) => {
+    setSelectedSubtitles((prev) =>
+      prev.includes(trackId) ? prev.filter((id) => id !== trackId) : [...prev, trackId]
+    );
+  };
+
+  const runProbe = async (targetUrl: string) => {
+    const trimmed = targetUrl.trim();
+    if (!trimmed) return;
+    setProbing(true);
+    setError(null);
+    setProbe(null);
+    setMediaManifest(null);
+    setPlaylist(null);
+    setSelectedPlaylistIndices(new Set());
+    try {
+      if (looksLikePlaylistUrl(trimmed)) {
+        const pl = await api.probeMediaPlaylist(trimmed);
+        setPlaylist(pl);
+        setSelectedPlaylistIndices(new Set(pl.entries.map((e) => e.index)));
+        setCategory("video");
+      } else if (looksLikeMediaManifestUrl(trimmed)) {
+        const manifest = await api.probeMediaManifest(trimmed);
+        setMediaManifest(manifest);
+        const defaultContainer: MediaContainer =
+          manifest.video_variants.length > 0 ? "mp4" : "m4a";
+        setMediaContainer(defaultContainer);
+        setSelectedVariantId(manifest.video_variants[0]?.variant_id ?? "");
+        setSelectedAudioId(manifest.audio_tracks[0]?.track_id ?? "");
+        setSelectedSubtitles([]);
+        setFilename(sanitizeMediaFilename(manifest.title, defaultContainer));
+        setCategory(defaultContainer === "m4a" ? "music" : "video");
+      } else {
+        const res = await api.probeDownload(trimmed);
+        setProbe(res);
+        if (res.filename) setFilename(res.filename);
+        setCategory(res.category);
+      }
+    } catch (err) {
+      setError(
+        typeof err === "object" && err && "message" in err
+          ? String((err as { message: string }).message)
+          : String(err)
+      );
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initialUrl.trim()) {
+      runProbe(initialUrl);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialUrl]);
+
+  const browseFolder = async () => {
+    if (!isTauriRuntime()) return;
+    const picked = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: saveDir || undefined,
+    });
+    if (typeof picked === "string" && picked.trim()) {
+      setSaveDir(picked);
+    }
+  };
+
+  const handleSubmit = async (startMode: "now" | "queue") => {
+    const trimmed = url.trim();
+    if (!trimmed) {
+      setError("Please enter a valid download URL.");
+      return;
+    }
+    if (mediaManifest?.drm_protected) {
+      setError("[DRM Protected - Unsupported]");
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (playlist && playlist.entries.length > 0) {
+        const chosen = playlist.entries.filter((e) => selectedPlaylistIndices.has(e.index));
+        if (chosen.length === 0) {
+          setError(t("addModal.playlistSelectOne"));
+          setSubmitting(false);
+          return;
+        }
+        const batchItems: AddDownloadParams[] = chosen.map((entry) => ({
+          url: entry.url,
+          filename_override: sanitizeMediaFilename(entry.title, mediaContainer),
+          save_dir_override:
+            saveDir.trim() && saveDir.trim() !== defaultSaveDir.trim() ? saveDir.trim() : null,
+          category_override: isAudioOnly ? "music" : "video",
+          queue_id: queueId,
+          start_mode: "queue",
+          max_connections: connections,
+          conflict_policy: conflictPolicy,
+          media_selection: {
+            stream_key: entry.id,
+            video_variant_id: null,
+            audio_track_id: null,
+            subtitle_track_ids: [],
+            container: mediaContainer,
+          },
+        }));
+        if (onSubmittedBatch) {
+          await onSubmittedBatch(batchItems, queueId, startMode === "now");
+        } else {
+          if (startMode === "now") {
+            for (const item of batchItems) {
+              item.start_mode = "now";
+            }
+          }
+          for (const item of batchItems) {
+            await onSubmitted(item);
+          }
+        }
+        onClose();
+        return;
+      }
+
+      const mediaSelection: MediaSelection | null = mediaManifest
+        ? {
+            stream_key: mediaManifest.stream_key,
+            video_variant_id: isAudioOnly ? null : selectedVariantId || null,
+            audio_track_id: selectedAudioId || null,
+            subtitle_track_ids: isAudioOnly ? [] : selectedSubtitles,
+            container: mediaContainer,
+          }
+        : null;
+
+      const params: AddDownloadParams = {
+        url: trimmed,
+        filename_override: filename.trim() || null,
+        save_dir_override:
+          saveDir.trim() && saveDir.trim() !== defaultSaveDir.trim() ? saveDir.trim() : null,
+        category_override: category !== "general" ? category : null,
+        queue_id: queueId,
+        start_mode: startMode,
+        max_connections: connections,
+        conflict_policy: conflictPolicy,
+        expected_checksum: checksumHex.trim()
+          ? { algo: checksumAlgo, hex: checksumHex.trim() }
+          : null,
+        media_selection: mediaSelection,
+      };
+      await onSubmitted(params);
+      onClose();
+    } catch (err) {
+      setError(
+        typeof err === "object" && err && "message" in err
+          ? String((err as { message: string }).message)
+          : String(err)
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const looksLikeZip =
+    url.toLowerCase().includes(".zip") ||
+    probe?.content_type?.toLowerCase().includes("zip") ||
+    filename.toLowerCase().endsWith(".zip");
+
+  const submitDisabled =
+    submitting ||
+    !url.trim() ||
+    Boolean(mediaManifest?.drm_protected) ||
+    (playlist != null && selectedPlaylistIndices.size === 0);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("addModal.title")}
+        initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
+        transition={silk}
+        className="flex max-h-[88vh] w-full max-w-[600px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            {t("addModal.title")}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t("common.close")}
+            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" strokeWidth={1.5} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-[12px]">
+          {/* URL + Probe */}
+          <div>
+            <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+              {t("addModal.urlLabel")}
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="url"
+                autoFocus
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData("text").trim();
+                  if (pasted && /^https?:|^ftps?:/i.test(pasted)) {
+                    setTimeout(() => runProbe(pasted), 30);
+                  }
+                }}
+                placeholder={t("addModal.urlPlaceholder")}
+                className="font-telemetry flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-2 text-[12px] text-[var(--text-primary)]"
+              />
+              <button
+                type="button"
+                disabled={probing || !url.trim()}
+                onClick={() => runProbe(url)}
+                className="flex h-[34px] items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] disabled:opacity-45"
+              >
+                {probing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5" strokeWidth={1.5} />
+                )}
+                <span>{probing ? t("addModal.probing") : t("addModal.probe")}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Live HTTP/FTP Probe Summary Card */}
+          {probe && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-telemetry text-[13px] font-semibold text-[var(--text-primary)]">
+                  {probe.total_bytes != null ? formatBytes(probe.total_bytes) : "Unknown size"}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                    probe.resumable
+                      ? "bg-[var(--state-completed)]/15 text-[var(--state-completed)]"
+                      : "bg-[var(--border-subtle)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  <CheckCircle2 className="h-3 w-3" />
+                  {probe.resumable ? t("addModal.resumable") : t("addModal.singleStream")}
+                </span>
+                <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                  {t(`category.${probe.category}` as const)}
+                </span>
+              </div>
+              {probe.disk_free_bytes != null && (
+                <span className="font-telemetry flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                  <HardDrive className="h-3 w-3" />
+                  {t("addModal.freeSpace", { size: formatBytes(probe.disk_free_bytes) })}
+                </span>
+              )}
+              {probe.duplicate_of_id && (
+                <div className="flex w-full items-center gap-1.5 text-[11px] text-[var(--state-warning)]">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span>{t("addModal.duplicateWarning")}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Media Variant / Audio / Subtitle / Container Picker */}
+          {mediaManifest && (
+            <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    {isAudioOnly ? (
+                      <Music className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    ) : (
+                      <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                    <span className="truncate font-semibold text-[var(--text-primary)]">
+                      {mediaManifest.title}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                    <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold uppercase text-[var(--accent)]">
+                      {mediaManifest.stream_type === "extractor"
+                        ? "YT-DLP"
+                        : mediaManifest.stream_type}
+                    </span>
+                    {mediaManifest.is_live ? (
+                      <span className="rounded-full bg-[var(--state-error)]/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--state-error)]">
+                        LIVE
+                      </span>
+                    ) : (
+                      mediaManifest.duration_seconds != null && (
+                        <span className="font-telemetry">
+                          {formatDuration(mediaManifest.duration_seconds)}
+                        </span>
+                      )
+                    )}
+                    <span className="font-telemetry">
+                      {mediaManifest.video_variants.length} {t("addModal.mediaQualities")}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {mediaManifest.drm_protected ? (
+                <div className="flex items-center gap-2 rounded-lg border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-3 py-2 text-[11.5px] font-medium text-[var(--state-error)]">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    [DRM Protected - Unsupported]
+                    {mediaManifest.drm_system ? ` (${mediaManifest.drm_system})` : ""}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                        {t("addModal.mediaContainer")}
+                      </label>
+                      <select
+                        value={mediaContainer}
+                        onChange={(e) => handleContainerChange(e.target.value as MediaContainer)}
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                      >
+                        <option value="mp4">MP4 (Video)</option>
+                        <option value="mkv">MKV (Video)</option>
+                        <option value="m4a">M4A (Audio Only)</option>
+                        <option value="mp3">MP3 (Audio Only)</option>
+                      </select>
+                    </div>
+
+                    {!isAudioOnly && mediaManifest.video_variants.length > 0 && (
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          {t("addModal.mediaQuality")}
+                        </label>
+                        <select
+                          value={selectedVariantId}
+                          onChange={(e) => setSelectedVariantId(e.target.value)}
+                          className="font-telemetry w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                        >
+                          {mediaManifest.video_variants.map((v) => (
+                            <option key={v.variant_id} value={v.variant_id}>
+                              {formatVariantOption(v)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  {mediaManifest.audio_tracks.length > 0 && (
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                        {t("addModal.mediaAudio")}
+                      </label>
+                      <select
+                        value={selectedAudioId}
+                        onChange={(e) => setSelectedAudioId(e.target.value)}
+                        className="font-telemetry w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                      >
+                        {mediaManifest.audio_tracks.map((a) => (
+                          <option key={a.track_id} value={a.track_id}>
+                            {a.label}
+                            {a.language ? ` [${a.language}]` : ""}
+                            {a.bandwidth_bps > 0 ? ` · ${Math.round(a.bandwidth_bps / 1000)}k` : ""}
+                            {a.acodec ? ` (${a.acodec})` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {!isAudioOnly && mediaManifest.subtitle_tracks.length > 0 && (
+                    <div>
+                      <label className="mb-1 flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                        <Subtitles className="h-3.5 w-3.5" />
+                        <span>{t("addModal.mediaSubtitles")}</span>
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {mediaManifest.subtitle_tracks.slice(0, 12).map((sub) => {
+                          const active = selectedSubtitles.includes(sub.track_id);
+                          return (
+                            <button
+                              key={sub.track_id}
+                              type="button"
+                              onClick={() => toggleSubtitle(sub.track_id)}
+                              className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--surface-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {sub.label || sub.language}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Playlist Checklist Card */}
+          {playlist && (
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <ListVideo className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                  <span className="truncate font-semibold text-[var(--text-primary)]">
+                    {playlist.title}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2 text-[11px]">
+                  <span className="font-telemetry text-[var(--text-muted)]">
+                    {selectedPlaylistIndices.size}/{playlist.entries.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedPlaylistIndices(new Set(playlist.entries.map((e) => e.index)))
+                    }
+                    className="text-[var(--accent)] hover:underline"
+                  >
+                    {t("zip.selectAll")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlaylistIndices(new Set())}
+                    className="text-[var(--text-muted)] hover:underline"
+                  >
+                    {t("zip.selectNone")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {t("addModal.mediaContainer")}:
+                </label>
+                <select
+                  value={mediaContainer}
+                  onChange={(e) => handleContainerChange(e.target.value as MediaContainer)}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)]"
+                >
+                  <option value="mp4">MP4 (Best Video)</option>
+                  <option value="mkv">MKV (Best Video)</option>
+                  <option value="m4a">M4A (Audio Only)</option>
+                  <option value="mp3">MP3 (Audio Only)</option>
+                </select>
+              </div>
+
+              <div className="max-h-[190px] space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1.5">
+                {playlist.entries.map((entry) => {
+                  const checked = selectedPlaylistIndices.has(entry.index);
+                  return (
+                    <label
+                      key={`${entry.index}-${entry.id}`}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 hover:bg-[var(--surface-row-hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setSelectedPlaylistIndices((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(entry.index);
+                              else next.delete(entry.index);
+                              return next;
+                            });
+                          }}
+                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                        />
+                        <span className="font-telemetry text-[10.5px] text-[var(--text-muted)]">
+                          {entry.index}.
+                        </span>
+                        <span className="truncate text-[11.5px] text-[var(--text-primary)]">
+                          {entry.title}
+                        </span>
+                      </div>
+                      <span className="font-telemetry shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                        {formatDuration(entry.duration_seconds)}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Save Dir + Filename */}
+          {!playlist && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  {t("addModal.filename")}
+                </label>
+                <input
+                  type="text"
+                  value={filename}
+                  onChange={(e) => setFilename(e.target.value)}
+                  placeholder="Auto-detected"
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  {t("addModal.category")}
+                </label>
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value as CategoryKind)}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
+                >
+                  {CATEGORY_OPTIONS.map((c) => (
+                    <option key={c} value={c}>
+                      {t(`category.${c}` as const)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+              {t("addModal.saveDir")}
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={saveDir}
+                onChange={(e) => setSaveDir(e.target.value)}
+                className="font-telemetry flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
+              />
+              <button
+                type="button"
+                onClick={browseFolder}
+                className="flex h-[32px] items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-3 text-[12px] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{t("addModal.browse")}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Queue, Connections, Conflict Policy */}
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {t("addModal.queue")}
+              </label>
+              <select
+                value={queueId}
+                onChange={(e) => setQueueId(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+              >
+                {queues.map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {t("addModal.connections")} ({connections})
+              </label>
+              <input
+                type="range"
+                min={1}
+                max={32}
+                value={connections}
+                onChange={(e) => setConnections(Number(e.target.value))}
+                className="mt-2 w-full accent-[var(--accent)]"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {t("addModal.conflict")}
+              </label>
+              <select
+                value={conflictPolicy}
+                onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+              >
+                <option value="auto_rename">{t("addModal.conflictAutoRename")}</option>
+                <option value="overwrite">{t("addModal.conflictOverwrite")}</option>
+                <option value="resume_existing">{t("addModal.conflictResume")}</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Optional Checksum (for direct file downloads) */}
+          {!mediaManifest && !playlist && (
+            <div>
+              <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {t("addModal.checksum")}
+              </label>
+              <div className="flex items-center gap-2">
+                <select
+                  value={checksumAlgo}
+                  onChange={(e) => setChecksumAlgo(e.target.value as "sha256" | "md5")}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
+                >
+                  <option value="sha256">SHA-256</option>
+                  <option value="md5">MD5</option>
+                </select>
+                <input
+                  type="text"
+                  value={checksumHex}
+                  onChange={(e) => setChecksumHex(e.target.value)}
+                  placeholder="Optional hex digest..."
+                  className="font-telemetry flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="rounded-lg border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-3 py-2 text-[11.5px] text-[var(--state-error)]">
+              {error}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-5 py-3">
+          <div>
+            {looksLikeZip && url.trim() && !mediaManifest && !playlist && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenZipPreview(url.trim());
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+              >
+                <Archive className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
+                <span>{t("addModal.zipPreview")}</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
+            >
+              {t("addModal.cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={submitDisabled}
+              onClick={() => handleSubmit("queue")}
+              className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] disabled:opacity-45"
+            >
+              <Clock className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("addModal.downloadLater")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={submitDisabled}
+              onClick={() => handleSubmit("now")}
+              className="flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-[12px] font-semibold text-[var(--accent-contrast)] hover:opacity-90 disabled:opacity-45"
+            >
+              <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
+              <span>
+                {playlist
+                  ? t("batch.addAll", { count: String(selectedPlaylistIndices.size) })
+                  : t("addModal.startDownload")}
+              </span>
+            </button>
+          </div>
+        </div>
+      </motion.div>
+    </div>
+  );
+};

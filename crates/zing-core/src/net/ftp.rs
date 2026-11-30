@@ -1,0 +1,1148 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+use zing_ipc::{FtpMode, ProbeResult, ProxyConfig, ProxyKind, redact_url_userinfo, sanitize_error_text};
+
+use crate::engine::telemetry::ActiveTelemetry;
+use crate::error::CoreError;
+use crate::limiter::HierarchicalLimiter;
+use crate::net::auth::{lookup_proxy_credentials, lookup_site_credentials};
+use crate::net::probe::{infer_category, percent_decode, resolve_filename};
+use crate::net::proxy::{
+    detect_windows_system_proxy_rules, should_bypass_proxy_host, validate_proxy_host,
+};
+use crate::storage::db::StateDb;
+use crate::storage::file::write_all_at;
+use crate::storage::vault::CredentialVault;
+
+const FTP_BUF_BYTES: usize = 64 * 1024;
+const DEFAULT_FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Controls whether `ftps://` uses Implicit TLS (TLS immediately on connect) or Explicit TLS
+/// (`AUTH TLS` upgrade after 220 greeting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FtpTlsMode {
+    /// Implicit FTPS on port 990, Explicit FTPS (`AUTH TLS`) on all other ports.
+    #[default]
+    Auto,
+    Explicit,
+    Implicit,
+}
+
+/// Optional configuration for FTP/FTPS sessions (timeouts, TLS mode, proxy, extra CA roots).
+#[derive(Debug, Clone)]
+pub struct FtpOptions {
+    pub tls_mode: FtpTlsMode,
+    pub io_timeout: Duration,
+    pub proxy: Option<ProxyConfig>,
+    pub extra_ca_der: Vec<Vec<u8>>,
+}
+
+impl Default for FtpOptions {
+    fn default() -> Self {
+        Self {
+            tls_mode: FtpTlsMode::Auto,
+            io_timeout: DEFAULT_FTP_IO_TIMEOUT,
+            proxy: None,
+            extra_ca_der: Vec::new(),
+        }
+    }
+}
+
+/// Rejects CR, LF, or NUL bytes to prevent FTP command / CRLF injection.
+pub fn validate_ftp_arg(arg: &str, context: &str) -> Result<(), CoreError> {
+    if arg.contains('\r') || arg.contains('\n') || arg.contains('\0') {
+        return Err(CoreError::Ftp(format!(
+            "invalid FTP {context}: contains forbidden CR/LF/NUL control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes and validates an FTP remote path from a `Url`, preventing CRLF injection.
+pub fn decode_and_validate_ftp_path(url: &Url) -> Result<String, CoreError> {
+    let decoded = percent_decode(url.path());
+    validate_ftp_arg(&decoded, "path")?;
+    Ok(decoded)
+}
+
+async fn run_cancellable_io<T, F>(
+    cancel: &CancellationToken,
+    timeout: Duration,
+    label: &str,
+    fut: F,
+) -> Result<T, CoreError>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Cancelled),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(e)) => Err(CoreError::Network(sanitize_error_text(&format!("{label}: {e}")))),
+            Err(_) => Err(CoreError::Network(format!(
+                "{label}: timed out after {}ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+}
+
+/// Abstraction over plaintext TCP or TLS-wrapped FTP control/data streams.
+enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Resolves whether FTP should use a proxy or connect directly.
+/// Never silently bypasses a configured unsupported proxy scheme.
+fn resolve_ftp_proxy(
+    proxy: Option<&ProxyConfig>,
+    target_host: &str,
+    scheme: &str,
+) -> Result<Option<ProxyConfig>, CoreError> {
+    let resolved = match proxy {
+        None => return Ok(None),
+        Some(cfg) if cfg.kind == ProxyKind::None => return Ok(None),
+        Some(cfg) if cfg.kind == ProxyKind::System => {
+            let Some(rules) = detect_windows_system_proxy_rules() else {
+                return Ok(None);
+            };
+            if should_bypass_proxy_host(Some(target_host), rules.bypass_local, &rules.no_proxy) {
+                return Ok(None);
+            }
+            match rules.proxy_for_scheme(scheme) {
+                Some(p) => p.clone(),
+                None => return Ok(None),
+            }
+        }
+        Some(cfg) => {
+            if should_bypass_proxy_host(Some(target_host), false, &cfg.no_proxy) {
+                return Ok(None);
+            }
+            cfg.clone()
+        }
+    };
+
+    match resolved.kind {
+        ProxyKind::None | ProxyKind::System => Ok(None),
+        ProxyKind::Socks5 => {
+            if resolved.port == 0 {
+                return Err(CoreError::Proxy("SOCKS5 proxy port must be non-zero".to_string()));
+            }
+            let _ = validate_proxy_host(&resolved.host)?;
+            Ok(Some(resolved))
+        }
+        other => Err(CoreError::Proxy(format!(
+            "proxy scheme '{other:?}' is not supported for FTP/FTPS transfers (refusing to bypass proxy; configure SOCKS5 or direct/no_proxy)"
+        ))),
+    }
+}
+
+/// Opens a TCP connection either directly or via a SOCKS5 tunnel (RFC 1928 + RFC 1929 auth),
+/// enforcing both `cancel` and `timeout`.
+async fn connect_tcp_maybe_via_socks5(
+    target_host: &str,
+    target_port: u16,
+    socks5_proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<TcpStream, CoreError> {
+    let Some(proxy_cfg) = socks5_proxy else {
+        let tcp = run_cancellable_io(
+            cancel,
+            timeout,
+            "FTP TCP connect failed",
+            TcpStream::connect((target_host, target_port)),
+        )
+        .await?;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    };
+
+    let mut stream = run_cancellable_io(
+        cancel,
+        timeout,
+        "FTP SOCKS5 proxy connect failed",
+        TcpStream::connect((proxy_cfg.host.as_str(), proxy_cfg.port)),
+    )
+    .await?;
+    let _ = stream.set_nodelay(true);
+
+    let creds = lookup_proxy_credentials(Some(proxy_cfg), "ftp", None, vault);
+    let greeting: &[u8] = if creds.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    run_cancellable_io(
+        cancel,
+        timeout,
+        "SOCKS5 greeting write failed",
+        stream.write_all(greeting),
+    )
+    .await?;
+
+    let mut method_resp = [0u8; 2];
+    run_cancellable_io(
+        cancel,
+        timeout,
+        "SOCKS5 greeting read failed",
+        stream.read_exact(&mut method_resp),
+    )
+    .await?;
+    if method_resp[0] != 0x05 {
+        return Err(CoreError::Proxy("SOCKS5 proxy returned invalid version".to_string()));
+    }
+
+    match method_resp[1] {
+        0x00 => {}
+        0x02 => {
+            let Some((user, pass)) = creds else {
+                return Err(CoreError::Proxy(
+                    "SOCKS5 proxy requires authentication but no credentials were provided"
+                        .to_string(),
+                ));
+            };
+            let u_bytes = user.as_bytes();
+            let p_bytes = pass.as_bytes();
+            if u_bytes.len() > 255 || p_bytes.len() > 255 {
+                return Err(CoreError::Proxy(
+                    "SOCKS5 credentials exceed 255-byte RFC 1929 limit".to_string(),
+                ));
+            }
+            let mut auth_buf = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+            auth_buf.push(0x01);
+            auth_buf.push(u_bytes.len() as u8);
+            auth_buf.extend_from_slice(u_bytes);
+            auth_buf.push(p_bytes.len() as u8);
+            auth_buf.extend_from_slice(p_bytes);
+            run_cancellable_io(
+                cancel,
+                timeout,
+                "SOCKS5 auth write failed",
+                stream.write_all(&auth_buf),
+            )
+            .await?;
+
+            let mut auth_resp = [0u8; 2];
+            run_cancellable_io(
+                cancel,
+                timeout,
+                "SOCKS5 auth read failed",
+                stream.read_exact(&mut auth_resp),
+            )
+            .await?;
+            if auth_resp[1] != 0x00 {
+                return Err(CoreError::HttpStatus {
+                    status: 407,
+                    message: "SOCKS5 proxy authentication rejected".to_string(),
+                });
+            }
+        }
+        other => {
+            return Err(CoreError::Proxy(format!(
+                "SOCKS5 proxy rejected authentication methods (code 0x{other:02X})"
+            )));
+        }
+    }
+
+    // Build SOCKS5 CONNECT request
+    let mut req = Vec::with_capacity(6 + target_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(v4) = target_host.parse::<Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = target_host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let host_bytes = target_host.as_bytes();
+        if host_bytes.len() > 255 {
+            return Err(CoreError::Proxy("FTP target hostname too long for SOCKS5".to_string()));
+        }
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+
+    run_cancellable_io(
+        cancel,
+        timeout,
+        "SOCKS5 CONNECT write failed",
+        stream.write_all(&req),
+    )
+    .await?;
+
+    let mut hdr = [0u8; 4];
+    run_cancellable_io(
+        cancel,
+        timeout,
+        "SOCKS5 CONNECT response read failed",
+        stream.read_exact(&mut hdr),
+    )
+    .await?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(CoreError::Proxy(format!(
+            "SOCKS5 CONNECT to {target_host}:{target_port} failed (reply 0x{:02X})",
+            hdr[1]
+        )));
+    }
+
+    let addr_tail_len = match hdr[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            run_cancellable_io(
+                cancel,
+                timeout,
+                "SOCKS5 CONNECT domain length read failed",
+                stream.read_exact(&mut l),
+            )
+            .await?;
+            l[0] as usize + 2
+        }
+        _ => {
+            return Err(CoreError::Proxy(
+                "SOCKS5 CONNECT returned invalid address type".to_string(),
+            ));
+        }
+    };
+    let mut discard = vec![0u8; addr_tail_len];
+    run_cancellable_io(
+        cancel,
+        timeout,
+        "SOCKS5 CONNECT bind address read failed",
+        stream.read_exact(&mut discard),
+    )
+    .await?;
+
+    Ok(stream)
+}
+
+struct FtpSession {
+    reader: BufReader<MaybeTlsStream>,
+    peer_ip: IpAddr,
+    local_ip: IpAddr,
+    host: String,
+    use_tls_data: bool,
+    tls_connector: Option<TlsConnector>,
+    io_timeout: Duration,
+    socks5_proxy: Option<ProxyConfig>,
+}
+
+impl FtpSession {
+    async fn connect(
+        url: &Url,
+        vault: Option<&CredentialVault>,
+        opts: &FtpOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Self, CoreError> {
+        let is_ftps = url.scheme().eq_ignore_ascii_case("ftps");
+        let host = url
+            .host_str()
+            .ok_or_else(|| CoreError::InvalidUrl("FTP URL missing host".to_string()))?
+            .to_string();
+        let default_port = if is_ftps { 990 } else { 21 };
+        let port = url.port().unwrap_or(default_port);
+
+        let socks5_proxy = resolve_ftp_proxy(opts.proxy.as_ref(), &host, url.scheme())?;
+
+        let tcp = connect_tcp_maybe_via_socks5(
+            &host,
+            port,
+            socks5_proxy.as_ref(),
+            vault,
+            opts.io_timeout,
+            cancel,
+        )
+        .await?;
+        let peer_ip = tcp.peer_addr()?.ip();
+        let local_ip = tcp.local_addr()?.ip();
+
+        let tls_connector = if is_ftps {
+            Some(build_tls_connector_with_roots(&opts.extra_ca_der)?)
+        } else {
+            None
+        };
+
+        let implicit_tls = is_ftps
+            && match opts.tls_mode {
+                FtpTlsMode::Auto => port == 990,
+                FtpTlsMode::Implicit => true,
+                FtpTlsMode::Explicit => false,
+            };
+
+        let stream = if implicit_tls {
+            let connector = tls_connector
+                .as_ref()
+                .ok_or_else(|| CoreError::Ftp("missing TLS connector".to_string()))?;
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|e| CoreError::Ftp(format!("invalid TLS server name: {e}")))?;
+            let tls = run_cancellable_io(
+                cancel,
+                opts.io_timeout,
+                "FTPS implicit TLS handshake failed",
+                connector.connect(server_name, tcp),
+            )
+            .await?;
+            MaybeTlsStream::Tls(Box::new(tls))
+        } else {
+            MaybeTlsStream::Plain(tcp)
+        };
+
+        let mut session = Self {
+            reader: BufReader::new(stream),
+            peer_ip,
+            local_ip,
+            host: host.clone(),
+            use_tls_data: false,
+            tls_connector,
+            io_timeout: opts.io_timeout,
+            socks5_proxy,
+        };
+
+        // Read 220 server greeting
+        let (code, msg) = session.read_reply(cancel).await?;
+        if code != 220 {
+            return Err(CoreError::Ftp(format!(
+                "unexpected FTP greeting {code}: {msg}"
+            )));
+        }
+
+        // Explicit FTPS: upgrade control channel via AUTH TLS
+        if is_ftps && !implicit_tls {
+            let (auth_code, auth_msg) = session.cmd("AUTH TLS", cancel).await?;
+            if auth_code != 234 {
+                return Err(CoreError::Ftp(format!(
+                    "FTPS AUTH TLS rejected ({auth_code}): {auth_msg}"
+                )));
+            }
+            let plain_tcp = match session.reader.into_inner() {
+                MaybeTlsStream::Plain(s) => s,
+                MaybeTlsStream::Tls(_) => {
+                    return Err(CoreError::Ftp("already in TLS state".to_string()));
+                }
+            };
+            let connector = session
+                .tls_connector
+                .as_ref()
+                .ok_or_else(|| CoreError::Ftp("missing TLS connector".to_string()))?;
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|e| CoreError::Ftp(format!("invalid TLS server name: {e}")))?;
+            let tls = run_cancellable_io(
+                cancel,
+                session.io_timeout,
+                "FTPS explicit TLS handshake failed",
+                connector.connect(server_name, plain_tcp),
+            )
+            .await?;
+            session.reader = BufReader::new(MaybeTlsStream::Tls(Box::new(tls)));
+        }
+
+        // Send `PBSZ 0` and `PROT P` for BOTH explicit AND implicit FTPS (RFC 4217).
+        if is_ftps {
+            let (pbsz_code, pbsz_msg) = session.cmd("PBSZ 0", cancel).await?;
+            if pbsz_code != 200 {
+                return Err(CoreError::Ftp(format!(
+                    "FTPS PBSZ 0 failed ({pbsz_code}): {pbsz_msg}"
+                )));
+            }
+            let (prot_code, prot_msg) = session.cmd("PROT P", cancel).await?;
+            if prot_code != 200 {
+                return Err(CoreError::Ftp(format!(
+                    "FTPS PROT P failed ({prot_code}): {prot_msg}"
+                )));
+            }
+            session.use_tls_data = true;
+        }
+
+        // Login via URL userinfo -> CredentialVault -> anonymous
+        let (user, pass) = match lookup_site_credentials(url, None, vault) {
+            Some((u, p, _)) => (u, p),
+            None => ("anonymous".to_string(), "zing@localhost".to_string()),
+        };
+        validate_ftp_arg(&user, "username")?;
+        validate_ftp_arg(&pass, "password")?;
+
+        let (u_code, u_msg) = session.cmd(&format!("USER {user}"), cancel).await?;
+        if u_code == 331 {
+            let (p_code, p_msg) = session.cmd(&format!("PASS {pass}"), cancel).await?;
+            if p_code != 230 {
+                return Err(CoreError::HttpStatus {
+                    status: 401,
+                    message: format!("FTP login failed ({p_code}): {p_msg}"),
+                });
+            }
+        } else if u_code != 230 {
+            return Err(CoreError::HttpStatus {
+                status: 401,
+                message: format!("FTP USER rejected ({u_code}): {u_msg}"),
+            });
+        }
+
+        // Switch to binary mode (`TYPE I`)
+        let (t_code, t_msg) = session.cmd("TYPE I", cancel).await?;
+        if t_code != 200 {
+            return Err(CoreError::Ftp(format!(
+                "FTP TYPE I failed ({t_code}): {t_msg}"
+            )));
+        }
+
+        Ok(session)
+    }
+
+    async fn send_raw(&mut self, line: &str, cancel: &CancellationToken) -> Result<(), CoreError> {
+        validate_ftp_arg(line, "command")?;
+        let cmd_bytes = format!("{line}\r\n");
+        let timeout = self.io_timeout;
+        run_cancellable_io(
+            cancel,
+            timeout,
+            "FTP control write failed",
+            self.reader.get_mut().write_all(cmd_bytes.as_bytes()),
+        )
+        .await?;
+        run_cancellable_io(
+            cancel,
+            timeout,
+            "FTP control flush failed",
+            self.reader.get_mut().flush(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn read_reply(&mut self, cancel: &CancellationToken) -> Result<(u16, String), CoreError> {
+        let mut first_line = String::new();
+        let timeout = self.io_timeout;
+        let n = run_cancellable_io(
+            cancel,
+            timeout,
+            "FTP control read failed",
+            self.reader.read_line(&mut first_line),
+        )
+        .await?;
+        if n == 0 {
+            return Err(CoreError::Network("FTP control channel closed".to_string()));
+        }
+        let trimmed = first_line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 3 {
+            return Err(CoreError::Ftp(format!("malformed FTP reply: {trimmed}")));
+        }
+        let code = trimmed[..3]
+            .parse::<u16>()
+            .map_err(|_| CoreError::Ftp(format!("invalid FTP status code: {trimmed}")))?;
+
+        let mut body = trimmed[3..].trim_start_matches([' ', '-']).to_string();
+        // Multi-line FTP reply continues until `<code> <text>`
+        if trimmed.as_bytes().get(3) == Some(&b'-') {
+            let end_prefix = format!("{code} ");
+            loop {
+                let mut line = String::new();
+                let r = run_cancellable_io(
+                    cancel,
+                    timeout,
+                    "FTP multi-line reply read failed",
+                    self.reader.read_line(&mut line),
+                )
+                .await?;
+                if r == 0 {
+                    break;
+                }
+                let t = line.trim_end_matches(['\r', '\n']);
+                body.push('\n');
+                body.push_str(t);
+                if t.starts_with(&end_prefix) {
+                    break;
+                }
+            }
+        }
+        Ok((code, body))
+    }
+
+    async fn cmd(
+        &mut self,
+        command: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(u16, String), CoreError> {
+        self.send_raw(command, cancel).await?;
+        self.read_reply(cancel).await
+    }
+
+    async fn open_data_channel(
+        &mut self,
+        mode: FtpMode,
+        cancel: &CancellationToken,
+    ) -> Result<DataChannelOpener, CoreError> {
+        match mode {
+            FtpMode::Passive => {
+                // Prefer EPSV (RFC 2428), fallback to PASV (RFC 959)
+                let (code, msg) = self.cmd("EPSV", cancel).await?;
+                let (data_host, data_port) = if code == 229 {
+                    let port = parse_epsv_port(&msg).ok_or_else(|| {
+                        CoreError::Ftp(format!("failed to parse EPSV port from: {msg}"))
+                    })?;
+                    let target_host = if self.socks5_proxy.is_some() {
+                        self.host.clone()
+                    } else {
+                        self.peer_ip.to_string()
+                    };
+                    (target_host, port)
+                } else {
+                    let (p_code, p_msg) = self.cmd("PASV", cancel).await?;
+                    if p_code != 227 {
+                        return Err(CoreError::Ftp(format!(
+                            "PASV failed ({p_code}): {p_msg}"
+                        )));
+                    }
+                    let addr = parse_pasv_addr(&p_msg).ok_or_else(|| {
+                        CoreError::Ftp(format!("failed to parse PASV address from: {p_msg}"))
+                    })?;
+                    (addr.ip().to_string(), addr.port())
+                };
+                Ok(DataChannelOpener::Passive(data_host, data_port))
+            }
+            FtpMode::Active => {
+                if self.socks5_proxy.is_some() {
+                    return Err(CoreError::Proxy(
+                        "FTP Active mode is not supported through a SOCKS5 proxy; use Passive mode"
+                            .to_string(),
+                    ));
+                }
+                let listener = run_cancellable_io(
+                    cancel,
+                    self.io_timeout,
+                    "FTP active bind failed",
+                    TcpListener::bind(SocketAddr::new(self.local_ip, 0)),
+                )
+                .await?;
+                let bound = listener.local_addr()?;
+                let cmd_str = match bound.ip() {
+                    IpAddr::V4(v4) => {
+                        let [a, b, c, d] = v4.octets();
+                        let p1 = bound.port() >> 8;
+                        let p2 = bound.port() & 0xFF;
+                        format!("PORT {a},{b},{c},{d},{p1},{p2}")
+                    }
+                    IpAddr::V6(v6) => format!("EPRT |2|{v6}|{}|", bound.port()),
+                };
+                let (code, msg) = self.cmd(&cmd_str, cancel).await?;
+                if code != 200 {
+                    return Err(CoreError::Ftp(format!(
+                        "FTP active {cmd_str} rejected ({code}): {msg}"
+                    )));
+                }
+                Ok(DataChannelOpener::Active(listener))
+            }
+        }
+    }
+
+    async fn finalize_data_stream(
+        &self,
+        opener: DataChannelOpener,
+        vault: Option<&CredentialVault>,
+        cancel: &CancellationToken,
+    ) -> Result<MaybeTlsStream, CoreError> {
+        let tcp = match opener {
+            DataChannelOpener::Passive(host, port) => {
+                connect_tcp_maybe_via_socks5(
+                    &host,
+                    port,
+                    self.socks5_proxy.as_ref(),
+                    vault,
+                    self.io_timeout,
+                    cancel,
+                )
+                .await?
+            }
+            DataChannelOpener::Active(listener) => {
+                let (stream, _) = run_cancellable_io(
+                    cancel,
+                    self.io_timeout,
+                    "FTP active data accept failed",
+                    listener.accept(),
+                )
+                .await?;
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+        };
+
+        if self.use_tls_data {
+            let connector = self.tls_connector.as_ref().ok_or_else(|| {
+                CoreError::Ftp("missing TLS connector for data channel".to_string())
+            })?;
+            let server_name = ServerName::try_from(self.host.clone())
+                .map_err(|e| CoreError::Ftp(format!("invalid TLS server name: {e}")))?;
+            let tls = run_cancellable_io(
+                cancel,
+                self.io_timeout,
+                "FTPS data TLS handshake failed",
+                connector.connect(server_name, tcp),
+            )
+            .await?;
+            Ok(MaybeTlsStream::Tls(Box::new(tls)))
+        } else {
+            Ok(MaybeTlsStream::Plain(tcp))
+        }
+    }
+
+    async fn probe_size_via_mlsd(
+        &mut self,
+        remote_path: &str,
+        mode: FtpMode,
+        vault: Option<&CredentialVault>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u64>, CoreError> {
+        let (dir, target_name) = match remote_path.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((d, name)) => (d, name),
+            None => (".", remote_path),
+        };
+        validate_ftp_arg(dir, "MLSD directory")?;
+        let opener = self.open_data_channel(mode, cancel).await?;
+        let (code, _) = self.cmd(&format!("MLSD {dir}"), cancel).await?;
+        if code != 150 && code != 125 {
+            return Ok(None);
+        }
+
+        let mut data = self.finalize_data_stream(opener, vault, cancel).await?;
+        let mut listing = String::new();
+        run_cancellable_io(
+            cancel,
+            self.io_timeout,
+            "FTP MLSD listing read failed",
+            data.read_to_string(&mut listing),
+        )
+        .await?;
+        drop(data);
+        let _ = self.read_reply(cancel).await;
+
+        Ok(parse_mlsd_file_size(&listing, target_name))
+    }
+
+    async fn quit(mut self) {
+        let quit_cancel = CancellationToken::new();
+        self.io_timeout = QUIT_TIMEOUT;
+        let _ = self.cmd("QUIT", &quit_cancel).await;
+    }
+}
+
+enum DataChannelOpener {
+    Passive(String, u16),
+    Active(TcpListener),
+}
+
+/// Builds a `rustls` TLS connector loading Windows/OS native root certificates
+/// (`rustls-native-certs`), bundled `webpki-roots`, and any optional extra DER roots.
+pub fn build_tls_connector_with_roots(extra_ca_der: &[Vec<u8>]) -> Result<TlsConnector, CoreError> {
+    let mut root_store = rustls::RootCertStore::empty();
+
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = root_store.add(cert);
+    }
+
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    for der in extra_ca_der {
+        root_store
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|e| CoreError::Ftp(format!("invalid extra CA certificate: {e}")))?;
+    }
+
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+/// Probes an `ftp://` or `ftps://` URL using `SIZE` (with `MLSD` fallback) and `MDTM`.
+pub async fn probe_ftp(
+    url: &Url,
+    mode: FtpMode,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<ProbeResult, CoreError> {
+    let opts = FtpOptions {
+        proxy: proxy.cloned(),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    probe_ftp_with_options(url, mode, vault, &opts, &cancel).await
+}
+
+/// Full-options FTP/FTPS probe supporting custom timeouts, explicit/implicit FTPS mode,
+/// proxy validation/tunneling, extra CA roots, and cancellation.
+pub async fn probe_ftp_with_options(
+    url: &Url,
+    mode: FtpMode,
+    vault: Option<&CredentialVault>,
+    opts: &FtpOptions,
+    cancel: &CancellationToken,
+) -> Result<ProbeResult, CoreError> {
+    let remote_path = decode_and_validate_ftp_path(url)?;
+    let mut session = FtpSession::connect(url, vault, opts, cancel).await?;
+
+    let mut total_bytes = match session.cmd(&format!("SIZE {remote_path}"), cancel).await? {
+        (213, msg) => msg.trim().parse::<u64>().ok(),
+        (550, _) => None,
+        _ => None,
+    };
+
+    if total_bytes.is_none() {
+        total_bytes = session
+            .probe_size_via_mlsd(&remote_path, mode, vault, cancel)
+            .await?;
+    }
+
+    let last_modified = match session.cmd(&format!("MDTM {remote_path}"), cancel).await {
+        Ok((213, msg)) => Some(msg.trim().to_string()),
+        _ => None,
+    };
+
+    // Probe REST capability cleanly via `REST 0`.
+    let resumable = matches!(session.cmd("REST 0", cancel).await, Ok((350, _)));
+
+    session.quit().await;
+
+    let filename = resolve_filename(None, url);
+    let category = infer_category(&filename, None);
+
+    Ok(ProbeResult {
+        final_url: redact_url_userinfo(url.as_str()),
+        filename,
+        total_bytes,
+        resumable,
+        etag: None,
+        last_modified,
+        content_type: None,
+        category,
+        disk_free_bytes: None,
+        duplicate_of_id: None,
+    })
+}
+
+/// Optional periodic SQLite checkpoint hook for FTP/FTPS transfers.
+pub struct FtpCheckpoint<'a> {
+    pub db: &'a StateDb,
+    pub download_id: Uuid,
+    pub interval: Duration,
+}
+
+/// Downloads an `ftp://` or `ftps://` file starting at `resume_offset`,
+/// sending `REST <offset>` immediately before `RETR` (after `EPSV`/`PASV`/`PORT`) per RFC 3659 §5.4,
+/// writing positionally to `file`, applying `HierarchicalLimiter`, checkpointing periodically,
+/// and guaranteeing `active_connections` resets to `0` on early cancellation or error.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ftp(
+    url: &Url,
+    mode: FtpMode,
+    resume_offset: u64,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    file: Arc<std::fs::File>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    checkpoint: Option<FtpCheckpoint<'_>>,
+) -> Result<u64, CoreError> {
+    let opts = FtpOptions {
+        proxy: proxy.cloned(),
+        ..Default::default()
+    };
+    download_ftp_with_options(
+        url,
+        mode,
+        resume_offset,
+        vault,
+        file,
+        limiter,
+        telemetry,
+        cancel,
+        &opts,
+        checkpoint,
+    )
+    .await
+}
+
+/// Full-options FTP/FTPS download supporting custom timeouts, explicit/implicit FTPS mode,
+/// proxy validation/tunneling, extra CA roots, and periodic SQLite checkpointing.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ftp_with_options(
+    url: &Url,
+    mode: FtpMode,
+    resume_offset: u64,
+    vault: Option<&CredentialVault>,
+    file: Arc<std::fs::File>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    opts: &FtpOptions,
+    checkpoint: Option<FtpCheckpoint<'_>>,
+) -> Result<u64, CoreError> {
+    struct ActiveConnGuard<'a>(&'a ActiveTelemetry);
+    impl Drop for ActiveConnGuard<'_> {
+        fn drop(&mut self) {
+            self.0.active_connections.store(0, Ordering::Relaxed);
+        }
+    }
+
+    let remote_path = decode_and_validate_ftp_path(url)?;
+    let mut session = FtpSession::connect(url, vault, opts, cancel).await?;
+
+    let mut offset = resume_offset;
+
+    // Open data channel FIRST (`EPSV`/`PASV`/`PORT`), then send `REST` immediately before `RETR`
+    // per RFC 3659 §5.4.
+    let opener = session.open_data_channel(mode, cancel).await?;
+    if offset > 0 {
+        let (r_code, r_msg) = session.cmd(&format!("REST {offset}"), cancel).await?;
+        if r_code != 350 {
+            return Err(CoreError::Ftp(format!(
+                "FTP server rejected REST {offset} ({r_code}): {r_msg}"
+            )));
+        }
+    }
+
+    let (retr_code, retr_msg) = session.cmd(&format!("RETR {remote_path}"), cancel).await?;
+    if retr_code != 150 && retr_code != 125 {
+        if retr_code == 550 {
+            return Err(CoreError::HttpStatus {
+                status: 404,
+                message: format!("FTP file not found ({retr_code}): {retr_msg}"),
+            });
+        }
+        return Err(CoreError::Ftp(format!(
+            "FTP RETR failed ({retr_code}): {retr_msg}"
+        )));
+    }
+
+    let mut data_stream = session.finalize_data_stream(opener, vault, cancel).await?;
+    telemetry.active_connections.store(1, Ordering::Relaxed);
+    let _conn_guard = ActiveConnGuard(telemetry);
+    telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+
+    let mut buf = vec![0u8; FTP_BUF_BYTES];
+    let mut last_checkpoint = Instant::now();
+    let mut last_checkpointed_offset = offset;
+
+    let transfer_res: Result<(), CoreError> = loop {
+        let read_res = run_cancellable_io(
+            cancel,
+            opts.io_timeout,
+            "FTP data stream read failed",
+            data_stream.read(&mut buf),
+        )
+        .await;
+
+        match read_res {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if let Err(err) = limiter.acquire(n, cancel).await {
+                    break Err(err);
+                }
+                let f_write = file.clone();
+                let write_buf = std::mem::take(&mut buf);
+                let write_off = offset;
+                let (write_res, returned_buf) = match tokio::task::spawn_blocking(move || {
+                    let r = write_all_at(&f_write, write_off, &write_buf[..n]);
+                    (r, write_buf)
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => break Err(CoreError::Internal(e.to_string())),
+                };
+                buf = returned_buf;
+                if let Err(io_err) = write_res {
+                    break Err(CoreError::Io(io_err));
+                }
+                offset += n as u64;
+                telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
+
+                if let Some(ref cp) = checkpoint
+                    && last_checkpoint.elapsed() >= cp.interval
+                    && offset > last_checkpointed_offset
+                {
+                    let f_clone = file.clone();
+                    let synced = tokio::task::spawn_blocking(move || f_clone.sync_data())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some();
+                    if synced {
+                        let _ = cp.db.update_downloaded_bytes_async(cp.download_id, offset).await;
+                        last_checkpointed_offset = offset;
+                    }
+                    last_checkpoint = Instant::now();
+                }
+            }
+            Err(err) => break Err(err),
+        }
+    };
+
+    drop(data_stream);
+    drop(_conn_guard);
+
+    if let Some(ref cp) = checkpoint
+        && offset > last_checkpointed_offset
+    {
+        let f_clone = file.clone();
+        if tokio::task::spawn_blocking(move || f_clone.sync_data())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some()
+        {
+            let _ = cp.db.update_downloaded_bytes_async(cp.download_id, offset).await;
+        }
+    }
+
+    if transfer_res.is_ok() {
+        let (done_code, done_msg) = session.read_reply(cancel).await?;
+        if done_code != 226 && done_code != 250 {
+            return Err(CoreError::Ftp(format!(
+                "FTP transfer completion error ({done_code}): {done_msg}"
+            )));
+        }
+    }
+    session.quit().await;
+
+    transfer_res?;
+    Ok(offset)
+}
+
+fn parse_epsv_port(reply: &str) -> Option<u16> {
+    let start = reply.find("|||")? + 3;
+    let rest = &reply[start..];
+    let end = rest.find('|')?;
+    rest[..end].parse::<u16>().ok()
+}
+
+fn parse_pasv_addr(reply: &str) -> Option<SocketAddr> {
+    let start = reply.find('(')? + 1;
+    let end = reply[start..].find(')')? + start;
+    let nums: Vec<u8> = reply[start..end]
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u8>().ok())
+        .collect();
+    if nums.len() != 6 {
+        return None;
+    }
+    let ip = IpAddr::V4(Ipv4Addr::new(nums[0], nums[1], nums[2], nums[3]));
+    let port = ((nums[4] as u16) << 8) | (nums[5] as u16);
+    Some(SocketAddr::new(ip, port))
+}
+
+/// Parses RFC 3659 `MLSD` directory listing lines to extract `size=<N>` for `target_name`.
+pub fn parse_mlsd_file_size(listing: &str, target_name: &str) -> Option<u64> {
+    for line in listing.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        let Some((facts, name)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        if name.trim() != target_name {
+            continue;
+        }
+        for fact in facts.split(';') {
+            if let Some((k, v)) = fact.split_once('=')
+                && k.eq_ignore_ascii_case("size")
+            {
+                return v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_epsv_pasv_and_mlsd() {
+        assert_eq!(
+            parse_epsv_port("Entering Extended Passive Mode (|||54321|)"),
+            Some(54321)
+        );
+        assert_eq!(
+            parse_pasv_addr("Entering Passive Mode (127,0,0,1,195,149)"),
+            Some("127.0.0.1:50069".parse().expect("addr"))
+        );
+        let mlsd = "type=file;size=2097152;modify=20251021072800; release.tar.gz\r\n";
+        assert_eq!(parse_mlsd_file_size(mlsd, "release.tar.gz"), Some(2_097_152));
+    }
+
+    #[test]
+    fn decodes_ftp_paths_and_rejects_crlf_injection() {
+        let good = Url::parse("ftp://127.0.0.1/my%20dir/hello%20world.bin").expect("url");
+        assert_eq!(
+            decode_and_validate_ftp_path(&good).expect("decoded"),
+            "/my dir/hello world.bin"
+        );
+
+        let evil = Url::parse("ftp://127.0.0.1/file%0D%0ADELE%20secret.txt").expect("url");
+        assert!(decode_and_validate_ftp_path(&evil).is_err());
+
+        assert!(validate_ftp_arg("alice\r\nPASS injected", "username").is_err());
+        assert!(validate_ftp_arg("file\nRETR other", "path").is_err());
+    }
+}

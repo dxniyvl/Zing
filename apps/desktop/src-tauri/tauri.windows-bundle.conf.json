@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": ""
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "resources": {
+      "bundle-stage/bin/zing.exe": "bin/zing.exe",
+      "bundle-stage/bin/idmctl.exe": "bin/idmctl.exe",
+      "bundle-stage/bin/zing-nmh.exe": "bin/zing-nmh.exe",
+      "bundle-stage/bin/idm-native-host.exe": "bin/idm-native-host.exe",
+      "bundle-stage/extension/chrome": "extension/chrome",
+      "bundle-stage/extension/firefox": "extension/firefox",
+      "bundle-stage/extension/zing-extension-chrome.zip": "extension/zing-extension-chrome.zip",
+      "bundle-stage/extension/zing-extension-firefox.xpi": "extension/zing-extension-firefox.xpi"
+    }
+  }
+}

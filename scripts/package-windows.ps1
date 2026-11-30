@@ -1,0 +1,171 @@
+<#
+.SYNOPSIS
+    Packages Zing for Windows: NSIS (.exe), WiX (.msi), and Portable (.zip).
+.DESCRIPTION
+    1. Builds @zing/desktop frontend and @zing/extension (Chrome MV3 + Firefox WebExtension).
+    2. Compiles release binaries: zing-desktop.exe, zing.exe, idmctl.exe, zing-nmh.exe, idm-native-host.exe.
+    3. Stages CLI, Native Messaging Host, and extension assets into apps/desktop/src-tauri/bundle-stage/.
+    4. Builds NSIS (.exe) and WiX (.msi) installers via Tauri v2 bundler (unless -PortableOnly is specified).
+    5. Creates dist/Zing-v<version>-windows-x64-portable.zip containing portable.marker for self-contained usage.
+#>
+[CmdletBinding()]
+param(
+    [switch]$PortableOnly,
+    [switch]$SkipFrontendBuild,
+    [switch]$SkipRustBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$Root = Resolve-Path (Join-Path $PSScriptRoot "..")
+$PkgJson = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
+$Version = $PkgJson.version
+$StageRoot = Join-Path $Root "apps\desktop\src-tauri\bundle-stage"
+$ReleaseDir = Join-Path $Root "target\release"
+$DistDir = Join-Path $Root "dist"
+
+Write-Host "==> Packaging Zing v$Version for Windows (x64)" -ForegroundColor Cyan
+
+if (-not $SkipFrontendBuild) {
+    Write-Host "==> Building TypeScript desktop UI & browser extensions..." -ForegroundColor Cyan
+    Push-Location $Root
+    try {
+        npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw "Frontend/extension build failed" }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not $SkipRustBuild) {
+    Write-Host "==> Building Rust release binaries (zing-desktop, zing, idmctl, zing-nmh, idm-native-host)..." -ForegroundColor Cyan
+    Push-Location $Root
+    try {
+        cargo build --release --workspace --bins
+        if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
+    } finally {
+        Pop-Location
+    }
+}
+
+# Stage bundled sidecar executables & browser extension assets
+Write-Host "==> Staging companion binaries and extension assets..." -ForegroundColor Cyan
+if (Test-Path $StageRoot) { Remove-Item $StageRoot -Recurse -Force }
+$StageBin = Join-Path $StageRoot "bin"
+$StageExt = Join-Path $StageRoot "extension"
+New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
+New-Item -ItemType Directory -Path $StageExt -Force | Out-Null
+
+$CompanionBins = @("zing.exe", "idmctl.exe", "zing-nmh.exe", "idm-native-host.exe")
+# Explicitly keep releases lightweight: never bundle third-party media tools (`yt-dlp`, `ffmpeg`, `deno`),
+# which Zing fetches on demand with SHA-256 verification into %LOCALAPPDATA%\Zing\bin\.
+$ForbiddenBundledTools = @("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe")
+foreach ($bin in $CompanionBins) {
+    $src = Join-Path $ReleaseDir $bin
+    if (-not (Test-Path $src)) {
+        throw "Expected release binary not found: $src"
+    }
+    Copy-Item $src (Join-Path $StageBin $bin) -Force
+}
+foreach ($tool in $ForbiddenBundledTools) {
+    $stagedTool = Join-Path $StageBin $tool
+    if (Test-Path $stagedTool) {
+        Remove-Item $stagedTool -Force
+    }
+}
+
+$ExtDist = Join-Path $Root "apps\extension\dist"
+foreach ($browser in @("chrome", "firefox")) {
+    $srcExt = Join-Path $ExtDist $browser
+    if (-not (Test-Path $srcExt)) {
+        throw "Expected built browser extension not found: $srcExt"
+    }
+    Copy-Item $srcExt (Join-Path $StageExt $browser) -Recurse -Force
+}
+
+# Helper: creates a PKWARE-compliant ZIP/XPI archive using strictly forward-slash (`/`)
+# entry paths (PowerShell's `Compress-Archive` emits Windows `\` separators, which Mozilla AMO rejects).
+function New-ForwardSlashZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path $DestinationPath) { Remove-Item $DestinationPath -Force }
+    $resolvedRoot = (Resolve-Path $SourceDir).Path.TrimEnd('\', '/')
+    $archive = [System.IO.Compression.ZipFile]::Open($DestinationPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -Path $resolvedRoot -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($resolvedRoot.Length + 1).Replace('\', '/')
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive,
+                $_.FullName,
+                $rel,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+# Also package root-level extension archives (Chrome .zip + Firefox .xpi) alongside unzipped folders.
+# If a Mozilla-signed XPI exists at `apps\extension\signed\zing-extension-firefox.xpi`, use it verbatim!
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+$ChromeZipStage = Join-Path $StageExt "zing-extension-chrome.zip"
+$FirefoxXpiStage = Join-Path $StageExt "zing-extension-firefox.xpi"
+$SignedFirefoxXpi = Join-Path $Root "apps\extension\signed\zing-extension-firefox.xpi"
+New-ForwardSlashZip -SourceDir (Join-Path $StageExt "chrome") -DestinationPath $ChromeZipStage
+if (Test-Path $SignedFirefoxXpi) {
+    Write-Host "    Using Mozilla-signed Firefox XPI: $SignedFirefoxXpi" -ForegroundColor Green
+    Copy-Item $SignedFirefoxXpi $FirefoxXpiStage -Force
+} else {
+    New-ForwardSlashZip -SourceDir (Join-Path $StageExt "firefox") -DestinationPath $FirefoxXpiStage
+}
+Copy-Item $ChromeZipStage (Join-Path $DistDir "Zing-Extension-v$Version-chrome.zip") -Force
+Copy-Item $FirefoxXpiStage (Join-Path $DistDir "Zing-Extension-v$Version-firefox.xpi") -Force
+
+# Build Portable ZIP profile
+Write-Host "==> Creating Portable ZIP package..." -ForegroundColor Cyan
+$PortableDir = Join-Path $DistDir "Zing-v$Version-windows-x64-portable"
+$PortableZip = Join-Path $DistDir "Zing-v$Version-windows-x64-portable.zip"
+if (Test-Path $PortableDir) { Remove-Item $PortableDir -Recurse -Force }
+if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
+
+New-Item -ItemType Directory -Path (Join-Path $PortableDir "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $PortableDir "extension") -Force | Out-Null
+
+Copy-Item (Join-Path $ReleaseDir "zing-desktop.exe") (Join-Path $PortableDir "zing-desktop.exe") -Force
+foreach ($bin in $CompanionBins) {
+    Copy-Item (Join-Path $StageBin $bin) (Join-Path $PortableDir "bin\$bin") -Force
+}
+Copy-Item (Join-Path $StageExt "chrome") (Join-Path $PortableDir "extension\chrome") -Recurse -Force
+Copy-Item (Join-Path $StageExt "firefox") (Join-Path $PortableDir "extension\firefox") -Recurse -Force
+Copy-Item $ChromeZipStage (Join-Path $PortableDir "extension\zing-extension-chrome.zip") -Force
+Copy-Item $FirefoxXpiStage (Join-Path $PortableDir "extension\zing-extension-firefox.xpi") -Force
+if (Test-Path (Join-Path $Root "README.md")) {
+    Copy-Item (Join-Path $Root "README.md") (Join-Path $PortableDir "README.md") -Force
+}
+# Portable marker instructs zing-desktop.exe to store state.db & logs in .\data\
+Set-Content -Path (Join-Path $PortableDir "portable.marker") -Value "portable=true" -Encoding Ascii
+
+Compress-Archive -Path "$PortableDir\*" -DestinationPath $PortableZip -CompressionLevel Optimal
+Remove-Item $PortableDir -Recurse -Force
+Write-Host "    Portable archive ready: $PortableZip" -ForegroundColor Green
+
+# Build NSIS (.exe) + WiX (.msi) installers via Tauri v2 CLI
+if (-not $PortableOnly) {
+    Write-Host "==> Building NSIS (.exe) and WiX (.msi) installers via Tauri v2..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "apps\desktop")
+    try {
+        npx.cmd tauri build --bundles nsis,msi --config src-tauri/tauri.windows-bundle.conf.json
+        if ($LASTEXITCODE -ne 0) { throw "Tauri Windows bundle build failed" }
+    } finally {
+        Pop-Location
+    }
+    Write-Host "    Installers generated under target\release\bundle\nsis and target\release\bundle\msi" -ForegroundColor Green
+}
+
+Write-Host "==> Packaging complete." -ForegroundColor Cyan

@@ -1,0 +1,373 @@
+use std::collections::HashMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use md5::Md5;
+use sha2::{Digest, Sha256};
+use url::Url;
+use zing_ipc::{AuthScheme, ProxyConfig, ProxyKind, redact_url_userinfo};
+
+use crate::error::CoreError;
+use crate::net::probe::percent_decode;
+use crate::net::proxy::detect_windows_system_proxy_for_scheme;
+use crate::storage::vault::{CredentialEntry, CredentialScope, CredentialVault};
+
+/// Parsed HTTP `WWW-Authenticate` / `Proxy-Authenticate` challenge (Basic or Digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthChallenge {
+    pub scheme: AuthScheme,
+    pub realm: Option<String>,
+    pub params: HashMap<String, String>,
+}
+
+/// Parses one or more `WWW-Authenticate` or `Proxy-Authenticate` header values into
+/// supported Basic and Digest challenges.
+pub fn parse_auth_challenges(headers: &[&str]) -> Vec<AuthChallenge> {
+    let mut out = Vec::new();
+    for raw in headers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (scheme_str, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((s, r)) => (s.trim(), r.trim()),
+            None => (trimmed, ""),
+        };
+        let scheme = match scheme_str.to_ascii_lowercase().as_str() {
+            "basic" => AuthScheme::Basic,
+            "digest" => AuthScheme::Digest,
+            _ => continue,
+        };
+
+        let params = parse_kv_params(rest);
+        let realm = params.get("realm").cloned();
+        out.push(AuthChallenge {
+            scheme,
+            realm,
+            params,
+        });
+    }
+    out
+}
+
+/// Detects unsupported Windows/enterprise authentication schemes (`NTLM`, `Negotiate`)
+/// advertised in `WWW-Authenticate` or `Proxy-Authenticate` headers.
+pub fn find_unsupported_auth_schemes(headers: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw in headers {
+        for segment in raw.split(',') {
+            let token = segment.split_whitespace().next().unwrap_or_default();
+            let canonical = if token.eq_ignore_ascii_case("ntlm") {
+                Some("NTLM")
+            } else if token.eq_ignore_ascii_case("negotiate") {
+                Some("Negotiate")
+            } else {
+                None
+            };
+            if let Some(name) = canonical
+                && !found.iter().any(|existing: &String| existing == name)
+            {
+                found.push(name.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn parse_kv_params(input: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = input[key_start..i].trim().to_ascii_lowercase();
+        i += 1; // skip '='
+
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    s.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            s
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            input[val_start..i].trim().to_string()
+        };
+
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+/// Builds an RFC 7617 `Authorization: Basic ...` / `Proxy-Authorization: Basic ...` header value.
+pub fn build_basic_header(username: &str, password: &str) -> String {
+    let encoded = B64.encode(format!("{username}:{password}"));
+    format!("Basic {encoded}")
+}
+
+/// Builds an RFC 2617 / RFC 7616 `Digest ...` header value supporting MD5 and SHA-256.
+pub fn build_digest_header(
+    challenge: &AuthChallenge,
+    method: &str,
+    request_uri: &str,
+    username: &str,
+    password: &str,
+    nc: u32,
+    cnonce: &str,
+) -> Result<String, CoreError> {
+    let realm = challenge.params.get("realm").map(String::as_str).unwrap_or("");
+    let nonce = challenge
+        .params
+        .get("nonce")
+        .ok_or_else(|| CoreError::Internal("Digest challenge missing nonce".to_string()))?;
+    let algo_raw = challenge
+        .params
+        .get("algorithm")
+        .map(String::as_str)
+        .unwrap_or("MD5");
+    let algo_upper = algo_raw.to_ascii_uppercase();
+    let use_sha256 = algo_upper.starts_with("SHA-256") || algo_upper.starts_with("SHA256");
+    let is_sess = algo_upper.ends_with("-SESS");
+
+    let hash_hex = |data: &str| -> String {
+        if use_sha256 {
+            let mut h = Sha256::new();
+            h.update(data.as_bytes());
+            hex::encode(h.finalize())
+        } else {
+            let mut h = Md5::new();
+            h.update(data.as_bytes());
+            hex::encode(h.finalize())
+        }
+    };
+
+    let mut ha1 = hash_hex(&format!("{username}:{realm}:{password}"));
+    if is_sess {
+        ha1 = hash_hex(&format!("{ha1}:{nonce}:{cnonce}"));
+    }
+    let ha2 = hash_hex(&format!("{method}:{request_uri}"));
+
+    let qop_opt = challenge.params.get("qop").and_then(|q| {
+        q.split(',')
+            .map(str::trim)
+            .find(|token| token.eq_ignore_ascii_case("auth"))
+    });
+
+    let nc_hex = format!("{nc:08x}");
+    let response = if let Some(qop) = qop_opt {
+        hash_hex(&format!("{ha1}:{nonce}:{nc_hex}:{cnonce}:{qop}:{ha2}"))
+    } else {
+        hash_hex(&format!("{ha1}:{nonce}:{ha2}"))
+    };
+
+    let mut parts = vec![
+        format!("username=\"{}\"", escape_quoted(username)),
+        format!("realm=\"{}\"", escape_quoted(realm)),
+        format!("nonce=\"{}\"", escape_quoted(nonce)),
+        format!("uri=\"{}\"", escape_quoted(request_uri)),
+        format!("response=\"{response}\""),
+        format!("algorithm={algo_raw}"),
+    ];
+    if let Some(qop) = qop_opt {
+        parts.push(format!("qop={qop}"));
+        parts.push(format!("nc={nc_hex}"));
+        parts.push(format!("cnonce=\"{}\"", escape_quoted(cnonce)));
+    }
+    if let Some(opaque) = challenge.params.get("opaque") {
+        parts.push(format!("opaque=\"{}\"", escape_quoted(opaque)));
+    }
+
+    Ok(format!("Digest {}", parts.join(", ")))
+}
+
+fn escape_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Resolves origin-server credentials for a URL from embedded userinfo (`http://user:pass@host/...`)
+/// or the DPAPI-backed `CredentialVault` (`CredentialScope::Site`).
+pub fn lookup_site_credentials(
+    url: &Url,
+    realm: Option<&str>,
+    vault: Option<&CredentialVault>,
+) -> Option<(String, String, Option<String>)> {
+    if !url.username().is_empty() {
+        return Some((
+            percent_decode(url.username()),
+            url.password().map(percent_decode).unwrap_or_default(),
+            None,
+        ));
+    }
+
+    let host = url.host_str()?;
+    let entry: CredentialEntry = vault?.find(CredentialScope::Site, host, realm).ok()??;
+    Some((entry.username, entry.password, entry.domain))
+}
+
+/// Resolves proxy credentials from an explicit `ProxyConfig` or the DPAPI-backed
+/// `CredentialVault` (`CredentialScope::Proxy`) keyed by the effective proxy host and realm.
+pub fn lookup_proxy_credentials(
+    proxy: Option<&ProxyConfig>,
+    target_scheme: &str,
+    realm: Option<&str>,
+    vault: Option<&CredentialVault>,
+) -> Option<(String, String)> {
+    let resolved_owned;
+    let effective = match proxy {
+        Some(cfg) if cfg.kind == ProxyKind::System => {
+            resolved_owned = detect_windows_system_proxy_for_scheme(target_scheme)?;
+            &resolved_owned
+        }
+        Some(cfg) if cfg.kind == ProxyKind::None => return None,
+        Some(cfg) => cfg,
+        None => return None,
+    };
+
+    if let Some(user) = &effective.username
+        && !user.is_empty()
+    {
+        return Some((
+            user.clone(),
+            effective.password.clone().unwrap_or_default(),
+        ));
+    }
+
+    if effective.host.is_empty() {
+        return None;
+    }
+
+    let entry: CredentialEntry = vault?
+        .find(CredentialScope::Proxy, &effective.host, realm)
+        .ok()??;
+    Some((entry.username, entry.password))
+}
+
+/// Computes an `Authorization` header in response to HTTP `401 Unauthorized` challenges
+/// supporting Basic and Digest (MD5 / SHA-256).
+pub fn respond_to_challenges(
+    challenges: &[AuthChallenge],
+    method: &str,
+    url: &Url,
+    vault: Option<&CredentialVault>,
+) -> Result<Option<String>, CoreError> {
+    let request_uri = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+
+    // Priority: Digest -> Basic
+    if let Some(ch) = challenges.iter().find(|c| c.scheme == AuthScheme::Digest)
+        && let Some((user, pass, _)) = lookup_site_credentials(url, ch.realm.as_deref(), vault)
+    {
+        let cnonce = hex::encode(&uuid::Uuid::now_v7().as_bytes()[..8]);
+        let header = build_digest_header(ch, method, &request_uri, &user, &pass, 1, &cnonce)?;
+        return Ok(Some(header));
+    }
+
+    if let Some(ch) = challenges.iter().find(|c| c.scheme == AuthScheme::Basic)
+        && let Some((user, pass, _)) = lookup_site_credentials(url, ch.realm.as_deref(), vault)
+    {
+        return Ok(Some(build_basic_header(&user, &pass)));
+    }
+
+    Ok(None)
+}
+
+/// Computes a `Proxy-Authorization` header in response to HTTP `407 Proxy Authentication Required`
+/// challenges supporting Basic and Digest (MD5 / SHA-256), querying `CredentialScope::Proxy`.
+pub fn respond_to_proxy_challenges(
+    challenges: &[AuthChallenge],
+    method: &str,
+    url: &Url,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<Option<String>, CoreError> {
+    // For HTTP proxy requests (RFC 7230 §5.3.2), the request-target is the absolute URI.
+    let request_uri = redact_url_userinfo(url.as_str());
+
+    // Priority: Digest -> Basic
+    if let Some(ch) = challenges.iter().find(|c| c.scheme == AuthScheme::Digest)
+        && let Some((user, pass)) =
+            lookup_proxy_credentials(proxy, url.scheme(), ch.realm.as_deref(), vault)
+    {
+        let cnonce = hex::encode(&uuid::Uuid::now_v7().as_bytes()[..8]);
+        let header = build_digest_header(ch, method, &request_uri, &user, &pass, 1, &cnonce)?;
+        return Ok(Some(header));
+    }
+
+    if let Some(ch) = challenges.iter().find(|c| c.scheme == AuthScheme::Basic)
+        && let Some((user, pass)) =
+            lookup_proxy_credentials(proxy, url.scheme(), ch.realm.as_deref(), vault)
+    {
+        return Ok(Some(build_basic_header(&user, &pass)));
+    }
+
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_digest_and_generates_rfc2617_response() {
+        let chs = parse_auth_challenges(&[
+            r#"Digest realm="testrealm@host.com", qop="auth", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#,
+        ]);
+        assert_eq!(chs.len(), 1);
+        assert_eq!(chs[0].scheme, AuthScheme::Digest);
+        let hdr = build_digest_header(
+            &chs[0],
+            "GET",
+            "/dir/index.html",
+            "Mufasa",
+            "Circle Of Life",
+            1,
+            "0a4f113b",
+        )
+        .expect("digest header");
+        // Known RFC 2617 Section 3.5 test vector response!
+        assert!(hdr.contains("response=\"6629fae49393a05397450978507c4ef1\""));
+    }
+
+    #[test]
+    fn detects_unsupported_ntlm_and_negotiate_schemes() {
+        assert_eq!(
+            find_unsupported_auth_schemes(&["NTLM", "Negotiate TlRMTVNTUAABAAA="]),
+            vec!["NTLM", "Negotiate"]
+        );
+        assert_eq!(
+            find_unsupported_auth_schemes(&["Negotiate, NTLM"]),
+            vec!["Negotiate", "NTLM"]
+        );
+        assert!(find_unsupported_auth_schemes(&["Basic realm=\"x\""]).is_empty());
+    }
+}

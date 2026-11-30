@@ -1,0 +1,121 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zing-ipc",
+    "crates/zing-core",
+    "crates/zing-cli",
+    "crates/zing-nmh",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["dxniyvl"]
+repository = "https://github.com/dxniyvl/zing"
+
+[workspace.dependencies]
+# Internal crates
+zing-ipc = { path = "crates/zing-ipc" }
+zing-core = { path = "crates/zing-core" }
+
+# Async runtime & streams
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "net", "process", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+futures-util = "0.3"
+bytes = "1.10"
+
+# Networking (pure Rust TLS via rustls, zero OpenSSL dependency)
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "rustls-tls-native-roots",
+    "http2",
+    "stream",
+    "gzip",
+    "brotli",
+    "zstd",
+    "deflate",
+    "cookies",
+    "socks",
+    "json",
+] }
+url = { version = "2.5", features = ["serde"] }
+http = "1.3"
+
+# Persistence (SQLite statically bundled)
+rusqlite = { version = "0.34", features = ["bundled", "serde_json", "uuid", "chrono"] }
+
+# Serialization & IDs
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.16", features = ["v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+crc32fast = "1.4"
+flate2 = "1.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+
+# Diagnostics & errors
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# CLI
+clap = { version = "4.5", features = ["derive", "env"] }
+
+# Windows OS integration (Named Pipes, Job Objects, DWM, Single-Instance Mutex, Sparse Files, DPAPI)
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Tauri v2 Desktop
+tauri = { version = "2.4", features = ["tray-icon", "protocol-asset"] }
+tauri-build = { version = "2.1", features = [] }
+tauri-plugin-autostart = "2.2"
+tauri-plugin-clipboard-manager = "2.2"
+tauri-plugin-dialog = "2.2"
+tauri-plugin-notification = "2.2"
+tauri-plugin-opener = "2.2"
+tauri-plugin-window-state = "2.2"
+window-vibrancy = "0.6"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+opt-level = 3

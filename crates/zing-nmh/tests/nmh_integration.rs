@@ -1,0 +1,387 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zing_core::ipc_server::serve_named_pipe;
+use zing_core::{DownloadEngine, EngineConfig};
+use zing_ipc::{ClientKind, DownloadState};
+use zing_nmh::framing::{read_native_message, write_native_message};
+use zing_nmh::relay::{RelayConfig, run_relay};
+
+/// Deterministic local HTTP mock server simulating signed-token expiration:
+/// - `/file.bin?token=expired` returns first chunk then switches to HTTP `403 Forbidden`
+/// - `/file.bin?token=fresh` requires `Cookie: session=fresh_cookie` and serves full Range bytes
+/// - `/file.bin?token=corrupt` serves mutated bytes to verify 64-byte canary rejection
+struct TokenExpiryMockServer {
+    addr: SocketAddr,
+    expire_old_token: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+}
+
+impl TokenExpiryMockServer {
+    async fn start(payload: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let expire_old_token = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
+
+        let payload = Arc::new(payload);
+        let expired_flag = expire_old_token.clone();
+        let cancel = shutdown.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accept else { break };
+                let payload = payload.clone();
+                let expired_flag = expired_flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    // Simulate expired signed link returning HTTP 403 Forbidden
+                    if path.contains("token=expired") && expired_flag.load(Ordering::Relaxed) {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\nToken Expired";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    // Fresh signed link also validates browser-handed-off cookie
+                    if path.contains("token=fresh") {
+                        let has_cookie = req.lines().any(|l| {
+                            l.to_ascii_lowercase().starts_with("cookie:")
+                                && l.contains("session=fresh_cookie")
+                        });
+                        if !has_cookie {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\nConnection: close\r\n\r\nMissing Cookie";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    }
+
+                    let corrupt = path.contains("token=corrupt");
+                    let total = payload.len();
+
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+
+                    if method == "HEAD" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"release-v5\"\r\nContent-Disposition: attachment; filename=\"release-v5.bin\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if let Some(r) = range_hdr.and_then(|v| v.strip_prefix("bytes=").map(str::to_string)) {
+                        let (s_str, e_str) = r.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = if e_str.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            e_str
+                                .parse()
+                                .unwrap_or(total.saturating_sub(1))
+                                .min(total.saturating_sub(1))
+                        };
+                        let mut slice = payload[start..=end].to_vec();
+                        if corrupt {
+                            for b in &mut slice {
+                                *b ^= 0xFF;
+                            }
+                        }
+
+                        // For `token=expired`, serve first 128 KiB slowly then drop TCP and expire token
+                        if path.contains("token=expired") && slice.len() > 64 * 1024 {
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"release-v5\"\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                start,
+                                end,
+                                total
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let partial = slice.len().min(128 * 1024);
+                            let _ = sock.write_all(&slice[..partial]).await;
+                            let _ = sock.flush().await;
+                            expired_flag.store(true, Ordering::Relaxed);
+                            return;
+                        }
+
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"release-v5\"\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            start,
+                            end,
+                            total
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&slice).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"release-v5\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            expire_old_token,
+            shutdown,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for TokenExpiryMockServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nmh_stdio_relay_end_to_end_expired_403_refresh_and_canary_guard() {
+    let payload: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 29 + 13) % 251) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let server = TokenExpiryMockServer::start(payload.clone()).await;
+
+    let tmp = std::env::temp_dir().join(format!("zing_nmh_e2e_{}", Uuid::now_v7()));
+    let db_path = tmp.join("state.db");
+    let save_dir = tmp.join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let mut cfg = EngineConfig::new(db_path, save_dir.clone());
+    cfg.default_connections = 1;
+    cfg.max_retries = 1;
+    cfg.retry_base_delay_ms = 20;
+    let engine = Arc::new(DownloadEngine::new(cfg).expect("engine"));
+
+    let pipe_name = format!(r"\\.\pipe\zing-nmh-test-{}", Uuid::now_v7());
+    let shutdown = CancellationToken::new();
+
+    let pipe_engine = engine.clone();
+    let pipe_shutdown = shutdown.clone();
+    let pipe_name_srv = pipe_name.clone();
+    let pipe_handle = tokio::spawn(async move {
+        let _ = serve_named_pipe(pipe_name_srv, pipe_engine, pipe_shutdown).await;
+    });
+
+    // Give pipe server a moment to bind
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Wire in-memory browser stdio duplex streams to `zing-nmh::relay::run_relay`
+    let (mut browser_to_nmh, nmh_stdin) = tokio::io::duplex(64 * 1024);
+    let (nmh_stdout, mut nmh_to_browser) = tokio::io::duplex(64 * 1024);
+
+    let relay_cfg = RelayConfig {
+        pipe_name: pipe_name.clone(),
+        desktop_exe_path: None,
+        cold_start_timeout: Duration::from_secs(1),
+        default_client: ClientKind::NmhChrome,
+    };
+    let relay_handle = tokio::spawn(async move {
+        run_relay(nmh_stdin, nmh_stdout, relay_cfg)
+            .await
+            .expect("relay clean exit");
+    });
+
+    // Helper: send Native Messaging request frame and read matched response frame
+    async fn nmh_call(
+        tx: &mut tokio::io::DuplexStream,
+        rx: &mut tokio::io::DuplexStream,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        write_native_message(
+            tx,
+            &json!({
+                "v": 1,
+                "kind": "req",
+                "id": id,
+                "client": "nmh_chrome",
+                "method": method,
+                "params": params,
+            }),
+        )
+        .await
+        .expect("write native req");
+        read_native_message(rx)
+            .await
+            .expect("read native res")
+            .expect("response frame")
+    }
+
+    // 1. Handshake & status check over Native Messaging stdio
+    let ping = nmh_call(&mut browser_to_nmh, &mut nmh_to_browser, "r1", "system.ping", json!({})).await;
+    assert_eq!(ping["ok"], true);
+    assert_eq!(ping["id"], "r1");
+
+    let status = nmh_call(&mut browser_to_nmh, &mut nmh_to_browser, "r2", "ext.get_status", json!({})).await;
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["result"]["accent_hex"], "#71717A");
+
+    // 2. Browser intercepts initial download -> partial bytes written -> token expires -> HTTP 403 Error
+    let expired_url = server.url("/file.bin?token=expired");
+    let intercepted = nmh_call(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        "r3",
+        "ext.intercept_download",
+        json!({
+            "url": expired_url,
+            "tab_url": "https://downloads.example.test/releases/v5",
+            "suggested_filename": "release-v5.bin",
+            "user_agent": "ZingTestBrowser/1.0",
+            "cookies": []
+        }),
+    )
+    .await;
+    assert_eq!(intercepted["ok"], true);
+    assert_eq!(intercepted["result"]["action"], "take_over");
+    let dl_id = Uuid::parse_str(
+        intercepted["result"]["download_id"]
+            .as_str()
+            .expect("download_id"),
+    )
+    .expect("uuid");
+
+    // Wait for download to hit Error (HTTP 403 after partial transfer)
+    let errored = engine
+        .wait_for_terminal(dl_id, Duration::from_secs(10))
+        .await
+        .expect("terminal error");
+    assert_eq!(errored.state, DownloadState::Error);
+    assert!(
+        errored.downloaded_bytes >= 64 * 1024,
+        "expected partial bytes saved before 403, got {}",
+        errored.downloaded_bytes
+    );
+    assert_eq!(
+        errored.source_page_url.as_deref(),
+        Some("https://downloads.example.test/releases/v5")
+    );
+    assert!(server.expire_old_token.load(Ordering::Relaxed));
+
+    // 3. Arm "Refresh Download Address" & verify extension sees active watcher
+    let armed = nmh_call(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        "r4",
+        "download.arm_link_refresh",
+        json!({ "id": dl_id.to_string() }),
+    )
+    .await;
+    assert_eq!(armed["ok"], true);
+
+    let watchers = nmh_call(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        "r5",
+        "ext.get_refresh_watchers",
+        json!({}),
+    )
+    .await;
+    assert_eq!(watchers["result"]["watchers"].as_array().expect("arr").len(), 1);
+    assert_eq!(
+        watchers["result"]["watchers"][0]["download_id"],
+        dl_id.to_string()
+    );
+
+    // 4. Security check: a corrupted replacement URL MUST fail the 64-byte canary check!
+    let corrupt_url = server.url("/file.bin?token=corrupt");
+    let corrupt_res = nmh_call(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        "r6",
+        "ext.intercept_download",
+        json!({
+            "url": corrupt_url,
+            "tab_url": "https://downloads.example.test/releases/v5",
+            "suggested_filename": "release-v5.bin"
+        }),
+    )
+    .await;
+    assert_eq!(corrupt_res["ok"], false);
+    assert_eq!(corrupt_res["error"]["code"], "CHECKSUM_MISMATCH");
+
+    // 5. Legitimate refreshed URL + fresh browser cookie -> canary passes -> matched_refresh -> seamless resume!
+    let fresh_url = server.url("/file.bin?token=fresh");
+    let refreshed = nmh_call(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        "r7",
+        "ext.intercept_download",
+        json!({
+            "url": fresh_url,
+            "tab_url": "https://downloads.example.test/releases/v5",
+            "suggested_filename": "release-v5.bin",
+            "cookies": [
+                {
+                    "name": "session",
+                    "value": "fresh_cookie",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                    "secure": false,
+                    "http_only": true
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(refreshed["ok"], true, "refresh failed: {refreshed:?}");
+    assert_eq!(refreshed["result"]["action"], "matched_refresh");
+    assert_eq!(refreshed["result"]["download_id"], dl_id.to_string());
+
+    // Wait for resumed download to complete and verify exact SHA-256!
+    let done = engine
+        .wait_for_terminal(dl_id, Duration::from_secs(10))
+        .await
+        .expect("complete after refresh");
+    assert_eq!(done.state, DownloadState::Completed);
+
+    let final_path = save_dir.join(&done.filename);
+    let final_bytes = std::fs::read(&final_path).expect("read final file");
+    assert_eq!(final_bytes.len(), payload.len());
+    assert_eq!(hex::encode(Sha256::digest(&final_bytes)), expected_sha);
+
+    // Cleanly close stdio EOF -> relay exits cleanly
+    drop(browser_to_nmh);
+    relay_handle.await.expect("relay join");
+    shutdown.cancel();
+    pipe_handle.await.expect("pipe join");
+    engine.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
