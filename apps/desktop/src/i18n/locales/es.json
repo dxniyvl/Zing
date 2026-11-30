@@ -337,5 +337,19 @@
   "about.version": "Versión",
   "about.author": "Creado por",
   "about.github": "GitHub",
-  "about.license": "Licencia"
+  "about.license": "Licencia",
+  "about.updates": "Actualizaciones",
+  "about.checkForUpdates": "Buscar actualizaciones",
+  "about.upToDate": "Al día",
+  "about.updateAvailable": "v{latest} disponible",
+
+  "update.bannerPrompt": "Zing v{latest} está disponible (tienes v{current})",
+  "update.updateNow": "Actualizar ahora",
+  "update.download": "Descargar",
+  "update.releaseNotes": "Notas de la versión",
+  "update.later": "Más tarde",
+  "update.downloading": "Descargando Zing v{latest}…",
+  "update.verifying": "Verificando SHA-256…",
+  "update.launching": "Iniciando instalador…",
+  "update.openReleasePage": "Abrir página de versión"
 }

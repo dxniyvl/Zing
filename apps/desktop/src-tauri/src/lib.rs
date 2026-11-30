@@ -3,16 +3,19 @@ pub mod commands;
 pub mod dwm;
 pub mod shell;
 pub mod tray;
+pub mod updater;
 
 use std::backtrace::Backtrace;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags, WindowExt};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -24,19 +27,98 @@ use zing_ipc::{
     ClientKind, IpcError, PipeClient, SingleInstanceGuard, default_mutex_name, default_pipe_name,
 };
 
+const MAX_PENDING_MAIN_EVENTS: usize = 64;
+
+/// Queued `main`-targeted UI events buffered while the `main` WebView2 is destroyed in tray or
+/// still booting after reopen so zero clipboard/Drop-Basket/deep-link actions are ever dropped.
+#[derive(Debug, Clone)]
+pub enum PendingMainEvent {
+    DroppedUrls(Vec<String>),
+    ClipboardUrls(Vec<String>),
+    UiAction(String),
+}
+
 /// Shared application state managed by the Tauri v2 host.
 pub struct AppState {
     pub engine: Arc<DownloadEngine>,
     pub started_at: Instant,
     pub shutdown: CancellationToken,
+    pub data_dir: PathBuf,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub clipboard_wake: Arc<Notify>,
+    pub clipboard_self_copied: Arc<Mutex<Option<String>>>,
     pub close_to_tray: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
+    pub main_suspended: Arc<AtomicBool>,
+    pub main_minimized: Arc<AtomicBool>,
+    pub main_ready: Arc<AtomicBool>,
+    pub main_dirty: Arc<AtomicBool>,
+    pub pending_main_events: Mutex<VecDeque<PendingMainEvent>>,
     pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
     pub event_subs: Mutex<HashMap<String, CancellationToken>>,
-    pub telemetry_subs: Mutex<HashMap<String, CancellationToken>>,
+    pub update_check_cache: tokio::sync::Mutex<Option<Option<updater::AppUpdateInfo>>>,
+    pub dismissed_update_version: Mutex<Option<String>>,
+    pub update_installing: Arc<AtomicBool>,
+}
+
+#[inline]
+pub(crate) fn webview_data_dir(state: &AppState) -> PathBuf {
+    state.data_dir.join("EBWebView")
+}
+
+fn emit_pending_event_now(app: &tauri::AppHandle, ev: PendingMainEvent) {
+    match ev {
+        PendingMainEvent::DroppedUrls(urls) => {
+            let _ = app.emit_to("main", "zing://dropped-urls", &urls);
+        }
+        PendingMainEvent::ClipboardUrls(urls) => {
+            let _ = app.emit_to("main", "zing://clipboard-urls", &urls);
+        }
+        PendingMainEvent::UiAction(act) => {
+            let _ = app.emit_to("main", "zing://ui-action", act);
+        }
+    }
+}
+
+/// Emits a `main`-targeted UI event immediately if `main` is live and ready, or buffers it in
+/// `pending_main_events` until `notify_main_ready` fires after reopen.
+pub(crate) fn emit_or_queue_main_event(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    ev: PendingMainEvent,
+) {
+    let can_deliver = app.get_webview_window("main").is_some()
+        && state.main_ready.load(Ordering::Acquire)
+        && !state.main_suspended.load(Ordering::Acquire);
+    if can_deliver {
+        emit_pending_event_now(app, ev);
+        return;
+    }
+    if let Ok(mut queue) = state.pending_main_events.lock() {
+        while queue.len() >= MAX_PENDING_MAIN_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back(ev);
+    }
+}
+
+/// Flushes any buffered `PendingMainEvent`s once `main` is visible and JS listeners are attached.
+pub(crate) fn flush_pending_main_events(app: &tauri::AppHandle, state: &AppState) {
+    if app.get_webview_window("main").is_none()
+        || !state.main_ready.load(Ordering::Acquire)
+        || state.main_suspended.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let drained: Vec<PendingMainEvent> = state
+        .pending_main_events
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default();
+    for ev in drained {
+        emit_pending_event_now(app, ev);
+    }
 }
 
 /// Computes the exact engine telemetry cadence from live window visibility, focus, minimize,
@@ -70,6 +152,92 @@ pub(crate) fn recompute_telemetry_mode(app: &tauri::AppHandle, state: &AppState)
     state.engine.set_telemetry_mode(next_mode);
 }
 
+/// Lazily creates (or restores/focuses) the `main` WebView2 window, applying DWM Mica/rounded
+/// corners and hardened WebView2 settings BEFORE calling `.show()` so reopen has zero white flash.
+pub(crate) fn show_or_create_main_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        state.main_minimized.store(false, Ordering::Release);
+        state.main_suspended.store(false, Ordering::Release);
+        dwm::resume_webview(&win);
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+        if !win.is_maximized().unwrap_or(false) {
+            dwm::ensure_basket_in_bounds(&win);
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        recompute_telemetry_mode(app, state);
+        flush_pending_main_events(app, state);
+        if state.main_dirty.swap(false, Ordering::AcqRel) {
+            let _ = app.emit_to("main", "zing://resync", ());
+        }
+        return Ok(());
+    }
+
+    state.main_ready.store(false, Ordering::Release);
+    state.main_minimized.store(false, Ordering::Release);
+    state.main_suspended.store(false, Ordering::Release);
+    state.main_dirty.store(false, Ordering::Release);
+
+    let (theme, backdrop) = state
+        .last_appearance
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
+
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Zing")
+        .inner_size(1480.0, 680.0)
+        .min_inner_size(860.0, 540.0)
+        .center()
+        .resizable(true)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .visible(false)
+        .data_directory(webview_data_dir(state));
+
+    #[cfg(windows)]
+    {
+        builder = builder.additional_browser_args(dwm::WEBVIEW_BROWSER_ARGS);
+    }
+
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let _ = dwm::apply_window_material(&win, &theme, &backdrop, false);
+    dwm::configure_webview_settings(&win);
+    let _ = win.restore_state(StateFlags::MAXIMIZED);
+    win.show().map_err(|e| e.to_string())?;
+    let _ = win.set_focus();
+    recompute_telemetry_mode(app, state);
+    Ok(())
+}
+
+/// Saves window geometry, cancels `main` IPC subscriptions, and destroys the `main` WebView2
+/// window so closing to tray frees 100% of `main` renderer + GPU WebView2 Private Commit.
+pub(crate) fn destroy_main_window(app: &tauri::AppHandle, state: &AppState) {
+    let _ = app.save_window_state(StateFlags::all());
+    if let Ok(mut subs) = state.event_subs.lock()
+        && let Some(tok) = subs.remove("main")
+    {
+        tok.cancel();
+    }
+    state.main_suspended.store(true, Ordering::Release);
+    state.main_ready.store(false, Ordering::Release);
+    state.main_minimized.store(false, Ordering::Release);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.destroy();
+    }
+    recompute_telemetry_mode(app, state);
+    let eng = state.engine.clone();
+    tauri::async_runtime::spawn(async move {
+        eng.trim_idle_memory_async().await;
+    });
+}
+
 /// Lazily creates (or reveals) the Floating Drop Basket window backed by the lean `basket.html`
 /// entry point, clamping it inside visible monitor bounds and applying native DWM styling.
 pub(crate) fn show_or_create_basket(
@@ -82,26 +250,39 @@ pub(crate) fn show_or_create_basket(
         .map(|g| g.clone())
         .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
 
+    let mut created = false;
     let basket = if let Some(existing) = app.get_webview_window("basket") {
         existing
     } else {
-        WebviewWindowBuilder::new(app, "basket", WebviewUrl::App("basket.html".into()))
-            .title("Zing Drop Basket")
-            .inner_size(148.0, 50.0)
-            .resizable(false)
-            .maximizable(false)
-            .minimizable(false)
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(true)
-            .visible(false)
-            .build()
-            .map_err(|e| e.to_string())?
+        created = true;
+        let mut builder =
+            WebviewWindowBuilder::new(app, "basket", WebviewUrl::App("basket.html".into()))
+                .title("Zing Drop Basket")
+                .inner_size(148.0, 50.0)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .shadow(true)
+                .focused(false)
+                .visible(false)
+                .data_directory(webview_data_dir(state));
+
+        #[cfg(windows)]
+        {
+            builder = builder.additional_browser_args(dwm::WEBVIEW_BROWSER_ARGS);
+        }
+
+        builder.build().map_err(|e| e.to_string())?
     };
 
     dwm::configure_drop_basket_window(&basket);
+    if created {
+        dwm::configure_webview_settings(&basket);
+    }
     let _ = dwm::apply_window_material(&basket, &theme, &backdrop, true);
     dwm::ensure_basket_in_bounds(&basket);
     basket.show().map_err(|e| e.to_string())?;
@@ -119,11 +300,6 @@ pub(crate) fn show_or_create_basket(
 /// Destroys the Floating Drop Basket WebView2 window and cancels its telemetry subscription
 /// so hiding the basket reclaims 100% of its WebView2 RAM (~35–80 MB).
 pub(crate) fn destroy_basket(app: &tauri::AppHandle, state: &AppState) {
-    if let Ok(mut subs) = state.telemetry_subs.lock()
-        && let Some(tok) = subs.remove("basket")
-    {
-        tok.cancel();
-    }
     if let Ok(mut subs) = state.event_subs.lock()
         && let Some(tok) = subs.remove("basket")
     {
@@ -257,19 +433,40 @@ pub fn run() {
 
     let shutdown = CancellationToken::new();
     let mut cfg = EngineConfig::new(db_path, default_downloads);
+    cfg.managed_tools_dir = Some(data_dir.join("bin"));
     cfg.power_executor =
         zing_core::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
 
-    // Strip `StateFlags::VISIBLE` so `tauri-plugin-window-state` never shows `main` or `basket`
-    // before DWM Mica/theme styling is applied or during `--background` tray launches.
-    let mut window_state_flags = tauri_plugin_window_state::StateFlags::all()
-        .difference(tauri_plugin_window_state::StateFlags::VISIBLE);
-    if start_background {
-        // On Windows, `maximize()` triggers `ShowWindow(SW_MAXIMIZE)` which makes a hidden window
-        // visible; keep background launches strictly hidden until restored from the tray.
-        window_state_flags =
-            window_state_flags.difference(tauri_plugin_window_state::StateFlags::MAXIMIZED);
-    }
+    // Strip `StateFlags::VISIBLE` and `StateFlags::MAXIMIZED` from automatic plugin restore so
+    // `main` stays strictly hidden while DWM Mica + theme styling are applied before `.show()`,
+    // and maximize is applied right after `apply_window_material`.
+    let window_state_flags = StateFlags::all()
+        .difference(StateFlags::VISIBLE)
+        .difference(StateFlags::MAXIMIZED);
+
+    // Bound Tokio worker threads (max 4) and blocking pool (max 16) so 8–24 thread CPUs
+    // do not spawn 16+ idle worker stacks & per-thread `mimalloc` arenas.
+    let worker_threads = 4.min(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    );
+    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .thread_stack_size(1024 * 1024)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            append_crash_log("FATAL", &format!("failed to build Tokio runtime: {e}"));
+            eprintln!("failed to build Tokio runtime: {e}");
+            return;
+        }
+    };
+    tauri::async_runtime::set(tokio_rt.handle().clone());
 
     // Tauri invokes `.setup()` on the main GUI thread without entering its Tokio runtime, so we
     // explicitly enter `tauri::async_runtime::handle()` while constructing `DownloadEngine`.
@@ -279,6 +476,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                .with_denylist(&["basket"])
                 .with_state_flags(window_state_flags)
                 .build(),
         )
@@ -321,6 +519,7 @@ pub fn run() {
 
             let clipboard_enabled = Arc::new(AtomicBool::new(initial_settings.clipboard_watcher));
             let clipboard_wake = Arc::new(Notify::new());
+            let clipboard_self_copied: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let close_to_tray = Arc::new(AtomicBool::new(initial_settings.close_to_tray));
             let quitting = Arc::new(AtomicBool::new(false));
             let initial_theme_str = initial_settings.theme.clone();
@@ -330,15 +529,26 @@ pub fn run() {
                 engine: engine.clone(),
                 started_at: Instant::now(),
                 shutdown: shutdown_for_setup.clone(),
+                data_dir,
                 clipboard_enabled: clipboard_enabled.clone(),
                 clipboard_wake: clipboard_wake.clone(),
+                clipboard_self_copied: clipboard_self_copied.clone(),
                 close_to_tray: close_to_tray.clone(),
                 quitting: quitting.clone(),
+                main_suspended: Arc::new(AtomicBool::new(start_background)),
+                main_minimized: Arc::new(AtomicBool::new(false)),
+                main_ready: Arc::new(AtomicBool::new(false)),
+                main_dirty: Arc::new(AtomicBool::new(false)),
+                pending_main_events: Mutex::new(VecDeque::new()),
                 last_appearance: Mutex::new((initial_theme_str.clone(), initial_backdrop_str.clone())),
                 tray: Mutex::new(None),
                 event_subs: Mutex::new(HashMap::new()),
-                telemetry_subs: Mutex::new(HashMap::new()),
+                update_check_cache: tokio::sync::Mutex::new(None),
+                dismissed_update_version: Mutex::new(None),
+                update_installing: Arc::new(AtomicBool::new(false)),
             });
+
+            updater::cleanup_stale_installers(&app_state.data_dir);
 
             app.manage(app_state.clone());
 
@@ -363,25 +573,13 @@ pub fn run() {
                 Err(e) => warn!("system tray init failed: {e}"),
             }
 
-            // Apply DWM Mica + DWMWCP_ROUND + Dark/Light mode BEFORE showing windows (zero white flash)
-            if let Some(main_win) = app.get_webview_window("main") {
-                let _ = dwm::apply_window_material(
-                    &main_win,
-                    &initial_theme_str,
-                    &initial_backdrop_str,
-                    false,
-                );
-                if !start_background {
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
-                } else {
-                    // On `--background` autostart, suspend hidden WebView2 and trim working set.
-                    dwm::suspend_webview(&main_win);
-                    dwm::trim_process_working_set();
-                }
+            // Defer creating the `main` WebView2 window on `--background` launches so autostart
+            // consumes 0 WebView2 RAM until the user opens the UI from tray / extension / CLI.
+            if !start_background {
+                let _ = show_or_create_main_window(app.handle(), &app_state);
             }
 
-            // Only create the Floating Drop Basket WebView2 if enabled in settings (saves 35–80 MB when off).
+            // Only create the Floating Drop Basket WebView2 if enabled in settings (saves RAM when off).
             if initial_settings.show_drop_basket {
                 let _ = show_or_create_basket(app.handle(), &app_state);
             }
@@ -440,8 +638,10 @@ pub fn run() {
             // Start deduplicated clipboard URL watcher (0 Hz parked when disabled)
             clipboard::spawn_clipboard_watcher(
                 app.handle().clone(),
+                engine.clone(),
                 clipboard_enabled,
                 clipboard_wake,
+                clipboard_self_copied,
                 shutdown_for_setup.clone(),
             );
 
@@ -474,12 +674,7 @@ pub fn run() {
                             && state.close_to_tray.load(Ordering::Relaxed)
                         {
                             api.prevent_close();
-                            let _ = window.hide();
-                            recompute_telemetry_mode(app, &state);
-                            if let Some(main_win) = app.get_webview_window("main") {
-                                dwm::suspend_webview(&main_win);
-                            }
-                            dwm::trim_process_working_set();
+                            destroy_main_window(app, &state);
                         } else {
                             api.prevent_close();
                             let _ = window.hide();
@@ -490,7 +685,27 @@ pub fn run() {
                         destroy_basket(app, &state);
                     }
                 }
-                WindowEvent::Focused(_) | WindowEvent::Resized(_) if label == "main" => {
+                WindowEvent::Resized(_) if label == "main" => {
+                    let is_min = window.is_minimized().unwrap_or(false);
+                    let was_min = state.main_minimized.swap(is_min, Ordering::AcqRel);
+                    if is_min && !was_min {
+                        state.main_suspended.store(true, Ordering::Release);
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            dwm::suspend_webview(&main_win);
+                        }
+                    } else if !is_min && was_min {
+                        state.main_suspended.store(false, Ordering::Release);
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            dwm::resume_webview(&main_win);
+                        }
+                        flush_pending_main_events(app, &state);
+                        if state.main_dirty.swap(false, Ordering::AcqRel) {
+                            let _ = app.emit_to("main", "zing://resync", ());
+                        }
+                    }
+                    recompute_telemetry_mode(app, &state);
+                }
+                WindowEvent::Focused(_) if label == "main" => {
                     recompute_telemetry_mode(app, &state);
                 }
                 _ => {}
@@ -499,7 +714,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::rpc_call,
             commands::subscribe_events,
-            commands::subscribe_telemetry,
+            commands::poll_telemetry,
+            commands::notify_main_ready,
             commands::apply_appearance,
             commands::set_basket_visible,
             commands::is_basket_visible,
@@ -509,21 +725,39 @@ pub fn run() {
             commands::open_downloaded_file,
             commands::set_clipboard_watcher,
             commands::get_clipboard_watcher,
+            commands::suppress_clipboard_url,
             commands::update_tray_tooltip,
-            commands::read_text_file,
-            commands::write_text_file,
+            commands::pick_and_read_batch_file,
+            commands::pick_and_write_ef2_file,
             commands::get_browser_integration_status,
             commands::install_browser_integration,
             commands::uninstall_browser_integration,
             commands::open_external_url,
+            commands::check_app_update,
+            commands::dismiss_app_update,
+            commands::install_app_update,
             commands::quit_app,
         ]);
 
-    if let Err(e) = builder.run(tauri::generate_context!()) {
-        append_crash_log(
-            "FATAL",
-            &format!("fatal error running Zing desktop application: {e}"),
-        );
-        eprintln!("fatal error running Zing desktop application: {e}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                    let is_quitting = app_handle
+                        .try_state::<Arc<AppState>>()
+                        .is_some_and(|st| st.quitting.load(Ordering::Acquire));
+                    if code.is_none() && !is_quitting {
+                        api.prevent_exit();
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            append_crash_log(
+                "FATAL",
+                &format!("fatal error running Zing desktop application: {e}"),
+            );
+            eprintln!("fatal error running Zing desktop application: {e}");
+        }
     }
 }

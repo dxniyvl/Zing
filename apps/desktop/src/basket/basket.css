@@ -1,0 +1,304 @@
+/* Self-contained Drop Basket stylesheet (zero Tailwind, zero external/variable font faces) */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: transparent;
+  --surface-sidebar: rgba(18, 18, 21, 0.52);
+  --surface-elevated: rgba(24, 24, 28, 0.92);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #fafafa;
+  --text-muted: #71717a;
+  --accent: #a1a1aa;
+  --accent-soft: rgba(113, 113, 122, 0.18);
+  --accent-contrast: #09090b;
+  --accent-glow: rgba(161, 161, 170, 0.24);
+  --state-error: #ef4444;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: transparent;
+  --surface-sidebar: rgba(244, 244, 246, 0.58);
+  --surface-elevated: rgba(255, 255, 255, 0.94);
+  --border-subtle: rgba(9, 9, 11, 0.08);
+  --border-strong: rgba(9, 9, 11, 0.16);
+  --text-primary: #09090b;
+  --text-muted: #71717a;
+  --accent: #52525b;
+  --accent-soft: rgba(113, 113, 122, 0.13);
+  --accent-contrast: #fafafa;
+  --accent-glow: rgba(113, 113, 122, 0.20);
+  --state-error: #dc2626;
+}
+
+[data-theme="dark"][data-backdrop="solid"] {
+  --bg-canvas: #09090b;
+  --surface-sidebar: #111114;
+  --surface-elevated: #18181b;
+}
+
+[data-theme="light"][data-backdrop="solid"] {
+  --bg-canvas: #fafafa;
+  --surface-sidebar: #f4f4f6;
+  --surface-elevated: #ffffff;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.basket-shell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 3px;
+}
+
+.basket-pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  padding: 0 12px;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-sidebar);
+  cursor: grab;
+  transform: scale(1);
+  transition:
+    transform 220ms cubic-bezier(0.22, 1.4, 0.36, 1),
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.basket-pill:active {
+  cursor: grabbing;
+}
+
+.basket-pill.is-dragging,
+.basket-pill.is-pulse {
+  border-color: var(--accent);
+  background: var(--surface-elevated);
+  box-shadow: 0 0 0 2px var(--accent-glow);
+}
+
+.basket-pill.is-dragging {
+  transform: scale(1.04);
+}
+
+@keyframes basket-accepted-pulse {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.basket-pill.is-pulse {
+  animation: basket-accepted-pulse 320ms cubic-bezier(0.22, 1.4, 0.36, 1);
+}
+
+.basket-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.basket-pill.is-dragging .basket-ring {
+  animation: basket-ring-pulse 900ms ease-out infinite;
+}
+
+@keyframes basket-ring-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+}
+
+.basket-glyph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.basket-glyph img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  border-radius: 6px;
+  display: block;
+}
+
+.basket-drop-icon {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.basket-pill.is-dragging .basket-glyph img {
+  display: none;
+}
+
+.basket-pill.is-dragging .basket-drop-icon {
+  display: flex;
+}
+
+.basket-readout {
+  min-width: 0;
+  flex: 1;
+  padding-left: 8px;
+  text-align: right;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -0.02em;
+}
+
+.basket-speed {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-primary);
+}
+
+.basket-active {
+  margin-top: 2px;
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--text-muted);
+  display: none;
+}
+
+.basket-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+
+.basket-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+}
+
+.basket-menu {
+  position: absolute;
+  inset: 3px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  padding: 0 4px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.basket-menu.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.basket-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.basket-menu-btn:hover {
+  background: var(--accent-soft);
+}
+
+.basket-menu-btn.is-danger {
+  color: var(--text-muted);
+}
+
+.basket-menu-btn.is-danger:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--state-error);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .basket-pill,
+  .basket-menu {
+    transition: none !important;
+    animation: none !important;
+  }
+  .basket-ring {
+    animation: none !important;
+  }
+}
+
+[data-reduced-motion="true"] .basket-pill,
+[data-reduced-motion="true"] .basket-menu {
+  transition: none !important;
+  animation: none !important;
+}
+
+[data-reduced-motion="true"] .basket-ring {
+  animation: none !important;
+}

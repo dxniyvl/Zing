@@ -355,12 +355,24 @@ pub fn claim_target_path(
             })
         }
         ConflictPolicy::Overwrite => {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&desired_part_fs)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Exclusive writer lock (`FILE_SHARE_READ`) prevents a concurrent download from
+                // truncating or writing into an actively running `.zingpart`.
+                opts.share_mode(0x0000_0001);
+            }
+            let file = opts.open(&desired_part_fs).map_err(|e| {
+                if e.raw_os_error() == Some(32) {
+                    CoreError::FileConflict {
+                        path: desired.to_string_lossy().into_owned(),
+                    }
+                } else {
+                    CoreError::Io(e)
+                }
+            })?;
             Ok(ClaimedTarget {
                 final_path: desired,
                 part_path: desired_part,
@@ -404,11 +416,14 @@ pub fn claim_target_path(
             }
         }
         ConflictPolicy::ResumeExisting => {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&desired_part_fs)
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            #[cfg(windows)]
             {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(0x0000_0001);
+            }
+            match opts.open(&desired_part_fs) {
                 Ok(file) => {
                     let existing_part_len = file.metadata()?.len();
                     Ok(ClaimedTarget {
@@ -419,6 +434,9 @@ pub fn claim_target_path(
                         existing_part_len,
                     })
                 }
+                Err(e) if e.raw_os_error() == Some(32) => Err(CoreError::FileConflict {
+                    path: desired.to_string_lossy().into_owned(),
+                }),
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     if desired_fs.exists() {
                         return Err(CoreError::FileConflict {

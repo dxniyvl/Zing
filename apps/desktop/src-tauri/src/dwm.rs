@@ -3,6 +3,10 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use tauri::{Theme, WebviewWindow};
 
+/// Shared WebView2 browser arguments passed identically to every WebView2 window so they share
+/// a single environment without `HRESULT 0x8007139F` (`ERROR_INVALID_STATE`).
+pub const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=SpareRendererForSitePerProcess,msEdgeAutofillServerCommunication,msSmartScreenProtection,Translate --disable-background-networking --disable-component-update --disable-domain-reliability";
+
 /// Resolved visual appearance state returned to the webview so `data-theme` and `data-backdrop`
 /// stay synchronized with native Win32 DWM attributes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,23 +265,43 @@ pub fn apply_window_material_with_env(
     }
 }
 
-/// Suspends a hidden WebView2 renderer via `ICoreWebView2_3::TrySuspend()` so minimizing to tray
-/// or `--background` autostart drops renderer CPU to 0% and releases WebView2 working-set memory.
-pub fn suspend_webview(window: &WebviewWindow) {
+/// Hardens WebView2 runtime settings to disable unused browser subsystems (DevTools in release,
+/// autofill, password autosave, status bar, built-in error pages, default context menus, pinch zoom,
+/// swipe navigation, and browser accelerator keys in release).
+pub fn configure_webview_settings(window: &WebviewWindow) {
     #[cfg(windows)]
     {
-        use webview2_com::TrySuspendCompletedHandler;
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
+            ICoreWebView2Settings6,
+        };
         use windows_core::Interface;
 
         let _ = window.with_webview(|wv| unsafe {
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2()
-                && let Ok(core3) = core.cast::<ICoreWebView2_3>()
-            {
-                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
-                let _ = core3.TrySuspend(&handler);
+            let Ok(core) = wv.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(settings) = core.Settings() else {
+                return;
+            };
+
+            let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+            let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+
+            if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = s3.SetAreBrowserAcceleratorKeysEnabled(cfg!(debug_assertions));
+            }
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
             }
         });
     }
@@ -287,19 +311,58 @@ pub fn suspend_webview(window: &WebviewWindow) {
     }
 }
 
-/// Resumes a suspended WebView2 renderer via `ICoreWebView2_3::Resume()` right before showing.
-pub fn resume_webview(window: &WebviewWindow) {
+/// Suspends a hidden/minimized WebView2 renderer via `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)`
+/// and `ICoreWebView2_3::TrySuspend()` so CPU drops to 0% and Chromium trims renderer heaps/caches.
+pub fn suspend_webview(window: &WebviewWindow) {
     #[cfg(windows)]
     {
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use webview2_com::TrySuspendCompletedHandler;
         use windows_core::Interface;
 
         let _ = window.with_webview(|wv| unsafe {
             let controller = wv.controller();
-            if let Ok(core) = controller.CoreWebView2()
-                && let Ok(core3) = core.cast::<ICoreWebView2_3>()
-            {
-                let _ = core3.Resume();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                }
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                    let _ = core3.TrySuspend(&handler);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+/// Restores `NORMAL` memory usage target level and resumes a suspended WebView2 renderer via
+/// `ICoreWebView2_3::Resume()` right before showing.
+pub fn resume_webview(window: &WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        let _ = window.with_webview(|wv| unsafe {
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                }
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let _ = core3.Resume();
+                }
             }
             let _ = controller.SetIsVisible(true);
         });
@@ -307,24 +370,6 @@ pub fn resume_webview(window: &WebviewWindow) {
     #[cfg(not(windows))]
     {
         let _ = window;
-    }
-}
-
-/// Hints Windows to trim unused pages from the Rust host process working set when hiding to tray.
-pub fn trim_process_working_set() {
-    #[cfg(windows)]
-    {
-        // SAFETY: Passing `(usize::MAX, usize::MAX)` to `SetProcessWorkingSetSizeEx` on the
-        // current process pseudo-handle instructs Windows to trim reclaimable working-set pages.
-        unsafe {
-            let proc_handle = windows_sys::Win32::System::Threading::GetCurrentProcess();
-            let _ = windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(
-                proc_handle,
-                usize::MAX,
-                usize::MAX,
-                0,
-            );
-        }
     }
 }
 

@@ -12,6 +12,43 @@ use crate::net::probe::percent_decode;
 use crate::net::proxy::detect_windows_system_proxy_for_scheme;
 use crate::storage::vault::{CredentialEntry, CredentialScope, CredentialVault};
 
+/// Hydrates RAM-only `Authorization: Basic ...` credentials (stored for Incognito/ephemeral
+/// `ftp://user:pass@...` URLs) onto a parsed FTP/FTPS `Url` right before connecting, without
+/// persisting credentials or exposing them in `DownloadSummary.url`.
+pub(crate) fn apply_basic_auth_header_to_ftp_url(
+    url: &mut Url,
+    headers: &HashMap<String, String>,
+) {
+    if !matches!(url.scheme(), "ftp" | "ftps") || !url.username().is_empty() {
+        return;
+    }
+    let Some(auth_val) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.trim())
+    else {
+        return;
+    };
+    let Some(b64) = auth_val
+        .strip_prefix("Basic ")
+        .or_else(|| auth_val.strip_prefix("basic "))
+    else {
+        return;
+    };
+    let Ok(decoded) = B64.decode(b64.trim()) else {
+        return;
+    };
+    let Ok(pair) = String::from_utf8(decoded) else {
+        return;
+    };
+    if let Some((user, pass)) = pair.split_once(':')
+        && !user.is_empty()
+    {
+        let _ = url.set_username(user);
+        let _ = url.set_password(Some(pass));
+    }
+}
+
 /// Parsed HTTP `WWW-Authenticate` / `Proxy-Authenticate` challenge (Basic or Digest).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthChallenge {
@@ -20,32 +57,94 @@ pub struct AuthChallenge {
     pub params: HashMap<String, String>,
 }
 
+/// Splits a potentially comma-combined `WWW-Authenticate` / `Proxy-Authenticate` header value
+/// (e.g., `Negotiate, NTLM, Basic realm="corp"`) into individual challenge segments without
+/// splitting on commas inside quoted strings or between `key=value` parameters of the same scheme.
+fn split_auth_challenge_segments(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            // Peek ahead after the comma: if the next token is a standalone auth scheme
+            // (not followed immediately by `=`), start a new challenge segment here.
+            let after = raw[i + 1..].trim_start();
+            let next_token_end = after
+                .find(|c: char| c.is_whitespace() || c == ',' || c == '=')
+                .unwrap_or(after.len());
+            let next_token = &after[..next_token_end];
+            let followed_by_eq = after[next_token_end..].starts_with('=');
+            let is_known_scheme = !followed_by_eq
+                && matches!(
+                    next_token.to_ascii_lowercase().as_str(),
+                    "basic" | "digest" | "ntlm" | "negotiate" | "bearer"
+                );
+            if is_known_scheme {
+                let seg = raw[seg_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                seg_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    let tail = raw[seg_start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
 /// Parses one or more `WWW-Authenticate` or `Proxy-Authenticate` header values into
 /// supported Basic and Digest challenges.
 pub fn parse_auth_challenges(headers: &[&str]) -> Vec<AuthChallenge> {
     let mut out = Vec::new();
     for raw in headers {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (scheme_str, rest) = match trimmed.split_once(char::is_whitespace) {
-            Some((s, r)) => (s.trim(), r.trim()),
-            None => (trimmed, ""),
-        };
-        let scheme = match scheme_str.to_ascii_lowercase().as_str() {
-            "basic" => AuthScheme::Basic,
-            "digest" => AuthScheme::Digest,
-            _ => continue,
-        };
+        for segment in split_auth_challenge_segments(raw) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (scheme_str, rest) = match trimmed.split_once(char::is_whitespace) {
+                Some((s, r)) => (s.trim(), r.trim()),
+                None => (trimmed, ""),
+            };
+            let scheme = match scheme_str.to_ascii_lowercase().as_str() {
+                "basic" => AuthScheme::Basic,
+                "digest" => AuthScheme::Digest,
+                _ => continue,
+            };
 
-        let params = parse_kv_params(rest);
-        let realm = params.get("realm").cloned();
-        out.push(AuthChallenge {
-            scheme,
-            realm,
-            params,
-        });
+            let params = parse_kv_params(rest);
+            let realm = params.get("realm").cloned();
+            out.push(AuthChallenge {
+                scheme,
+                realm,
+                params,
+            });
+        }
     }
     out
 }

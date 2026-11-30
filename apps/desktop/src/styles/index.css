@@ -211,6 +211,11 @@ select,
   animation: none !important;
 }
 
+[data-window-inactive="true"] .zing-shimmer,
+[data-window-inactive="true"] .zing-indeterminate-bar {
+  animation-play-state: paused !important;
+}
+
 /* Focus ring strictly using --accent-glow for keyboard accessibility */
 :focus-visible {
   outline: 2px solid var(--accent);

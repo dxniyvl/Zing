@@ -1,6 +1,5 @@
 import React, { useState } from "react";
 import { motion } from "motion/react";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Download, FileUp, FileDown, Layers, Sparkles, X } from "lucide-react";
 import type { AddDownloadParams, BatchPreviewItem, DownloadSummary, QueueConfig } from "@zing/protocol";
 import { api, isTauriRuntime } from "../lib/ipc";
@@ -46,15 +45,12 @@ export const BatchModal: React.FC<BatchModalProps> = ({
 
   const handleImport = async () => {
     if (!isTauriRuntime()) return;
-    const picked = await openDialog({
-      multiple: false,
-      filters: [{ name: "Batch Lists", extensions: ["ef2", "txt"] }],
-    });
-    if (typeof picked !== "string") return;
     setError(null);
     try {
-      const content = await api.readTextFile(picked);
-      if (picked.toLowerCase().endsWith(".ef2")) {
+      const picked = await api.pickAndReadBatchFile();
+      if (!picked) return;
+      const { filename, content } = picked;
+      if (filename.toLowerCase().endsWith(".ef2")) {
         const parsed = await api.parseEf2(content);
         setPreview(
           parsed.entries.map((e) => ({
@@ -90,13 +86,12 @@ export const BatchModal: React.FC<BatchModalProps> = ({
             save_dir: d.save_dir,
           }));
     if (entries.length === 0) return;
-    const target = await saveDialog({
-      defaultPath: "zing-export.ef2",
-      filters: [{ name: "IDM Export (.ef2)", extensions: ["ef2"] }],
-    });
-    if (!target) return;
-    const res = await api.formatEf2(entries);
-    await api.writeTextFile(target, res.content);
+    try {
+      const res = await api.formatEf2(entries);
+      await api.pickAndWriteEf2File(res.content);
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const handleAddAll = async () => {

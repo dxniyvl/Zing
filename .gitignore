@@ -14,8 +14,10 @@ build/
 # Tauri & packaging staging
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/WixTools/
-apps/desktop/src-tauri/nsis/
+apps/desktop/src-tauri/nsis/*
+!apps/desktop/src-tauri/nsis/hooks.nsh
 apps/desktop/src-tauri/bundle-stage/
+apps/extension/signed/
 
 # Compiled binaries, installers, packages, debug symbols
 *.exe

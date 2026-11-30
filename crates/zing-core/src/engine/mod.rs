@@ -154,6 +154,7 @@ struct QueueRunStats {
     started: u32,
     completed: u32,
     failed: u32,
+    paused: u32,
 }
 
 struct RunningTask {
@@ -217,6 +218,7 @@ struct EngineInner {
     bg_grabber_sem: Arc<tokio::sync::Semaphore>,
     /// Pending validator commits (`download_id -> PendingSyncCommit`) committed only once the sync download completes.
     pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
+    idle_trim_seq: AtomicU64,
     shutdown: CancellationToken,
 }
 
@@ -261,6 +263,7 @@ impl DownloadEngine {
             ));
         }
 
+        crate::media::ytdlp::cleanup_stale_temp_cookie_files();
         let client = build_http_client()?;
         let db = StateDb::open_with_save_dir(&cfg.db_path, &cfg.default_save_dir)?;
         db.recover_interrupted_on_startup()?;
@@ -377,6 +380,7 @@ impl DownloadEngine {
             bg_sync_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             bg_grabber_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             pending_sync_commits: Arc::new(Mutex::new(HashMap::new())),
+            idle_trim_seq: AtomicU64::new(0),
             shutdown,
         });
 
@@ -909,6 +913,9 @@ impl DownloadEngine {
         if any_queued {
             self.inner.scheduler_wake.notify_one();
         }
+        if added.len() >= 10 {
+            schedule_debounced_idle_trim(self.inner.clone(), Duration::from_secs(7));
+        }
 
         Ok(added)
     }
@@ -973,6 +980,9 @@ impl DownloadEngine {
         }
         if any_queued {
             self.inner.scheduler_wake.notify_one();
+        }
+        if added.len() >= 10 {
+            schedule_debounced_idle_trim(self.inner.clone(), Duration::from_secs(7));
         }
 
         Ok(added)
@@ -1185,6 +1195,11 @@ impl DownloadEngine {
             .db
             .update_download_queue_async(id, queue_id.to_string())
             .await?;
+        if let Ok(mut running) = self.inner.running.lock()
+            && let Some(task) = running.get_mut(&id)
+        {
+            task.queue_id = queue_id.to_string();
+        }
         let mut summary = self
             .inner
             .db
@@ -1330,9 +1345,10 @@ impl DownloadEngine {
             rec.cookies.clone()
         };
 
-        // Mandatory 64-byte canary check against `.zingpart` when partial bytes already exist on disk.
+        // Mandatory canary check against `.zingpart` whenever partial bytes exist on disk.
+        let mut canary_verified = false;
         if matches!(parsed.scheme(), "http" | "https")
-            && rec.summary.downloaded_bytes >= 64
+            && rec.summary.downloaded_bytes > 0
             && !rec.part_path.is_empty()
         {
             let proxy = rec.proxy.clone().or_else(|| self.inner.default_proxy());
@@ -1353,12 +1369,19 @@ impl DownloadEngine {
                 rec.summary.downloaded_bytes,
             )
             .await?;
+            canary_verified = true;
         }
 
         let prev_state = rec.summary.state;
         rec.summary.url = redact_url_userinfo(&raw_url);
         rec.summary.link_refresh_armed = false;
         rec.summary.error = None;
+        if canary_verified {
+            // Clear stale origin ETag/Last-Modified once byte-for-byte canary integrity succeeded
+            // so legitimate mirror URLs with different ETag formats can resume cleanly.
+            rec.summary.etag = None;
+            rec.summary.last_modified = None;
+        }
         if rec.ephemeral_session {
             if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
                 guard.insert(
@@ -1448,9 +1471,12 @@ impl DownloadEngine {
             merged_headers.insert("Referer".to_string(), referer.clone());
         }
 
-        // 1. Check armed LinkRefreshWatchers before creating a new download
+        // 1. Check armed LinkRefreshWatchers before creating a new download.
+        // Never allow an Incognito (`ephemeral_session`) handoff to refresh a non-ephemeral
+        // download, which would persist Incognito URLs/cookies/headers into `state.db`.
         let watchers = self.list_refresh_watchers();
         if !watchers.is_empty()
+            && !params.ephemeral_session
             && let Ok(probe) = self
                 .probe_download(
                     &effective_url,
@@ -1904,13 +1930,36 @@ impl DownloadEngine {
         }
         let mut updated: AppSettings = serde_json::from_value(base)
             .map_err(|e| CoreError::Internal(format!("invalid settings payload: {e}")))?;
+
+        // Preserve DPAPI-stored proxy passwords when callers round-trip redacted `settings.get`
+        // payloads (`password: null` without explicitly clearing via `has_password: false` or `""`).
+        if let Some(patch_proxy_val) = patch_obj.get("default_proxy")
+            && let Some(ref mut new_proxy) = updated.default_proxy
+            && let Some(ref old_proxy) = current.default_proxy
+        {
+            preserve_redacted_proxy_passwords(new_proxy, old_proxy, patch_proxy_val);
+        }
         updated.default_connections = updated.default_connections.clamp(1, 32);
+
+        if updated.antivirus.enabled || updated.antivirus.executable_path.is_some() {
+            crate::antivirus::validate_args_template(&updated.antivirus.args_template)?;
+            if let Some(ref raw_av) = updated.antivirus.executable_path {
+                let trimmed = raw_av.trim();
+                if !trimmed.is_empty() {
+                    crate::antivirus::validate_scanner_executable(Path::new(trimmed))?;
+                }
+            }
+        }
 
         if let Some(ref raw_ffmpeg) = updated.ffmpeg_path {
             if let Some(candidate) = crate::media::validate_configured_ffmpeg_path(raw_ffmpeg)? {
-                if candidate.is_file() {
-                    crate::media::verify_ffmpeg_binary(&candidate).await?;
+                if !candidate.is_file() {
+                    return Err(CoreError::InvalidUrl(format!(
+                        "configured ffmpeg binary does not exist at {}",
+                        candidate.display()
+                    )));
                 }
+                crate::media::verify_ffmpeg_binary(&candidate).await?;
             } else {
                 updated.ffmpeg_path = None;
             }
@@ -2249,6 +2298,17 @@ impl DownloadEngine {
             .map(|(k, v)| {
                 let safe_v = if is_sensitive_header_name(&k) {
                     "[REDACTED]".to_string()
+                } else if k.eq_ignore_ascii_case("referer") {
+                    if let Ok(mut parsed) = url::Url::parse(&v) {
+                        let _ = parsed.set_username("");
+                        let _ = parsed.set_password(None);
+                        if parsed.query().is_some() {
+                            parsed.set_query(Some("[REDACTED]"));
+                        }
+                        parsed.to_string()
+                    } else {
+                        redact_url_userinfo(&v)
+                    }
                 } else {
                     v
                 };
@@ -2328,6 +2388,23 @@ impl DownloadEngine {
 
     pub fn subscribe_progress(&self) -> watch::Receiver<Option<ProgressTick>> {
         self.inner.telemetry_ctrl.subscribe()
+    }
+
+    /// Best-effort SQLite idle memory trim (drops pooled read handles, passive WAL checkpoint,
+    /// and `PRAGMA shrink_memory`).
+    pub async fn trim_idle_memory_async(&self) {
+        self.inner.db.trim_idle_memory_async().await;
+    }
+
+    /// Returns the latest `ProgressTick` snapshot for pull-based UI polling (`poll_telemetry`).
+    pub fn poll_telemetry_snapshot(
+        &self,
+        inspected_id: Option<Uuid>,
+        include_items: bool,
+    ) -> ProgressTick {
+        self.inner
+            .telemetry_ctrl
+            .latest_snapshot(inspected_id, include_items)
     }
 
     pub fn set_telemetry_mode(&self, mode: TelemetryMode) {
@@ -2769,7 +2846,7 @@ impl EngineInner {
                     .keys()
                     .any(|k| k.eq_ignore_ascii_case("authorization"));
                 if !has_auth_hdr
-                    && matches!(parsed_url.scheme(), "http" | "https")
+                    && matches!(parsed_url.scheme(), "http" | "https" | "ftp" | "ftps")
                     && !user.is_empty()
                 {
                     headers.insert("Authorization".to_string(), build_basic_header(&user, &pass));
@@ -3043,6 +3120,7 @@ impl EngineInner {
                     .send(ServerEvent::QueueUpdated { queue: queue.clone() });
                 let should_trigger_power = queue.post_action != PostQueueAction::None
                     && stats.started > 0
+                    && stats.paused == 0
                     && (stats.completed > 0
                         || (self.cfg.trigger_post_action_on_all_failed && stats.failed > 0));
                 if should_trigger_power {
@@ -3297,6 +3375,9 @@ impl EngineInner {
                         DownloadState::Error => {
                             entry.failed = entry.failed.saturating_add(1);
                         }
+                        DownloadState::Paused => {
+                            entry.paused = entry.paused.saturating_add(1);
+                        }
                         _ => {}
                     }
                 }
@@ -3323,14 +3404,20 @@ impl EngineInner {
                 if let Ok(mut guard) = inner.running.lock() {
                     guard.remove(&id);
                 }
-                if let Ok(mut guard) = inner.active_telemetry.lock() {
+                let became_idle = if let Ok(mut guard) = inner.active_telemetry.lock() {
                     guard.remove(&id);
-                }
+                    guard.is_empty()
+                } else {
+                    false
+                };
                 inner.telemetry_ctrl.notify_activity();
                 if !inner.shutdown.is_cancelled() {
                     let _ = inner.promote_queue_by_id(&hook_queue_id).await;
                 }
                 inner.scheduler_wake.notify_one();
+                if became_idle {
+                    schedule_debounced_idle_trim(inner.clone(), Duration::from_secs(7));
+                }
             }
         });
 
@@ -3468,6 +3555,9 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                                 sup.remove(&q.id);
                             }
                             if q.schedule.enabled && q.running {
+                                if let Ok(mut stats) = inner.queue_run_stats.lock() {
+                                    stats.remove(&q.id);
+                                }
                                 q.running = false;
                                 let _ = inner.db.upsert_queue_async(q.clone()).await;
                                 let _ = inner
@@ -3511,6 +3601,7 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
 
                             let should_trigger_power = q.post_action != PostQueueAction::None
                                 && stats.started > 0
+                                && stats.paused == 0
                                 && (stats.completed > 0
                                     || (inner.cfg.trigger_post_action_on_all_failed
                                         && stats.failed > 0));
@@ -3688,9 +3779,10 @@ async fn execute_grabber_project_with_run(
         .map(|a| (a.url.clone(), a))
         .collect();
 
-    // Use a non-redirecting HTTP client for Site Grabber so every redirect hop is validated
-    // against DomainScope, robots.txt, and SSRF boundaries before following.
-    let client = crate::net::proxy::build_http_client_no_redirect_with_proxy(
+    // Use a non-redirecting HTTP client with DNS-level SSRF protection for public crawls so
+    // every discovered link, robots.txt fetch, and redirect hop is validated before connect.
+    let client = crate::grabber::build_grabber_http_client(
+        &project.start_url,
         inner.default_proxy().as_ref(),
     )?;
 
@@ -3743,6 +3835,10 @@ async fn execute_grabber_project_with_run(
                     .db
                     .upsert_grabber_assets_async(project.id.clone(), assets_for_db)
                     .await;
+                let trim_db = inner.db.clone();
+                tokio::spawn(async move {
+                    trim_db.trim_idle_memory_async().await;
+                });
             }
             let _ = inner
                 .events_tx
@@ -4093,6 +4189,23 @@ async fn evaluate_due_periodic_sync(
     Ok((outcomes, earliest_next_ms))
 }
 
+fn schedule_debounced_idle_trim(inner: Arc<EngineInner>, delay: Duration) {
+    let seq = inner.idle_trim_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = inner.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        if inner.idle_trim_seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let still_idle = inner.running.lock().ok().is_some_and(|g| g.is_empty());
+        if still_idle {
+            inner.db.trim_idle_memory_async().await;
+        }
+    });
+}
+
 fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
     let gen_id = inner.post_action_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let grace_tok = inner.shutdown.child_token();
@@ -4111,6 +4224,7 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
     tokio::spawn(async move {
         let grace = Duration::from_secs(u64::from(queue.post_action_grace_secs));
         let cancelled = tokio::select! {
+            biased;
             _ = grace_tok.cancelled() => true,
             _ = tokio::time::sleep(grace) => false,
         };
@@ -4123,7 +4237,7 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
             guard.remove(&queue.id);
         }
 
-        if cancelled {
+        if cancelled || grace_tok.is_cancelled() {
             return;
         }
 
@@ -4131,4 +4245,47 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
         let action = queue.post_action.clone();
         let _ = tokio::task::spawn_blocking(move || executor.execute(&action)).await;
     });
+}
+
+/// Preserves previously stored DPAPI proxy passwords when a `settings.update` patch echoes back
+/// a redacted `ProxyConfig` (`password: null` or absent without `has_password: false`).
+///
+/// Clearing rules:
+/// - Switching `kind` to `None`/`System` clears the stored password.
+/// - Passing `password: ""` (empty string) or `has_password: false` explicitly clears it.
+/// - Passing `password: "new-secret"` replaces it.
+fn preserve_redacted_proxy_passwords(
+    new_proxy: &mut zing_ipc::ProxyConfig,
+    old_proxy: &zing_ipc::ProxyConfig,
+    patch_val: &Value,
+) {
+    let explicit_clear = patch_val
+        .get("has_password")
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    if matches!(
+        new_proxy.kind,
+        zing_ipc::ProxyKind::None | zing_ipc::ProxyKind::System
+    ) {
+        new_proxy.password = None;
+    } else if let Some(ref pw) = new_proxy.password {
+        if pw.is_empty() {
+            new_proxy.password = None;
+        }
+    } else if !explicit_clear {
+        new_proxy.password = old_proxy.password.clone();
+    }
+
+    if let Some(patch_fbs) = patch_val.get("fallback_proxies").and_then(Value::as_array) {
+        for (idx, new_fb) in new_proxy.fallback_proxies.iter_mut().enumerate() {
+            if let (Some(old_fb), Some(patch_fb)) =
+                (old_proxy.fallback_proxies.get(idx), patch_fbs.get(idx))
+            {
+                preserve_redacted_proxy_passwords(new_fb, old_fb, patch_fb);
+            } else if new_fb.password.as_deref() == Some("") {
+                new_fb.password = None;
+            }
+        }
+    }
 }

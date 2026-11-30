@@ -181,27 +181,39 @@ async function hydrate() {
         const topVar = s.video_variants[0];
         const sizeLabel =
           topVar?.estimated_bytes != null ? ` · ${formatMediaBytes(topVar.estimated_bytes)}` : "";
-        btn.textContent = topVar
+        const defaultLabel = topVar
           ? `${formatVariantLabel(topVar)}${sizeLabel}`
           : "Download";
+        btn.textContent = defaultLabel;
         btn.addEventListener("click", async () => {
           btn.disabled = true;
-          btn.textContent = "Queued";
-          await browser.runtime.sendMessage({
-            type: "download_media_stream",
-            url: s.manifest_url,
-            title: s.title,
-            mediaSelection:
-              s.stream_type === "progressive"
-                ? null
-                : {
-                    stream_key: s.stream_key,
-                    video_variant_id: topVar?.variant_id ?? null,
-                    audio_track_id: s.audio_tracks[0]?.track_id ?? null,
-                    subtitle_track_ids: [],
-                    container: "mp4",
-                  },
-          } satisfies ExtensionMessage);
+          btn.textContent = "Sending…";
+          try {
+            const dlRes = (await browser.runtime.sendMessage({
+              type: "download_media_stream",
+              url: s.manifest_url,
+              title: s.title,
+              mediaSelection:
+                s.stream_type === "progressive"
+                  ? null
+                  : {
+                      stream_key: s.stream_key,
+                      video_variant_id: topVar?.variant_id ?? null,
+                      audio_track_id: s.audio_tracks[0]?.track_id ?? null,
+                      subtitle_track_ids: [],
+                      container: "mp4",
+                    },
+            } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+            if (!dlRes?.ok) {
+              btn.textContent = "Failed";
+              btn.disabled = false;
+              return;
+            }
+            btn.textContent = "Queued";
+          } catch {
+            btn.textContent = "Failed";
+            btn.disabled = false;
+          }
         });
       }
       row.append(title, btn);

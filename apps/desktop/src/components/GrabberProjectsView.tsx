@@ -35,7 +35,7 @@ interface GrabberProjectsViewProps {
   onRunProject: (id: string) => void;
   onCancelProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
-  onOpenFolder: (path: string) => void;
+  onOpenFolder: (projectId: string) => void;
   onAddSyncItem: (item: SyncTrackedUrl) => Promise<void>;
   onRunSyncItem: (id: string) => Promise<void>;
   onDeleteSyncItem: (id: string) => Promise<void>;
@@ -318,7 +318,7 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => onOpenFolder(proj.save_dir)}
+                          onClick={() => onOpenFolder(proj.id)}
                           title={t("context.openFolder")}
                           className="rounded-lg border border-[var(--border-subtle)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
                         >

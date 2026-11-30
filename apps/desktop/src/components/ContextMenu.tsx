@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import {
   Archive,
@@ -64,6 +64,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const { t } = useI18n();
   const { silk, exit, reduced } = useZingMotion(reducedMotion);
   const [showQueueSub, setShowQueueSub] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   // Clamp coordinates so menu stays inside viewport
   const menuW = 224;
@@ -166,7 +177,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           </button>
 
           {showQueueSub && (
-            <div className="zing-popover absolute left-full top-0 ml-1 w-[176px] rounded-xl p-1.5">
+            <div
+              className={`zing-popover absolute top-0 w-[176px] rounded-xl p-1.5 ${
+                clampedX + menuW + 184 > window.innerWidth
+                  ? "right-full mr-1"
+                  : "left-full ml-1"
+              }`}
+            >
               {queues.map((q) => (
                 <button
                   key={q.id}

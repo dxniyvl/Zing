@@ -147,9 +147,10 @@ pub async fn send_http_with_auth(
     let mut tried_proxy_auth = false;
     let mut tried_origin_auth = false;
 
+    let mut current_url = url.clone();
     loop {
         let resp = client
-            .request(method.clone(), url.clone())
+            .request(method.clone(), current_url.clone())
             .headers(headers.clone())
             .send()
             .await
@@ -229,9 +230,10 @@ pub async fn send_http_with_auth(
                 }
                 tried_origin_auth = true;
 
+                let target_url = resp.url().clone();
                 let auth_header = if !challenges.is_empty() {
-                    respond_to_challenges(&challenges, method.as_str(), url, vault)?
-                } else if let Some((u, p, _)) = lookup_site_credentials(url, None, vault) {
+                    respond_to_challenges(&challenges, method.as_str(), &target_url, vault)?
+                } else if let Some((u, p, _)) = lookup_site_credentials(&target_url, None, vault) {
                     Some(build_basic_header(&u, &p))
                 } else {
                     None
@@ -242,6 +244,12 @@ pub async fn send_http_with_auth(
                 };
 
                 drop(resp);
+                // Retry directly against the 401-issuing `target_url` so credentials for a redirect
+                // target are never sent back to an intermediate redirector.
+                if target_url.origin() != current_url.origin() {
+                    headers.remove(AUTHORIZATION);
+                }
+                current_url = target_url;
                 if let Ok(hv) = HeaderValue::from_str(&auth_val) {
                     headers.insert(AUTHORIZATION, hv);
                 }
@@ -281,8 +289,9 @@ pub async fn probe_url_with_context(
     proxy: Option<&ProxyConfig>,
     vault: Option<&CredentialVault>,
 ) -> Result<ProbeResult, CoreError> {
-    let parsed = parse_and_validate_url(raw_url)?;
+    let mut parsed = parse_and_validate_url(raw_url)?;
     if matches!(parsed.scheme(), "ftp" | "ftps") {
+        crate::net::auth::apply_basic_auth_header_to_ftp_url(&mut parsed, custom_headers);
         return probe_ftp(&parsed, ftp_mode, proxy, vault).await;
     }
 
@@ -311,7 +320,7 @@ pub async fn probe_url_with_context(
             }
             if status.is_success() {
                 let meta = extract_probe_from_response(&resp, false);
-                if meta.total_bytes.is_some() && meta.resumable {
+                if meta.total_bytes == Some(0) || (meta.total_bytes.is_some() && meta.resumable) {
                     fallback_needed = false;
                 }
                 head_meta = Some(meta);

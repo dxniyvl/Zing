@@ -51,19 +51,24 @@ const MultiSegmentCanvas: React.FC<{
   initialSpans: SegmentSpan[];
   totalBytes: number | null;
   completed: boolean;
+  isActive: boolean;
   reduced: boolean;
-}> = ({ itemId, initialSpans, totalBytes, completed, reduced }) => {
+}> = ({ itemId, initialSpans, totalBytes, completed, isActive, reduced }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const smoothRef = useRef<Map<number, number>>(new Map());
   const spansRef = useRef<SegmentSpan[]>(initialSpans);
+  const isActiveRef = useRef<boolean>(isActive);
+  const scheduleRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    isActiveRef.current = isActive;
     if (initialSpans.length > 0 && spansRef.current.length === 0) {
       spansRef.current = initialSpans;
     } else if (completed || initialSpans.length > 0) {
       spansRef.current = initialSpans;
     }
-  }, [initialSpans, completed]);
+    scheduleRef.current?.();
+  }, [initialSpans, completed, isActive]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -89,19 +94,58 @@ const MultiSegmentCanvas: React.FC<{
       attributeFilter: ["data-theme", "style"],
     });
 
+    // Hoist a single reusable shimmer gradient (translated per segment) to avoid per-frame allocations
+    const shimmerGrad = ctx.createLinearGradient(-24, 0, 24, 0);
+    shimmerGrad.addColorStop(0, "rgba(255,255,255,0)");
+    shimmerGrad.addColorStop(0.5, "rgba(255,255,255,0.28)");
+    shimmerGrad.addColorStop(1, "rgba(255,255,255,0)");
+
     let raf = 0;
     let lastMs = performance.now();
+    let lastDrawMs = 0;
     let shimmerPhase = 0;
+    let isFocused = typeof document !== "undefined" ? document.hasFocus() : true;
 
     const schedule = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       if (raf === 0) {
         lastMs = performance.now();
         raf = requestAnimationFrame(render);
       }
     };
+    scheduleRef.current = schedule;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (raf !== 0) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else {
+        schedule();
+      }
+    };
+    const onFocus = () => {
+      isFocused = true;
+      schedule();
+    };
+    const onBlur = () => {
+      isFocused = false;
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
 
     const render = (now: number) => {
       raf = 0;
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      if (!isFocused && now - lastDrawMs < 33) {
+        raf = requestAnimationFrame(render);
+        return;
+      }
+      lastDrawMs = now;
       const dt = Math.max(0.001, (now - lastMs) / 1000);
       lastMs = now;
       const alpha = reduced ? 1 : computeLerpAlpha(dt, 18);
@@ -141,7 +185,8 @@ const MultiSegmentCanvas: React.FC<{
           const prev = smoothRef.current.get(seg.index) ?? targetRatio;
           const next = Math.abs(targetRatio - prev) < 0.0005 ? targetRatio : prev + (targetRatio - prev) * alpha;
           smoothRef.current.set(seg.index, next);
-          if (Math.abs(targetRatio - next) >= 0.0005 || seg.active) {
+          const segActive = isActiveRef.current && seg.active;
+          if (Math.abs(targetRatio - next) >= 0.0005 || segActive) {
             anyAnimating = true;
           }
 
@@ -155,18 +200,17 @@ const MultiSegmentCanvas: React.FC<{
 
           // Filled portion
           ctx.fillStyle = palette.accent;
-          ctx.globalAlpha = seg.active ? 1.0 : 0.72;
+          ctx.globalAlpha = segActive ? 1.0 : 0.72;
           ctx.fillRect(x0, 0, fillW, h);
 
-          // Subtle liquid shimmer on active chunks
-          if (seg.active && !reduced && fillW > 6) {
+          // Subtle liquid shimmer on active chunks (reusing hoisted gradient via translate)
+          if (segActive && !reduced && fillW > 6) {
             const gx = x0 + shimmerPhase * fillW;
-            const grad = ctx.createLinearGradient(gx - 24, 0, gx + 24, 0);
-            grad.addColorStop(0, "rgba(255,255,255,0)");
-            grad.addColorStop(0.5, "rgba(255,255,255,0.28)");
-            grad.addColorStop(1, "rgba(255,255,255,0)");
-            ctx.fillStyle = grad;
-            ctx.fillRect(x0, 0, fillW, h);
+            ctx.save();
+            ctx.translate(gx, 0);
+            ctx.fillStyle = shimmerGrad;
+            ctx.fillRect(x0 - gx, 0, fillW, h);
+            ctx.restore();
           }
           ctx.globalAlpha = 1;
         }
@@ -174,7 +218,7 @@ const MultiSegmentCanvas: React.FC<{
 
       ctx.restore();
 
-      if (anyAnimating && !reduced) {
+      if (anyAnimating && !reduced && !document.hidden) {
         raf = requestAnimationFrame(render);
       }
     };
@@ -196,6 +240,9 @@ const MultiSegmentCanvas: React.FC<{
     return () => {
       unsubSeg();
       themeObs.disconnect();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
       if (raf !== 0) cancelAnimationFrame(raf);
     };
   }, [itemId, totalBytes, completed, reduced]);
@@ -374,6 +421,24 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     };
   }, [item.id]);
 
+  // Refresh persisted inspector details (retry_log, final segments) when item state/attempts change.
+  useEffect(() => {
+    let active = true;
+    api
+      .inspectDownload(item.id)
+      .then((d) => {
+        if (!active) return;
+        setDetail(d);
+        if (item.state !== "downloading") {
+          setLiveSpans(d.segments);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [item.id, item.state, item.error?.attempts]);
+
   const isActive =
     item.state === "downloading" ||
     item.state === "probing" ||
@@ -431,6 +496,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               initialSpans={liveSpans}
               totalBytes={totalBytes}
               completed={item.state === "completed"}
+              isActive={isActive}
               reduced={reduced}
             />
           </div>

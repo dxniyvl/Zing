@@ -356,13 +356,32 @@ export class ZingMediaPill {
 
   private ensureMounted() {
     if (this.host && document.contains(this.host)) return;
+    if (this.host) {
+      // Host was detached by SPA DOM replacement — clean up prior observers/listeners before remount.
+      this.unmount();
+    }
     const host = document.createElement("div");
     host.id = HOST_ELEMENT_ID;
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
 
-    const style = document.createElement("style");
-    style.textContent = PILL_STYLES;
-    shadow.appendChild(style);
+    // Prefer Constructable Stylesheets (`adoptedStyleSheets`) so nonce-based `style-src` CSP
+    // cannot block inline `<style>` tags inside Shadow DOM.
+    let adopted = false;
+    try {
+      if (typeof CSSStyleSheet !== "undefined" && "adoptedStyleSheets" in shadow) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(PILL_STYLES);
+        shadow.adoptedStyleSheets = [sheet];
+        adopted = true;
+      }
+    } catch {
+      adopted = false;
+    }
+    if (!adopted) {
+      const style = document.createElement("style");
+      style.textContent = PILL_STYLES;
+      shadow.appendChild(style);
+    }
 
     const wrap = document.createElement("div");
     wrap.className = "zing-pill-wrap";
@@ -557,13 +576,15 @@ export class ZingMediaPill {
     closeX.textContent = "×";
     closeX.title = "Hide pill on this page";
     closeX.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
       ev.stopPropagation();
       this.dismissed = true;
       this.unmount();
     });
     btn.appendChild(closeX);
 
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
       this.expanded = !this.expanded;
       btn.setAttribute("aria-expanded", String(this.expanded));
       this.popover?.classList.toggle("open", this.expanded);
@@ -676,7 +697,8 @@ export class ZingMediaPill {
     dismissSite.type = "button";
     dismissSite.className = "zing-dismiss-site";
     dismissSite.textContent = "Disable on this site";
-    dismissSite.addEventListener("click", () => {
+    dismissSite.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
       this.dismissed = true;
       this.unmount();
       void sendRuntimeMessage({
@@ -708,7 +730,8 @@ export class ZingMediaPill {
     meta.textContent = metaText;
 
     row.append(lbl, meta);
-    row.addEventListener("click", async () => {
+    row.addEventListener("click", async (ev) => {
+      if (!ev.isTrusted) return;
       row.disabled = true;
       meta.textContent = "Sending…";
       try {
@@ -723,11 +746,14 @@ export class ZingMediaPill {
   }
 
   private async triggerDownload(stream: MediaManifestSummary, selection: MediaSelection) {
-    await sendRuntimeMessage({
+    const res = (await sendRuntimeMessage({
       type: "download_media_stream",
       url: stream.manifest_url,
       title: stream.title,
       mediaSelection: stream.stream_type === "progressive" ? null : selection,
-    } satisfies ExtensionMessage);
+    } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+    if (!res?.ok) {
+      throw new Error(res?.error || "Failed to send download to Zing");
+    }
   }
 }

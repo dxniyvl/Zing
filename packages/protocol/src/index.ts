@@ -54,6 +54,8 @@ export interface ProxyConfig {
   port: number;
   username?: string | null;
   password?: string | null;
+  /** Set by `settings.get` / `settings.update` when a password is stored in DPAPI while `password` is redacted to `null`. */
+  has_password?: boolean;
   no_proxy: string[];
   fallback_proxies?: ProxyConfig[];
   fallback_to_direct?: boolean;

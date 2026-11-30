@@ -170,6 +170,24 @@ if (document.readyState === "loading") {
   attachTitleNavObserver();
 }
 
+function hydrateTabMediaStreams() {
+  void sendRuntimeMessage({ type: "get_tab_media_streams" } satisfies ExtensionMessage)
+    .then((res) => {
+      const data = res as
+        | {
+            streams?: Parameters<ZingMediaPill["update"]>[0];
+            showMediaPill?: boolean;
+            theme?: string;
+            accentHex?: string;
+          }
+        | undefined;
+      if (data?.showMediaPill !== false && Array.isArray(data?.streams) && data.streams.length > 0) {
+        mediaPill.update(data.streams, { theme: data.theme, accentHex: data.accentHex });
+      }
+    })
+    .catch(() => {});
+}
+
 window.addEventListener(
   "pagehide",
   () => {
@@ -180,21 +198,19 @@ window.addEventListener(
   { passive: true }
 );
 
+window.addEventListener(
+  "pageshow",
+  (ev) => {
+    if (ev.persisted) {
+      attachTitleNavObserver();
+      notifyPageUrlIfChanged();
+      hydrateTabMediaStreams();
+    }
+  },
+  { passive: true }
+);
+
 notifyPageUrlIfChanged();
 
 // Hydrate any streams already detected before content script finished loading
-void sendRuntimeMessage({ type: "get_tab_media_streams" } satisfies ExtensionMessage).then(
-  (res) => {
-    const data = res as
-      | {
-          streams?: Parameters<ZingMediaPill["update"]>[0];
-          showMediaPill?: boolean;
-          theme?: string;
-          accentHex?: string;
-        }
-      | undefined;
-    if (data?.showMediaPill !== false && Array.isArray(data?.streams) && data.streams.length > 0) {
-      mediaPill.update(data.streams, { theme: data.theme, accentHex: data.accentHex });
-    }
-  })
-  .catch(() => {});
+hydrateTabMediaStreams();

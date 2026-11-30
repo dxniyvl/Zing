@@ -17,7 +17,7 @@ use zing_ipc::{
 };
 
 use crate::args::{
-    CliArgs, CliSubcommand, parse_category, parse_cli_args, parse_ftp_mode, parse_rate_limit,
+    CliArgs, CliSubcommand, parse_category, parse_ftp_mode, parse_rate_limit,
 };
 
 const DAEMON_CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,7 +48,20 @@ enum ExecutionRoute {
 
 /// Entrypoint invoked by both `zing` and `idmctl` binaries.
 pub async fn run_from_env() -> Result<()> {
-    let args = parse_cli_args(std::env::args())?;
+    let normalized = args::normalize_idm_args(std::env::args());
+    let args = match <args::CliArgs as clap::Parser>::try_parse_from(normalized) {
+        Ok(parsed) => parsed,
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            err.print()?;
+            return Ok(());
+        }
+        Err(err) => return Err(anyhow::Error::from(err)),
+    };
     let silent = args.silent;
     let outcome = execute_cli(args).await?;
 
@@ -135,7 +148,10 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         let guard = SingleInstanceGuard::acquire(&mutex_name)
             .context("failed to acquire single-instance mutex")?;
 
-        let mut cfg = EngineConfig::new(db_path, default_save_dir);
+        let mut cfg = EngineConfig::new(db_path.clone(), default_save_dir);
+        if let Some(parent) = db_path.parent() {
+            cfg.managed_tools_dir = Some(parent.join("bin"));
+        }
         if let Some(lim) = &args.limit {
             cfg.global_speed_limit_bps = parse_rate_limit(lim)?;
         }
@@ -170,8 +186,14 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
     // Acquire either an active IPC connection to the running daemon OR the exclusive OS mutex
     // for headless SQLite access. Never open SQLite while another instance holds the mutex!
-    let route = resolve_execution_route(&mutex_name, &pipe_name, DAEMON_CONNECT_RETRY_TIMEOUT)
-        .await?;
+    let skip_pipe_probe = args.db_path.is_some() && args.pipe_name.is_none();
+    let route = resolve_execution_route(
+        &mutex_name,
+        &pipe_name,
+        DAEMON_CONNECT_RETRY_TIMEOUT,
+        skip_pipe_probe,
+    )
+    .await?;
 
     // Handle explicit subcommands first.
     if let Some(sub) = &args.command {
@@ -231,6 +253,27 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         ipc_client
                             .call(ClientKind::Cli, "download.resume", json!({ "ids": [uuid] }))
                             .await?;
+                        if args.wait || args.quit_after_done {
+                            let done = poll_remote_until_terminal(
+                                &ipc_client,
+                                uuid,
+                                transfer_timeout,
+                            )
+                            .await?;
+                            if args.quit_after_done {
+                                let _ = ipc_client
+                                    .call(ClientKind::Cli, "system.shutdown", json!({}))
+                                    .await;
+                            }
+                            if done.state == DownloadState::Error {
+                                let detail = done
+                                    .error
+                                    .as_ref()
+                                    .map(|e| e.message.as_str())
+                                    .unwrap_or("download failed");
+                                bail!("Download {uuid} failed: {detail}");
+                            }
+                        }
                         Ok(CliOutcome::ForwardedOverIpc {
                             method: "download.resume".to_string(),
                             download_id: Some(uuid),
@@ -247,6 +290,14 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             .wait_for_terminal_opt(uuid, transfer_timeout)
                             .await?;
                         engine.shutdown_graceful().await;
+                        if done.state == DownloadState::Error {
+                            let detail = done
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.as_str())
+                                .unwrap_or("download failed");
+                            bail!("Download {uuid} failed: {detail}");
+                        }
                         Ok(CliOutcome::ExecutedHeadless {
                             download_id: Some(uuid),
                             final_state: Some(done.state),
@@ -431,18 +482,36 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                 }
             }
 
+            let mut terminal_error: Option<String> = None;
             if args.wait || args.quit_after_done {
+                let deadline = transfer_timeout.map(|d| tokio::time::Instant::now() + d);
+                let remaining = || {
+                    deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()))
+                };
                 if args.start_main_queue {
-                    poll_remote_queue_until_idle(&ipc_client, "main", transfer_timeout).await?;
+                    poll_remote_queue_until_idle(&ipc_client, "main", remaining()).await?;
                 }
-                if let Some(id) = download_id {
-                    poll_remote_until_terminal(&ipc_client, id, transfer_timeout).await?;
+                if let Some(id) = download_id
+                    && (!args.add_only || args.start_main_queue)
+                {
+                    let done = poll_remote_until_terminal(&ipc_client, id, remaining()).await?;
+                    if done.state == DownloadState::Error {
+                        let detail = done
+                            .error
+                            .as_ref()
+                            .map(|e| e.message.as_str())
+                            .unwrap_or("download failed");
+                        terminal_error = Some(format!("Download {id} failed: {detail}"));
+                    }
                 }
                 if args.quit_after_done {
                     let _ = ipc_client
                         .call(ClientKind::Cli, "system.shutdown", json!({}))
                         .await;
                 }
+            }
+            if let Some(err_msg) = terminal_error {
+                bail!("{err_msg}");
             }
 
             Ok(CliOutcome::ForwardedOverIpc {
@@ -454,7 +523,13 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
         // Route 2: Exclusive mutex acquired & no daemon running -> execute headlessly on SQLite.
         ExecutionRoute::Headless(guard) => {
-            let mut cfg = EngineConfig::new(db_path, default_save_dir);
+            let mut cfg = EngineConfig::new(db_path.clone(), default_save_dir);
+            if let Some(parent) = db_path.parent() {
+                cfg.managed_tools_dir = Some(parent.join("bin"));
+            }
+            if speed_limit_bps.is_some() {
+                cfg.global_speed_limit_bps = speed_limit_bps;
+            }
             if let Some(proxy_raw) = &args.proxy {
                 cfg.default_proxy = Some(parse_proxy_url(proxy_raw)?);
             }
@@ -462,7 +537,12 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
             let mut download_id = None;
             let mut final_state = None;
+            let mut final_error_msg: Option<String> = None;
             let mut started_ids = Vec::new();
+            let deadline = transfer_timeout.map(|d| tokio::time::Instant::now() + d);
+            let remaining = || {
+                deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()))
+            };
 
             if let Some(params) = add_params {
                 let should_wait = params.start_mode == StartMode::Now;
@@ -472,25 +552,49 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
                 if should_wait {
                     let done = engine
-                        .wait_for_terminal_opt(summary.id, transfer_timeout)
+                        .wait_for_terminal_opt(summary.id, remaining())
                         .await?;
                     final_state = Some(done.state);
+                    if done.state == DownloadState::Error {
+                        final_error_msg = Some(
+                            done.error
+                                .as_ref()
+                                .map(|e| e.message.clone())
+                                .unwrap_or_else(|| "download failed".to_string()),
+                        );
+                    }
                 }
             }
 
             if args.start_main_queue {
                 started_ids = engine.start_queue("main").await?;
                 engine
-                    .wait_for_queue_idle_opt("main", transfer_timeout)
+                    .wait_for_queue_idle_opt("main", remaining())
                     .await?;
                 if let Some(id) = download_id
                     && let Ok(updated) = engine.get_download_async(id).await
                 {
                     final_state = Some(updated.state);
+                    if updated.state == DownloadState::Error {
+                        final_error_msg = Some(
+                            updated
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.clone())
+                                .unwrap_or_else(|| "download failed".to_string()),
+                        );
+                    }
                 }
             }
 
             engine.shutdown_graceful().await;
+            if final_state == Some(DownloadState::Error) {
+                let detail = final_error_msg.as_deref().unwrap_or("download failed");
+                if let Some(id) = download_id {
+                    bail!("Download {id} failed: {detail}");
+                }
+                bail!("Download failed: {detail}");
+            }
             Ok(CliOutcome::ExecutedHeadless {
                 download_id,
                 final_state,
@@ -508,13 +612,15 @@ async fn resolve_execution_route(
     mutex_name: &str,
     pipe_name: &str,
     retry_timeout: Duration,
+    skip_pipe_probe: bool,
 ) -> Result<ExecutionRoute> {
     let ipc_client = PipeClient::new(pipe_name);
 
     match SingleInstanceGuard::acquire(mutex_name) {
         Ok(guard) => {
-            // Handle servers launched without the mutex (e.g. embedded test fixtures).
-            if ipc_client.is_running().await {
+            // Handle servers launched without the mutex (e.g. embedded test fixtures), unless
+            // `--db` was explicitly passed without `--pipe` (isolated headless DB mode).
+            if !skip_pipe_probe && ipc_client.is_running().await {
                 drop(guard);
                 return Ok(ExecutionRoute::Ipc(ipc_client));
             }

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -726,6 +728,35 @@ impl Drop for TempCookieFile {
     }
 }
 
+/// Startup sweep that zero-overwrites and deletes any stale `.zing_cookies_*.txt` files left in
+/// the private cookie temp dir after a previous crash or `panic = "abort"`.
+pub fn cleanup_stale_temp_cookie_files() {
+    let dir = private_cookie_temp_dir();
+    let Ok(entries) = std::fs::read_dir(to_windows_extended_path(&dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if !name.starts_with(".zing_cookies_") || !name.ends_with(".txt") {
+            continue;
+        }
+        let eff = to_windows_extended_path(&p);
+        if let Ok(meta) = std::fs::metadata(&eff) {
+            let len = meta.len().min(4 * 1024 * 1024) as usize;
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&eff) {
+                let zeros = vec![0u8; len];
+                let _ = f.write_all(&zeros);
+                let _ = f.sync_data();
+            }
+        }
+        let _ = std::fs::remove_file(&eff);
+    }
+}
+
 fn validate_http_target_url(raw_url: &str) -> Result<Url, CoreError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -850,7 +881,18 @@ fn apply_common_ytdlp_args(
     if let Some(p) = proxy
         && let Some(proxy_uri) = format_ytdlp_proxy_arg(p)?
     {
-        cmd.arg("--proxy").arg(proxy_uri);
+        let has_creds = p.kind != ProxyKind::None
+            && (p.username.as_deref().is_some_and(|u| !u.is_empty())
+                || p.password.as_deref().is_some_and(|pw| !pw.is_empty()));
+        if has_creds {
+            // Keep authenticated proxy credentials out of process argv (visible to Task Manager,
+            // WMI, and Sysmon); yt-dlp honors HTTP_PROXY / HTTPS_PROXY / ALL_PROXY env vars.
+            cmd.env("HTTP_PROXY", &proxy_uri)
+                .env("HTTPS_PROXY", &proxy_uri)
+                .env("ALL_PROXY", &proxy_uri);
+        } else {
+            cmd.arg("--proxy").arg(proxy_uri);
+        }
     }
 
     for (k, v) in headers {
@@ -992,10 +1034,11 @@ pub async fn extract_ytdlp_manifest(
         )));
     }
 
-    let json: Value = serde_json::from_slice(&stdout_bytes)
+    let raw: YtDlpManifestRaw = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| CoreError::Media(format!("invalid JSON from yt-dlp: {e}")))?;
+    drop(stdout_bytes);
 
-    let summary = parse_ytdlp_manifest_json(&json, &safe_url, title_hint)?;
+    let summary = parse_ytdlp_manifest_raw(raw, &safe_url, title_hint)?;
     if !summary.drm_protected
         && summary.video_variants.is_empty()
         && summary.audio_tracks.is_empty()
@@ -1008,112 +1051,413 @@ pub async fn extract_ytdlp_manifest(
     Ok(summary)
 }
 
+const COMMON_AUTO_LANGS: &[&str] = &[
+    "en", "en-orig", "es", "fr", "de", "ja", "ko", "zh", "zh-Hans", "ar", "ur", "hi", "pt", "ru",
+];
+
+fn de_opt_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStrVisitor;
+    impl<'de> Visitor<'de> for OptStrVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    de.deserialize_any(OptStrVisitor)
+}
+
+fn de_opt_f64<'de, D>(de: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptF64Visitor;
+    impl<'de> Visitor<'de> for OptF64Visitor {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional f64")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    de.deserialize_any(OptF64Visitor)
+}
+
+fn de_opt_u64<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64Visitor;
+    impl<'de> Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional u64")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    de.deserialize_any(OptU64Visitor)
+}
+
+fn de_opt_bool<'de, D>(de: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptBoolVisitor;
+    impl<'de> Visitor<'de> for OptBoolVisitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional bool")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    de.deserialize_any(OptBoolVisitor)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct YtDlpSubtitleEntryRaw {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    name: Option<String>,
+}
+
+fn de_subtitle_map_inner<'de, D>(
+    de: D,
+    only_common_auto: bool,
+) -> Result<HashMap<String, Vec<YtDlpSubtitleEntryRaw>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SubMapVisitor {
+        only_common_auto: bool,
+    }
+    impl<'de> Visitor<'de> for SubMapVisitor {
+        type Value = HashMap<String, Vec<YtDlpSubtitleEntryRaw>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional subtitle map")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = HashMap::new();
+            while let Some(lang) = map.next_key::<String>()? {
+                if self.only_common_auto && !COMMON_AUTO_LANGS.contains(&lang.as_str()) {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                let entries = map
+                    .next_value::<Option<Vec<YtDlpSubtitleEntryRaw>>>()?
+                    .unwrap_or_default();
+                out.insert(lang, entries);
+            }
+            Ok(out)
+        }
+    }
+    de.deserialize_any(SubMapVisitor { only_common_auto })
+}
+
+fn de_manual_subtitles<'de, D>(
+    de: D,
+) -> Result<HashMap<String, Vec<YtDlpSubtitleEntryRaw>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_subtitle_map_inner(de, false)
+}
+
+fn de_filtered_auto_captions<'de, D>(
+    de: D,
+) -> Result<HashMap<String, Vec<YtDlpSubtitleEntryRaw>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_subtitle_map_inner(de, true)
+}
+
+fn de_opt_formats<'de, D>(de: D) -> Result<Vec<YtDlpFormatRaw>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<YtDlpFormatRaw>>::deserialize(de)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct YtDlpFormatRaw {
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    has_drm: bool,
+    #[serde(default, rename = "_has_drm", deserialize_with = "de_opt_bool")]
+    _has_drm: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    format_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    vcodec: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    acodec: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    tbr: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    vbr: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    abr: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    filesize: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    filesize_approx: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    width: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    height: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    fps: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    format_note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct YtDlpManifestRaw {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    duration: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    is_live: bool,
+    #[serde(default, rename = "_has_drm", deserialize_with = "de_opt_bool")]
+    _has_drm: bool,
+    #[serde(default, deserialize_with = "de_opt_formats")]
+    formats: Vec<YtDlpFormatRaw>,
+    #[serde(default, deserialize_with = "de_manual_subtitles")]
+    subtitles: HashMap<String, Vec<YtDlpSubtitleEntryRaw>>,
+    #[serde(default, deserialize_with = "de_filtered_auto_captions")]
+    automatic_captions: HashMap<String, Vec<YtDlpSubtitleEntryRaw>>,
+}
+
+/// Typed streaming JSON slice parser converting `yt-dlp --dump-single-json` output directly into
+/// `MediaManifestSummary` without building a full untyped `serde_json::Value` DOM tree.
+pub fn parse_ytdlp_manifest_slice(
+    bytes: &[u8],
+    safe_url: &str,
+    title_hint: Option<&str>,
+) -> Result<MediaManifestSummary, CoreError> {
+    let raw: YtDlpManifestRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CoreError::Media(format!("invalid JSON from yt-dlp: {e}")))?;
+    parse_ytdlp_manifest_raw(raw, safe_url, title_hint)
+}
+
 /// Pure JSON parser converting `yt-dlp --dump-single-json` output into `MediaManifestSummary`.
 pub fn parse_ytdlp_manifest_json(
     json: &Value,
     safe_url: &str,
     title_hint: Option<&str>,
 ) -> Result<MediaManifestSummary, CoreError> {
-    let title = json
-        .get("title")
-        .and_then(Value::as_str)
+    let raw: YtDlpManifestRaw = serde_json::from_value(json.clone())
+        .map_err(|e| CoreError::Media(format!("invalid JSON from yt-dlp: {e}")))?;
+    parse_ytdlp_manifest_raw(raw, safe_url, title_hint)
+}
+
+fn parse_ytdlp_manifest_raw(
+    raw: YtDlpManifestRaw,
+    safe_url: &str,
+    title_hint: Option<&str>,
+) -> Result<MediaManifestSummary, CoreError> {
+    let title = raw
+        .title
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(title_hint)
         .unwrap_or("video")
         .to_string();
 
-    let thumbnail = json
-        .get("thumbnail")
-        .and_then(Value::as_str)
+    let thumbnail = raw
+        .thumbnail
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let duration_seconds = json
-        .get("duration")
-        .and_then(Value::as_f64)
-        .filter(|d| d.is_finite() && *d > 0.0);
-
-    let is_live = json
-        .get("is_live")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let root_drm = json
-        .get("_has_drm")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let formats = json
-        .get("formats")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let duration_seconds = raw.duration.filter(|d| d.is_finite() && *d > 0.0);
+    let is_live = raw.is_live;
+    let root_drm = raw._has_drm;
 
     let mut video_variants: Vec<MediaVideoVariant> = Vec::new();
     let mut audio_tracks: Vec<MediaAudioTrack> = Vec::new();
     let mut any_non_drm_format = false;
     let mut any_drm_format = root_drm;
 
-    for fmt in formats {
-        let fmt_drm = fmt
-            .get("has_drm")
-            .or_else(|| fmt.get("_has_drm"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if fmt_drm {
+    for fmt in &raw.formats {
+        if fmt.has_drm || fmt._has_drm {
             any_drm_format = true;
             continue;
         }
 
-        let Some(fmt_id) = fmt.get("format_id").and_then(Value::as_str) else {
+        let Some(fmt_id) = fmt.format_id.as_deref() else {
             continue;
         };
-        let vcodec = fmt
-            .get("vcodec")
-            .and_then(Value::as_str)
-            .unwrap_or("none");
-        let acodec = fmt
-            .get("acodec")
-            .and_then(Value::as_str)
-            .unwrap_or("none");
+        let vcodec = fmt.vcodec.as_deref().unwrap_or("none");
+        let acodec = fmt.acodec.as_deref().unwrap_or("none");
 
         // Skip storyboard / image-only pseudo-formats
-        let ext = fmt.get("ext").and_then(Value::as_str).unwrap_or("");
+        let ext = fmt.ext.as_deref().unwrap_or("");
         if matches!(ext, "mhtml" | "jpg" | "jpeg" | "png" | "webp") {
             continue;
         }
 
-        let tbr_kbps = fmt
-            .get("tbr")
-            .and_then(Value::as_f64)
-            .or_else(|| fmt.get("vbr").and_then(Value::as_f64))
-            .or_else(|| fmt.get("abr").and_then(Value::as_f64))
-            .unwrap_or(0.0);
+        let tbr_kbps = fmt.tbr.or(fmt.vbr).or(fmt.abr).unwrap_or(0.0);
         let bandwidth_bps = (tbr_kbps.max(0.0) * 1000.0).round() as u64;
 
-        let estimated_bytes = fmt
-            .get("filesize")
-            .and_then(Value::as_u64)
-            .or_else(|| fmt.get("filesize_approx").and_then(Value::as_u64))
-            .or_else(|| {
-                duration_seconds
-                    .filter(|_| bandwidth_bps > 0)
-                    .map(|dur| ((dur * bandwidth_bps as f64) / 8.0) as u64)
-            });
+        let estimated_bytes = fmt.filesize.or(fmt.filesize_approx).or_else(|| {
+            duration_seconds
+                .filter(|_| bandwidth_bps > 0)
+                .map(|dur| ((dur * bandwidth_bps as f64) / 8.0) as u64)
+        });
 
         let has_video = vcodec != "none" && !vcodec.is_empty();
         let has_audio = acodec != "none" && !acodec.is_empty();
 
         if has_video {
             any_non_drm_format = true;
-            let width = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let fps = fmt
-                .get("fps")
-                .and_then(Value::as_f64)
-                .filter(|f| f.is_finite() && *f > 0.0);
+            let width = fmt.width.unwrap_or(0) as u32;
+            let height = fmt.height.unwrap_or(0) as u32;
+            let fps = fmt.fps.filter(|f| f.is_finite() && *f > 0.0);
             video_variants.push(MediaVideoVariant {
                 variant_id: fmt_id.to_string(),
                 width,
@@ -1130,21 +1474,10 @@ pub fn parse_ytdlp_manifest_json(
             });
         } else if has_audio {
             any_non_drm_format = true;
-            let abr_kbps = fmt
-                .get("abr")
-                .and_then(Value::as_f64)
-                .unwrap_or(tbr_kbps);
+            let abr_kbps = fmt.abr.unwrap_or(tbr_kbps);
             let audio_bps = (abr_kbps.max(0.0) * 1000.0).round() as u64;
-            let lang = fmt
-                .get("language")
-                .and_then(Value::as_str)
-                .unwrap_or("und")
-                .to_string();
-            let note = fmt
-                .get("format_note")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let lang = fmt.language.as_deref().unwrap_or("und").to_string();
+            let note = fmt.format_note.as_deref().unwrap_or("").trim();
             let label = if !note.is_empty() {
                 format!("{note} ({ext}, {}k)", audio_bps / 1000)
             } else {
@@ -1204,9 +1537,14 @@ pub fn parse_ytdlp_manifest_json(
     // Parse manual subtitles + curated automatic captions
     let mut subtitle_tracks: Vec<MediaSubtitleTrack> = Vec::new();
     let mut seen_sub_langs: HashSet<String> = HashSet::new();
-    collect_subtitles(json.get("subtitles"), false, &mut seen_sub_langs, &mut subtitle_tracks);
     collect_subtitles(
-        json.get("automatic_captions"),
+        &raw.subtitles,
+        false,
+        &mut seen_sub_langs,
+        &mut subtitle_tracks,
+    );
+    collect_subtitles(
+        &raw.automatic_captions,
         true,
         &mut seen_sub_langs,
         &mut subtitle_tracks,
@@ -1236,18 +1574,11 @@ pub fn parse_ytdlp_manifest_json(
 }
 
 fn collect_subtitles(
-    raw: Option<&Value>,
+    map: &HashMap<String, Vec<YtDlpSubtitleEntryRaw>>,
     is_auto: bool,
     seen: &mut HashSet<String>,
     out: &mut Vec<MediaSubtitleTrack>,
 ) {
-    const COMMON_AUTO_LANGS: &[&str] = &[
-        "en", "en-orig", "es", "fr", "de", "ja", "ko", "zh", "zh-Hans", "ar", "ur", "hi", "pt",
-        "ru",
-    ];
-    let Some(map) = raw.and_then(Value::as_object) else {
-        return;
-    };
     for (lang, entries) in map {
         if is_auto && !COMMON_AUTO_LANGS.contains(&lang.as_str()) {
             continue;
@@ -1255,18 +1586,15 @@ fn collect_subtitles(
         if !seen.insert(lang.clone()) {
             continue;
         }
-        let arr = entries.as_array();
-        let format = arr
-            .and_then(|list| {
-                list.iter()
-                    .filter_map(|e| e.get("ext").and_then(Value::as_str))
-                    .find(|ext| matches!(*ext, "vtt" | "ttml" | "srt"))
-            })
+        let format = entries
+            .iter()
+            .filter_map(|e| e.ext.as_deref())
+            .find(|ext| matches!(*ext, "vtt" | "ttml" | "srt"))
             .unwrap_or("vtt")
             .to_string();
-        let label = arr
-            .and_then(|list| list.first())
-            .and_then(|e| e.get("name").and_then(Value::as_str))
+        let label = entries
+            .first()
+            .and_then(|e| e.name.as_deref())
             .map(|n| {
                 if is_auto {
                     format!("{n} (Auto)")
@@ -1543,9 +1871,24 @@ fn parse_opt_u64(raw: &str) -> Option<u64> {
         .map(|v| v.round() as u64)
 }
 
-/// Parses a single stdout line emitted by `yt-dlp` using Zing's structured `--progress-template`
+/// Generates an unpredictable per-invocation hex nonce embedded in `--print after_move:` so
+/// untrusted remote metadata/warnings cannot forge `ZING_FINAL` lines.
+fn generate_ytdlp_final_nonce() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(uuid::Uuid::now_v7().as_bytes());
+    hasher.update(uuid::Uuid::now_v7().as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+/// Parses a single line emitted by `yt-dlp` using Zing's structured `--progress-template`
 /// and `--print after_move:` format.
-pub fn parse_ytdlp_stdout_line(line: &str) -> Option<YtDlpProgressLine> {
+///
+/// When `final_nonce` is `Some(nonce)`, only `ZING_FINAL_<nonce>|<path>` is accepted for
+/// `FinalPath` (used on `stdout` during live downloads). When `final_nonce` is `None`,
+/// `FinalPath` is never parsed (used on `stderr`).
+fn parse_ytdlp_line_with_nonce(line: &str, final_nonce: Option<&str>) -> Option<YtDlpProgressLine> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("ZING_DL|") {
         let parts: Vec<&str> = rest.split('|').collect();
@@ -1565,7 +1908,26 @@ pub fn parse_ytdlp_stdout_line(line: &str) -> Option<YtDlpProgressLine> {
         return Some(YtDlpProgressLine::PostProcess {
             status: status.trim().to_ascii_lowercase(),
         });
-    } else if let Some(path_str) = trimmed.strip_prefix("ZING_FINAL|") {
+    } else if let Some(nonce) = final_nonce {
+        let prefix = format!("ZING_FINAL_{nonce}|");
+        if let Some(path_str) = trimmed.strip_prefix(&prefix) {
+            let p = path_str.trim();
+            if !p.is_empty() {
+                return Some(YtDlpProgressLine::FinalPath(PathBuf::from(p)));
+            }
+        }
+    }
+    None
+}
+
+/// Parses a single stdout line emitted by `yt-dlp` using Zing's structured `--progress-template`
+/// and legacy `--print after_move:ZING_FINAL|` format.
+pub fn parse_ytdlp_stdout_line(line: &str) -> Option<YtDlpProgressLine> {
+    if let Some(parsed) = parse_ytdlp_line_with_nonce(line, None) {
+        return Some(parsed);
+    }
+    let trimmed = line.trim();
+    if let Some(path_str) = trimmed.strip_prefix("ZING_FINAL|") {
         let p = path_str.trim();
         if !p.is_empty() {
             return Some(YtDlpProgressLine::FinalPath(PathBuf::from(p)));
@@ -1681,6 +2043,8 @@ pub async fn run_ytdlp_download(
     let mut current_state = DownloadState::Downloading;
     let mut last_checkpoint = Instant::now();
     let checkpoint_dur = Duration::from_millis(checkpoint_interval_ms.max(200));
+    let final_nonce = generate_ytdlp_final_nonce();
+    let final_print_tpl = format!("after_move:ZING_FINAL_{final_nonce}|%(filepath)s");
 
     // Loop allows seamless `--continue` restart when global/queue/item speed limits change mid-download.
     let (status, stderr_text) = 'spawn_loop: loop {
@@ -1698,7 +2062,7 @@ pub async fn run_ytdlp_download(
             "--progress-template",
             "postprocess:ZING_PP|%(progress.status)s",
             "--print",
-            "after_move:ZING_FINAL|%(filepath)s",
+            final_print_tpl.as_str(),
         ]);
 
         if let Some(limit) = spawned_limit_bps
@@ -1799,7 +2163,8 @@ pub async fn run_ytdlp_download(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let mut line = String::from_utf8_lossy(&raw).into_owned();
-                        if let Some(parsed) = parse_ytdlp_stdout_line(&line) {
+                        // Never parse `ZING_FINAL` from `stderr` — only progress/postprocess lines.
+                        if let Some(parsed) = parse_ytdlp_line_with_nonce(&line, None) {
                             let _ = stderr_progress_tx.try_send(parsed);
                             continue;
                         }
@@ -1905,7 +2270,10 @@ pub async fn run_ytdlp_download(
                             None
                         }
                         Ok(_) => {
-                            let parsed = parse_ytdlp_stdout_line(&String::from_utf8_lossy(&raw_line));
+                            let parsed = parse_ytdlp_line_with_nonce(
+                                &String::from_utf8_lossy(&raw_line),
+                                Some(&final_nonce),
+                            );
                             raw_line.clear();
                             parsed
                         }
@@ -2030,8 +2398,12 @@ pub async fn run_ytdlp_download(
         )));
     }
 
-    // Locate the produced file (prefer `ZING_FINAL|...`, fallback to scanning `scratch_dir`)
-    let produced = match final_output_path.filter(|p| to_windows_extended_path(p).is_file()) {
+    // Locate the produced file (prefer nonce-authenticated `ZING_FINAL_<nonce>|...` strictly
+    // confined inside `scratch_dir`, fallback to scanning regular non-symlink files in `scratch_dir`).
+    let produced = match final_output_path
+        .as_deref()
+        .and_then(|p| validate_ytdlp_produced_path(p, &scratch_dir))
+    {
         Some(p) => p,
         None => find_produced_media_file(&scratch_dir).ok_or_else(|| {
             CoreError::Media("yt-dlp completed but no output media file was found".to_string())
@@ -2061,15 +2433,40 @@ pub async fn run_ytdlp_download(
     Ok(current_state)
 }
 
+/// Verifies that a `yt-dlp`-reported output path is a regular, non-symlink/non-reparse-point file
+/// whose canonical path is strictly confined inside `scratch_dir`.
+fn validate_ytdlp_produced_path(candidate: &Path, scratch_dir: &Path) -> Option<PathBuf> {
+    let ext_candidate = to_windows_extended_path(candidate);
+    let meta = std::fs::symlink_metadata(&ext_candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+
+    let canon_scratch = std::fs::canonicalize(to_windows_extended_path(scratch_dir)).ok()?;
+    let canon_candidate = std::fs::canonicalize(&ext_candidate).ok()?;
+    if canon_candidate == canon_scratch || !canon_candidate.starts_with(&canon_scratch) {
+        return None;
+    }
+    Some(canon_candidate)
+}
+
 fn find_produced_media_file(scratch_dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(to_windows_extended_path(scratch_dir)).ok()?;
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.is_file() {
+        let Some(confined) = validate_ytdlp_produced_path(&p, scratch_dir) else {
             continue;
-        }
-        let name = p
+        };
+        let name = confined
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
@@ -2079,7 +2476,7 @@ fn find_produced_media_file(scratch_dir: &Path) -> Option<PathBuf> {
         }
         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
         if best.as_ref().is_none_or(|(b_len, _)| len > *b_len) {
-            best = Some((len, p));
+            best = Some((len, confined));
         }
     }
     best.map(|(_, p)| p)
@@ -2367,5 +2764,90 @@ mod tests {
         assert!(stderr_indicates_ffmpeg_missing(
             "ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location"
         ));
+    }
+
+    #[test]
+    fn p0_2_ytdlp_final_path_requires_matching_nonce_and_scratch_dir_confinement() {
+        let nonce = generate_ytdlp_final_nonce();
+        assert_eq!(nonce.len(), 32);
+
+        // `stderr` passes `final_nonce = None` -> must NEVER parse `FinalPath`, even with nonce.
+        assert!(parse_ytdlp_line_with_nonce("ZING_FINAL|C:\\victim.txt", None).is_none());
+        assert!(
+            parse_ytdlp_line_with_nonce(&format!("ZING_FINAL_{nonce}|C:\\victim.txt"), None)
+                .is_none()
+        );
+        // Progress lines still parse on stderr.
+        assert!(matches!(
+            parse_ytdlp_line_with_nonce("ZING_PP|finished", None),
+            Some(YtDlpProgressLine::PostProcess { .. })
+        ));
+
+        // `stdout` passes `Some(&nonce)` -> rejects forged/unauthenticated prefixes, accepts exact nonce.
+        assert!(parse_ytdlp_line_with_nonce("ZING_FINAL|C:\\victim.txt", Some(&nonce)).is_none());
+        assert!(
+            parse_ytdlp_line_with_nonce("ZING_FINAL_wrongnonce|C:\\victim.txt", Some(&nonce))
+                .is_none()
+        );
+        assert_eq!(
+            parse_ytdlp_line_with_nonce(&format!("ZING_FINAL_{nonce}|C:\\scratch\\out.mp4"), Some(&nonce)),
+            Some(YtDlpProgressLine::FinalPath(PathBuf::from(r"C:\scratch\out.mp4")))
+        );
+
+        // Confinement check: reject files outside `scratch_dir` and accept regular files inside it.
+        let base = std::env::temp_dir().join(format!("zing_p0_2_test_{}", uuid::Uuid::now_v7()));
+        let scratch = base.join(".zing_scratch");
+        let outside = base.join("victim.txt");
+        let inside = scratch.join("output.mp4");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&outside, b"do-not-move").unwrap();
+        std::fs::write(&inside, b"video-bytes").unwrap();
+
+        assert!(
+            validate_ytdlp_produced_path(&outside, &scratch).is_none(),
+            "must reject file outside scratch_dir"
+        );
+        assert!(
+            validate_ytdlp_produced_path(&scratch, &scratch).is_none(),
+            "must reject scratch_dir itself"
+        );
+        let confined = validate_ytdlp_produced_path(&inside, &scratch)
+            .expect("must accept regular file strictly inside scratch_dir");
+        assert!(confined.ends_with("output.mp4"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn typed_manifest_slice_ignores_bloated_unknown_fields_and_unlisted_auto_captions() {
+        let json = br#"{
+            "title": "Typed Test Video",
+            "duration": 120.5,
+            "is_live": false,
+            "heatmap": [{"start_time": 0, "end_time": 10, "value": 0.9}],
+            "thumbnails": [{"url": "https://img.example.invalid/1.jpg", "width": 1920}],
+            "chapters": [{"title": "Intro", "start_time": 0, "end_time": 30}],
+            "formats": [
+                {"format_id": "137", "vcodec": "avc1.640028", "acodec": "none", "ext": "mp4", "width": 1920, "height": 1080, "fps": 60, "tbr": 4200, "filesize": 63000000},
+                {"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "abr": 128, "language": "en", "format_note": "Default"}
+            ],
+            "subtitles": {
+                "es": [{"ext": "vtt", "name": "Spanish", "url": "https://subs.example.invalid/es.vtt"}]
+            },
+            "automatic_captions": {
+                "en": [{"ext": "ttml", "name": "English", "url": "https://subs.example.invalid/en.ttml"}],
+                "tlh-unused": [{"ext": "vtt", "name": "Klingon", "url": "https://subs.example.invalid/tlh.vtt"}]
+            }
+        }"#;
+        let summary = parse_ytdlp_manifest_slice(json, "https://youtube.com/watch?v=test", None)
+            .expect("parse typed slice");
+        assert_eq!(summary.title, "Typed Test Video");
+        assert_eq!(summary.video_variants.len(), 1);
+        assert_eq!(summary.video_variants[0].height, 1080);
+        assert_eq!(summary.audio_tracks.len(), 1);
+        assert_eq!(summary.subtitle_tracks.len(), 2);
+        assert!(summary.subtitle_tracks.iter().any(|s| s.track_id == "es"));
+        assert!(summary.subtitle_tracks.iter().any(|s| s.track_id == "auto:en"));
+        assert!(!summary.subtitle_tracks.iter().any(|s| s.language == "tlh-unused"));
     }
 }

@@ -102,18 +102,23 @@ pub fn build_manifest_json(
             })
         }
         BrowserTarget::Chrome | BrowserTarget::Edge | BrowserTarget::Brave => {
-            let mut origins = Vec::new();
+            // Always retain the canonical pinned unpacked/release Chromium extension ID so adding
+            // custom Developer Mode or Store IDs never breaks the bundled extension.
+            let mut origins = vec![format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/")];
             for id in chromium_extension_ids {
-                let trimmed = id.trim().trim_start_matches("chrome-extension://").trim_end_matches('/');
-                if !trimmed.is_empty() {
-                    let origin = format!("chrome-extension://{trimmed}/");
+                let normalized = id
+                    .trim()
+                    .trim_start_matches("chrome-extension://")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                let valid_chromium_id = normalized.len() == 32
+                    && normalized.bytes().all(|b| (b'a'..=b'p').contains(&b));
+                if valid_chromium_id {
+                    let origin = format!("chrome-extension://{normalized}/");
                     if !origins.iter().any(|x| x == &origin) {
                         origins.push(origin);
                     }
                 }
-            }
-            if origins.is_empty() {
-                origins.push(format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/"));
             }
             json!({
                 "name": NATIVE_HOST_NAME,
@@ -218,7 +223,17 @@ pub fn uninstall_native_messaging_hosts(
         if !opts.dry_run {
             let _ = delete_hkcu_subkey(&subkey);
         }
-        if manifest_path.exists() {
+        let keep_shared_chromium = matches!(
+            browser,
+            BrowserTarget::Chrome | BrowserTarget::Edge | BrowserTarget::Brave
+        ) && [BrowserTarget::Chrome, BrowserTarget::Edge, BrowserTarget::Brave]
+            .into_iter()
+            .any(|other| {
+                !opts.browsers.contains(&other)
+                    && !opts.dry_run
+                    && read_hkcu_default_string(&registry_subkey_for(other)).is_some()
+            });
+        if !keep_shared_chromium && manifest_path.exists() {
             let _ = std::fs::remove_file(&manifest_path);
         }
 
@@ -257,12 +272,27 @@ pub fn inspect_browser_integration(
         let manifest_path = manifest_path_for(manifest_dir, browser);
         let subkey = registry_subkey_for(browser);
         let manifest_exists = manifest_path.exists();
+        let manifest_path_valid = |p: &Path| -> bool {
+            let Ok(raw) = std::fs::read_to_string(p) else {
+                return false;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return false;
+            };
+            val.get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| Path::new(s).is_file())
+                .unwrap_or(false)
+        };
         let installed = if check_registry {
             read_hkcu_default_string(&subkey)
-                .map(|val| !val.trim().is_empty() && Path::new(val.trim()).exists())
+                .map(|val| {
+                    let p = Path::new(val.trim());
+                    !val.trim().is_empty() && p.is_file() && manifest_path_valid(p)
+                })
                 .unwrap_or(false)
         } else {
-            manifest_exists
+            manifest_exists && manifest_path_valid(&manifest_path)
         };
 
         statuses.push(BrowserRegistrationStatus {
@@ -446,6 +476,10 @@ mod tests {
         assert_eq!(chrome_manifest["type"], "stdio");
         assert_eq!(
             chrome_manifest["allowed_origins"][0],
+            format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/")
+        );
+        assert_eq!(
+            chrome_manifest["allowed_origins"][1],
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
         );
 

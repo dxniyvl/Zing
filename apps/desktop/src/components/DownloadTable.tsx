@@ -135,13 +135,18 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         ? Math.max(0, Math.min(1, dlBytes / totalBytes))
         : 0;
 
-    // Register GPU scaleX progress bar node once; updates happen in rAF with zero React re-renders
+    const isIndeterminate =
+      item.state === "probing" || (item.state === "downloading" && totalBytes == null);
+
+    // Register GPU scaleX progress bar node whenever the determinate bar mounts;
+    // updates happen in rAF with zero React re-renders.
     useEffect(() => {
+      if (isIndeterminate) return;
       const el = fillRef.current;
       if (!el) return;
       return telemetryStore.registerProgressBar(item.id, el, baseRatio);
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [item.id]);
+    }, [item.id, isIndeterminate]);
 
     useEffect(() => {
       telemetryStore.updateBarTarget(item.id, baseRatio);
@@ -235,7 +240,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             </div>
             <div className="mt-1 flex items-center gap-2">
               <div className="relative h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--border-subtle)]">
-                {item.state === "probing" || (item.state === "downloading" && totalBytes == null) ? (
+                {isIndeterminate ? (
                   <div
                     className="zing-indeterminate-bar h-full w-full rounded-full"
                     style={{ backgroundColor: barColor }}
@@ -245,6 +250,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ref={fillRef}
                     className="relative h-full w-full overflow-hidden rounded-full"
                     style={{
+                      transform: `scaleX(${baseRatio.toFixed(5)})`,
                       transformOrigin: "0 50%",
                       willChange: isActive ? "transform" : undefined,
                       backgroundColor: barColor,

@@ -86,11 +86,35 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Err(IpcError::FrameTooLarge(frame_len));
     }
 
-    let mut buf = vec![0u8; frame_len];
-    if let Err(e) = reader.read_exact(&mut buf).await {
-        buf.zeroize();
-        return Err(IpcError::Io(e));
+    // Grow incrementally in bounded chunks rather than allocating `vec![0u8; frame_len]` upfront
+    // so a malicious 4-byte length prefix cannot trigger an immediate 16 MiB OOM per connection.
+    const CHUNK_CAP: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(frame_len.min(CHUNK_CAP));
+    let mut scratch = vec![0u8; frame_len.min(CHUNK_CAP)];
+    let mut remaining = frame_len;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        match reader.read(&mut scratch[..to_read]).await {
+            Ok(0) => {
+                scratch.zeroize();
+                buf.zeroize();
+                return Err(IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated frame payload",
+                )));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
+            Err(e) => {
+                scratch.zeroize();
+                buf.zeroize();
+                return Err(IpcError::Io(e));
+            }
+        }
     }
+    scratch.zeroize();
     let parsed = serde_json::from_slice::<WireMessage>(&buf);
     buf.zeroize();
     Ok(Some(parsed?))

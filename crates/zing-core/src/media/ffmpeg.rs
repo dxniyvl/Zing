@@ -17,13 +17,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
-/// Validates that an `ffmpeg` / `ffprobe` executable path is a native binary (never a shell
-/// script or shell interpreter) whose filename matches `expected_tool` (`"ffmpeg"` or `"ffprobe"`).
-pub fn validate_ffmpeg_executable(exe: &Path, expected_tool: &str) -> Result<(), CoreError> {
+fn validate_ffmpeg_executable_single(exe: &Path, expected_tool: &str) -> Result<(), CoreError> {
     let raw = exe.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(CoreError::InvalidUrl(format!(
             "{expected_tool} executable path is empty or invalid"
+        )));
+    }
+    if !exe.is_absolute() {
+        return Err(CoreError::InvalidUrl(format!(
+            "{expected_tool} executable path must be an absolute path"
         )));
     }
 
@@ -107,6 +110,23 @@ pub fn validate_ffmpeg_executable(exe: &Path, expected_tool: &str) -> Result<(),
         )));
     }
 
+    Ok(())
+}
+
+/// Validates that an `ffmpeg` / `ffprobe` executable path is an absolute native binary (never a
+/// shell script, shell interpreter, or symlink/reparse point resolving to one) whose filename
+/// matches `expected_tool` (`"ffmpeg"` or `"ffprobe"`).
+pub fn validate_ffmpeg_executable(exe: &Path, expected_tool: &str) -> Result<(), CoreError> {
+    validate_ffmpeg_executable_single(exe, expected_tool)?;
+    if std::fs::symlink_metadata(exe).is_ok() {
+        let canonical = std::fs::canonicalize(exe).map_err(|e| {
+            CoreError::InvalidUrl(format!(
+                "failed to canonicalize {expected_tool} path {}: {e}",
+                exe.display()
+            ))
+        })?;
+        validate_ffmpeg_executable_single(&canonical, expected_tool)?;
+    }
     Ok(())
 }
 
@@ -663,10 +683,12 @@ pub async fn run_ffmpeg_concat(
         "-y",
         "-fflags",
         "+genpts",
+        "-protocol_whitelist",
+        "file,pipe",
         "-f",
         "concat",
         "-safe",
-        "0",
+        "1",
         "-i",
     ])
     .arg(safe_ffmpeg_local_path(concat_list_path))
@@ -754,18 +776,21 @@ where
     let mut audio_idx = None;
 
     if let Some(v) = req.video_input {
-        cmd.arg("-i").arg(safe_ffmpeg_local_path(v));
+        cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(safe_ffmpeg_local_path(v));
         video_idx = Some(input_count);
         input_count += 1;
     }
     if let Some(a) = req.audio_input {
-        cmd.arg("-i").arg(safe_ffmpeg_local_path(a));
+        cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(safe_ffmpeg_local_path(a));
         audio_idx = Some(input_count);
         input_count += 1;
     }
     let sub_start_idx = input_count;
     for sub in req.subtitle_inputs {
-        cmd.arg("-i").arg(safe_ffmpeg_local_path(sub));
+        cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(safe_ffmpeg_local_path(sub));
     }
 
     if input_count == 0 {
@@ -925,6 +950,15 @@ pub async fn probe_with_ffprobe(
     target: &str,
 ) -> Result<FfprobeSummary, CoreError> {
     validate_ffmpeg_executable(ffprobe_bin, "ffprobe")?;
+    let is_url = target.contains("://");
+    if is_url {
+        let lower = target.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(CoreError::InvalidUrl(
+                "ffprobe URL target must use http:// or https:// scheme".to_string(),
+            ));
+        }
+    }
     let safe_target = safe_ffprobe_target(target);
     let mut cmd = Command::new(ffprobe_bin);
     #[cfg(windows)]
@@ -933,6 +967,8 @@ pub async fn probe_with_ffprobe(
     cmd.args([
         "-v",
         "quiet",
+        "-protocol_whitelist",
+        if is_url { "http,https,tcp,tls" } else { "file" },
         "-print_format",
         "json",
         "-show_format",

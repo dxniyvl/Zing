@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -97,13 +97,58 @@ pub fn clipboard_sequence_number() -> u32 {
     }
 }
 
+/// Returns `true` when `raw_url` looks like a downloadable file, FTP link, HLS/DASH manifest,
+/// or supported video extractor URL — and is not matched by `settings.bypass_domains`.
+fn is_clipboard_url_eligible(raw_url: &str, settings: &zing_ipc::AppSettings) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if let Some(host) = parsed.host_str() {
+        let host_lower = host.to_ascii_lowercase();
+        let bypassed = settings.bypass_domains.iter().any(|rule| {
+            let r = rule.trim().trim_start_matches("*.").to_ascii_lowercase();
+            !r.is_empty() && (host_lower == r || host_lower.ends_with(&format!(".{r}")))
+        });
+        if bypassed {
+            return false;
+        }
+    }
+
+    if matches!(parsed.scheme(), "ftp" | "ftps") {
+        return true;
+    }
+    if zing_core::media::is_ytdlp_extractor_url(raw_url) {
+        return true;
+    }
+
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
+        return true;
+    }
+    if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back())
+        && let Some((_, ext)) = seg.rsplit_once('.')
+    {
+        let ext_lower = ext.to_ascii_lowercase();
+        if settings
+            .capture_extensions
+            .iter()
+            .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext_lower))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Spawns a lightweight background clipboard URL watcher that emits `"zing://clipboard-urls"`
 /// to the `main` window when enabled and new downloadable URLs are copied.
 /// Parks at 0 Hz on `wake` whenever disabled.
 pub fn spawn_clipboard_watcher(
     app: AppHandle,
+    engine: Arc<zing_core::DownloadEngine>,
     enabled: Arc<AtomicBool>,
     wake: Arc<Notify>,
+    self_copied: Arc<std::sync::Mutex<Option<String>>>,
     shutdown: CancellationToken,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -145,9 +190,34 @@ pub fn spawn_clipboard_watcher(
             if let Ok(Ok(text)) = text_res {
                 let urls = extract_download_urls(&text);
                 if !urls.is_empty() {
-                    let fresh = dedup.filter_new(urls);
+                    let suppressed = self_copied.lock().ok().and_then(|mut g| g.take());
+                    let settings = engine.get_settings_async().await.unwrap_or_default();
+                    let eligible: Vec<String> = urls
+                        .into_iter()
+                        .filter(|u| {
+                            if let Some(ref sup) = suppressed {
+                                if u == sup
+                                    || url::Url::parse(sup)
+                                        .ok()
+                                        .is_some_and(|p| p.as_str() == u)
+                                {
+                                    return false;
+                                }
+                            }
+                            is_clipboard_url_eligible(u, &settings)
+                        })
+                        .collect();
+                    let fresh = dedup.filter_new(eligible);
                     if !fresh.is_empty() {
-                        let _ = app.emit_to("main", "zing://clipboard-urls", fresh);
+                        // Buffer event if `main` is destroyed/booting, then wake & restore `main`.
+                        if let Some(st) = app.try_state::<Arc<crate::AppState>>() {
+                            crate::emit_or_queue_main_event(
+                                &app,
+                                &st,
+                                crate::PendingMainEvent::ClipboardUrls(fresh),
+                            );
+                        }
+                        crate::tray::restore_main_window(&app);
                     }
                 }
             }

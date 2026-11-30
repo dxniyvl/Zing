@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -10,6 +11,7 @@ import {
   Layers,
   X,
 } from "lucide-react";
+import type { AppUpdateInfo, AppUpdateProgress } from "../lib/ipc";
 import type {
   DownloadSummary,
   MediaToolKind,
@@ -252,6 +254,122 @@ export const MissingToolsBanner: React.FC<{
             </>
           )}
         </div>
+      </div>
+
+      {installing && (
+        <div className="relative h-[3px] w-full overflow-hidden rounded-full bg-[var(--border-subtle)]">
+          {ratio !== null && progress?.stage === "downloading" ? (
+            <div
+              className="h-full w-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-100"
+              style={{ transform: `scaleX(${ratio})`, willChange: "transform" }}
+            />
+          ) : (
+            <div
+              className="zing-indeterminate-bar h-full w-full rounded-full"
+              style={{ backgroundColor: "var(--state-stage)" }}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const UpdateAvailableBanner: React.FC<{
+  update: AppUpdateInfo;
+  installing: boolean;
+  progress: AppUpdateProgress | null;
+  error: string | null;
+  onInstall: () => void;
+  onOpenRelease: () => void;
+  onDismiss: () => void;
+}> = ({ update, installing, progress, error, onInstall, onOpenRelease, onDismiss }) => {
+  const { t } = useI18n();
+
+  const ratio =
+    progress && progress.total_bytes && progress.total_bytes > 0
+      ? Math.max(0, Math.min(1, progress.downloaded_bytes / progress.total_bytes))
+      : null;
+
+  const stageText = (): string => {
+    switch (progress?.stage) {
+      case "verifying":
+        return t("update.verifying");
+      case "launching":
+        return t("update.launching");
+      default:
+        return t("update.downloading", { latest: update.latest_version });
+    }
+  };
+
+  return (
+    <div
+      role="region"
+      aria-label={t("about.updates")}
+      className="flex flex-col gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-2 text-[12px] text-[var(--text-primary)]"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={1.8} />
+          {installing ? (
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="font-medium text-[var(--text-primary)]">{stageText()}</span>
+              {progress?.stage === "downloading" && (
+                <span className="font-telemetry text-[11px] text-[var(--text-muted)]">
+                  {progress.total_bytes
+                    ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${(
+                        (ratio ?? 0) * 100
+                      ).toFixed(1)}%)`
+                    : formatBytes(progress.downloaded_bytes)}
+                </span>
+              )}
+            </div>
+          ) : error ? (
+            <span className="truncate text-[var(--state-error)]" title={error}>
+              {error}
+            </span>
+          ) : (
+            <span className="truncate text-[var(--text-secondary)]">
+              {t("update.bannerPrompt", {
+                latest: update.latest_version,
+                current: update.current_version,
+              })}
+            </span>
+          )}
+        </div>
+
+        {!installing && (
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
+            >
+              {t("update.later")}
+            </button>
+            {!error && (
+              <button
+                type="button"
+                onClick={onOpenRelease}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+              >
+                <span>{t("update.releaseNotes")}</span>
+                <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={error ? onOpenRelease : onInstall}
+              className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11.5px] font-semibold text-[var(--accent-contrast)] hover:opacity-90"
+            >
+              {error
+                ? t("update.openReleasePage")
+                : update.can_auto_install
+                ? t("update.updateNow")
+                : t("update.download")}
+            </button>
+          </div>
+        )}
       </div>
 
       {installing && (

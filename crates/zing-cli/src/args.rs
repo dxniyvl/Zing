@@ -8,7 +8,6 @@ use zing_ipc::{CategoryKind, FtpMode};
 /// and modern long options (`--limit`, `--segments`, `--category`, `--proxy`) and subcommands.
 #[derive(Debug, Parser)]
 #[command(
-    name = "idmctl",
     about = "Zing Download Manager CLI (IDM-compatible /d /p /f /n /q /s + modern subcommands)",
     version
 )]

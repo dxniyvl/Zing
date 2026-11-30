@@ -11,11 +11,12 @@ use zing_core::nmh_installer::{
     install_native_messaging_hosts, uninstall_native_messaging_hosts,
 };
 use zing_ipc::{
-    BrowserIntegrationStatus, BrowserTarget, ProgressTick, RpcError, ServerEvent, TelemetryMode,
+    BrowserIntegrationStatus, BrowserTarget, ProgressTick, RpcError, ServerEvent,
 };
 
 use crate::dwm::{self, AppearanceState};
-use crate::{AppState, clipboard, shell, tray};
+use crate::updater::{AppUpdateCheckResult, AppUpdateProgress};
+use crate::{AppState, PendingMainEvent, clipboard, shell, tray, updater};
 
 /// Direct in-process JSON-RPC dispatch into `zing-core`, avoiding Named Pipe loopback overhead.
 #[tauri::command]
@@ -59,16 +60,22 @@ pub async fn rpc_call(
 /// Subscribes a webview window to reliable discrete lifecycle events (`ServerEvent`).
 /// Re-subscribing from the same window cleanly cancels the previous stream task so StrictMode /
 /// HMR remounts never leak duplicate background tasks.
+/// Skips `Channel::send` (`ExecuteScript`) while `main` is suspended/minimized, marking
+/// `main_dirty` so a single `zing://resync` fires on restore.
 #[tauri::command]
 pub async fn subscribe_events(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     on_event: Channel<ServerEvent>,
 ) -> Result<(), String> {
+    let label = window.label().to_string();
+    let is_main = label == "main";
+    let main_suspended = state.main_suspended.clone();
+    let main_dirty = state.main_dirty.clone();
     let mut rx = state.engine.subscribe_events();
     let sub_tok = state.shutdown.child_token();
     if let Ok(mut subs) = state.event_subs.lock()
-        && let Some(prev) = subs.insert(window.label().to_string(), sub_tok.clone())
+        && let Some(prev) = subs.insert(label, sub_tok.clone())
     {
         prev.cancel();
     }
@@ -80,11 +87,20 @@ pub async fn subscribe_events(
                 res = rx.recv() => {
                     match res {
                         Ok(evt) => {
+                            if is_main && main_suspended.load(Ordering::Acquire) {
+                                main_dirty.store(true, Ordering::Release);
+                                continue;
+                            }
                             if on_event.send(evt).is_err() {
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if is_main && main_suspended.load(Ordering::Acquire) {
+                                main_dirty.store(true, Ordering::Release);
+                            }
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -95,101 +111,22 @@ pub async fn subscribe_events(
     Ok(())
 }
 
-fn slim_tick_for_basket(mut tick: ProgressTick) -> ProgressTick {
-    if tick.overall_ratio.is_none() && !tick.items.is_empty() {
-        let mut dl_sum = 0u64;
-        let mut tot_sum = 0u64;
-        for item in &tick.items {
-            if let Some(tot) = item.total_bytes
-                && tot > 0
-            {
-                dl_sum = dl_sum.saturating_add(item.dl_bytes.min(tot));
-                tot_sum = tot_sum.saturating_add(tot);
-            }
-        }
-        if tot_sum > 0 {
-            tick.overall_ratio = Some((dl_sum as f32 / tot_sum as f32).clamp(0.0, 1.0));
-        }
-    }
-    tick.items.clear();
-    tick.inspected_segments = None;
-    tick
-}
-
-/// Subscribes a webview window to coalesced `ProgressTick` telemetry snapshots.
-/// Uses `tokio::sync::watch` latest-wins semantics so slow frames never queue or cause lag spikes.
-/// The `basket` window receives a slimmed 4 Hz projection (`items` and 32-segment arrays stripped).
+/// Pull-based telemetry snapshot read invoked by visible frontend windows (`main` at 10–16.7 Hz,
+/// `basket` at 4 Hz, and 0 Hz when idle or hidden) — zero `Channel::send` / `ExecuteScript` calls.
 #[tauri::command]
-pub async fn subscribe_telemetry(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
+pub fn poll_telemetry(
     state: State<'_, Arc<AppState>>,
-    mode: Option<TelemetryMode>,
-    on_tick: Channel<ProgressTick>,
-) -> Result<(), String> {
-    let label = window.label().to_string();
-    let is_basket = label == "basket";
-    if !is_basket && mode.is_some() {
-        crate::recompute_telemetry_mode(&app, &state);
-    }
-
-    let mut rx = state.engine.subscribe_progress();
-    let sub_tok = state.shutdown.child_token();
-    if let Ok(mut subs) = state.telemetry_subs.lock()
-        && let Some(prev) = subs.insert(label, sub_tok.clone())
-    {
-        prev.cancel();
-    }
-
-    // Send latest tick immediately if available.
-    if let Some(initial) = rx.borrow().clone() {
-        let payload = if is_basket {
-            slim_tick_for_basket(initial)
-        } else {
-            initial
-        };
-        let _ = on_tick.send(payload);
-    }
-
-    tauri::async_runtime::spawn(async move {
-        let mut last_basket_send = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_millis(300))
-            .unwrap_or_else(std::time::Instant::now);
-        loop {
-            tokio::select! {
-                _ = sub_tok.cancelled() => break,
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    if is_basket {
-                        if !window.is_visible().unwrap_or(false) {
-                            let _ = rx.borrow_and_update();
-                            continue;
-                        }
-                        if last_basket_send.elapsed() < std::time::Duration::from_millis(250) {
-                            let _ = rx.borrow_and_update();
-                            continue;
-                        }
-                    }
-                    let latest = rx.borrow_and_update().clone();
-                    if let Some(tick) = latest {
-                        let payload = if is_basket {
-                            last_basket_send = std::time::Instant::now();
-                            slim_tick_for_basket(tick)
-                        } else {
-                            tick
-                        };
-                        if on_tick.send(payload).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(())
+    inspected_id: Option<String>,
+    include_items: bool,
+) -> ProgressTick {
+    let parsed_id = inspected_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    state
+        .engine
+        .poll_telemetry_snapshot(parsed_id, include_items)
 }
 
 /// Applies theme (`dark` | `light` | `system`) and native DWM backdrop (`auto` | `mica` | `acrylic` | `solid`)
@@ -223,9 +160,9 @@ pub fn apply_appearance(
             dwm::apply_window_material_with_env(&main_win, &theme, &backdrop_mode, false, env);
     }
     if let Some(basket_win) = app.get_webview_window("basket") {
-        let _ =
+        let basket_resolved =
             dwm::apply_window_material_with_env(&basket_win, &theme, &backdrop_mode, true, env);
-        let _ = app.emit_to("basket", "zing://appearance-changed", &resolved);
+        let _ = app.emit_to("basket", "zing://appearance-changed", &basket_resolved);
     }
 
     Ok(resolved)
@@ -254,13 +191,25 @@ pub fn is_basket_visible(app: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Restores and focuses the main window (invoked from Drop Basket or tray).
+/// Signals that the `main` React frontend has registered all Tauri event listeners and is
+/// ready to receive any buffered `dropped-urls` / `clipboard-urls` / `ui-action` events.
 #[tauri::command]
-pub fn open_main_window(app: AppHandle, action: Option<String>) -> Result<(), String> {
-    tray::restore_main_window(&app);
+pub fn notify_main_ready(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    state.main_ready.store(true, Ordering::Release);
+    crate::flush_pending_main_events(&app, &state);
+}
+
+/// Restores (or creates) and focuses the main window (invoked from Drop Basket or tray).
+#[tauri::command]
+pub fn open_main_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    action: Option<String>,
+) -> Result<(), String> {
     if let Some(act) = action {
-        let _ = app.emit_to("main", "zing://ui-action", act);
+        crate::emit_or_queue_main_event(&app, &state, PendingMainEvent::UiAction(act));
     }
+    tray::restore_main_window(&app);
     Ok(())
 }
 
@@ -269,6 +218,7 @@ pub fn open_main_window(app: AppHandle, action: Option<String>) -> Result<(), St
 #[tauri::command]
 pub async fn dispatch_dropped_payload(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     raw_text: Option<String>,
     file_paths: Option<Vec<String>>,
 ) -> Result<Vec<String>, String> {
@@ -284,37 +234,96 @@ pub async fn dispatch_dropped_payload(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "txt" | "ef2" | "url")
-                && let Ok(content) = tokio::fs::read_to_string(&path).await
-            {
-                if ext == "ef2" {
-                    if let Ok(entries) = zing_core::batch::import_ef2(&content) {
-                        urls.extend(entries.into_iter().map(|e| e.url));
-                    }
+            if matches!(ext.as_str(), "txt" | "ef2" | "url") {
+                const MAX_EF2_BYTES: u64 = 2 * 1024 * 1024;
+                const MAX_TEXT_BYTES: u64 = 512 * 1024;
+                let max_bytes = if ext == "ef2" {
+                    MAX_EF2_BYTES
                 } else {
-                    urls.extend(clipboard::extract_download_urls(&content));
+                    MAX_TEXT_BYTES
+                };
+                if let Ok(meta) = tokio::fs::metadata(&path).await
+                    && meta.len() <= max_bytes
+                    && let Ok(content) = tokio::fs::read_to_string(&path).await
+                {
+                    if ext == "ef2" {
+                        if let Ok(entries) = zing_core::batch::import_ef2(&content) {
+                            urls.extend(entries.into_iter().map(|e| e.url));
+                        }
+                    } else {
+                        urls.extend(clipboard::extract_download_urls(&content));
+                    }
                 }
             }
         }
     }
 
     if !urls.is_empty() {
+        crate::emit_or_queue_main_event(&app, &state, PendingMainEvent::DroppedUrls(urls.clone()));
         tray::restore_main_window(&app);
-        let _ = app.emit_to("main", "zing://dropped-urls", &urls);
     }
     Ok(urls)
 }
 
-/// Reveals a downloaded file in Windows Explorer with exact item selection.
+/// Reveals a known download or Grabber project folder in Windows Explorer.
+/// Resolves the canonical target strictly from `StateDb` so JS never controls raw shell paths.
 #[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), String> {
-    shell::reveal_in_explorer(std::path::Path::new(&path))
+pub async fn reveal_in_explorer(
+    state: State<'_, Arc<AppState>>,
+    download_id: Option<String>,
+    grabber_project_id: Option<String>,
+) -> Result<(), String> {
+    let target: PathBuf = if let Some(raw_id) = download_id {
+        let id = uuid::Uuid::parse_str(raw_id.trim())
+            .map_err(|e| format!("invalid download_id: {e}"))?;
+        let summary = state
+            .engine
+            .get_download_async(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        PathBuf::from(&summary.save_dir).join(&summary.filename)
+    } else if let Some(raw_proj_id) = grabber_project_id {
+        let proj_id = raw_proj_id.trim();
+        let projects = state
+            .engine
+            .list_grabber_projects_async()
+            .await
+            .map_err(|e| e.to_string())?;
+        let proj = projects
+            .into_iter()
+            .find(|p| p.id == proj_id)
+            .ok_or_else(|| format!("grabber project not found: {proj_id}"))?;
+        PathBuf::from(&proj.save_dir)
+    } else {
+        return Err("missing download_id or grabber_project_id".to_string());
+    };
+
+    tokio::task::spawn_blocking(move || shell::reveal_in_explorer(&target))
+        .await
+        .map_err(|e| format!("reveal_in_explorer join error: {e}"))?
 }
 
-/// Opens a downloaded file with its associated default application.
+/// Opens a completed download with its associated default application.
+/// Resolves the target path strictly from `StateDb` and requires `DownloadState::Completed`.
 #[tauri::command]
-pub fn open_downloaded_file(path: String) -> Result<(), String> {
-    shell::open_downloaded_file(std::path::Path::new(&path))
+pub async fn open_downloaded_file(
+    state: State<'_, Arc<AppState>>,
+    download_id: String,
+) -> Result<(), String> {
+    let id = uuid::Uuid::parse_str(download_id.trim())
+        .map_err(|e| format!("invalid download_id: {e}"))?;
+    let summary = state
+        .engine
+        .get_download_async(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if summary.state != zing_ipc::DownloadState::Completed {
+        return Err("only completed downloads can be opened".to_string());
+    }
+    let target = PathBuf::from(&summary.save_dir).join(&summary.filename);
+    tokio::task::spawn_blocking(move || shell::open_downloaded_file(&target))
+        .await
+        .map_err(|e| format!("open_downloaded_file join error: {e}"))?
 }
 
 /// Toggles the deduplicated background clipboard URL watcher.
@@ -340,6 +349,14 @@ pub fn get_clipboard_watcher(state: State<'_, Arc<AppState>>) -> bool {
     state.clipboard_enabled.load(Ordering::Relaxed)
 }
 
+/// Records a URL just copied by Zing's own "Copy URL" action so the clipboard watcher ignores it.
+#[tauri::command]
+pub fn suppress_clipboard_url(state: State<'_, Arc<AppState>>, url: String) {
+    if let Ok(mut guard) = state.clipboard_self_copied.lock() {
+        *guard = Some(url.trim().to_string());
+    }
+}
+
 /// Updates the Windows tray icon tooltip with live transfer summary.
 #[tauri::command]
 pub fn update_tray_tooltip(app: AppHandle, tooltip: String) {
@@ -348,20 +365,87 @@ pub fn update_tray_tooltip(app: AppHandle, tooltip: String) {
     }
 }
 
-/// Reads a UTF-8 text file (`.txt` / `.ef2`) chosen by the user for batch import.
-#[tauri::command]
-pub async fn read_text_file(path: String) -> Result<String, String> {
-    tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("failed to read '{path}': {e}"))
+const MAX_BATCH_FILE_READ_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, serde::Serialize)]
+pub struct PickedBatchFile {
+    pub filename: String,
+    pub content: String,
 }
 
-/// Writes a UTF-8 text file (`.txt` / `.ef2`) chosen by the user for batch export.
+/// Opens a native file dialog for `.ef2`/`.txt` batch import and reads up to 10 MiB in Rust so
+/// webview JavaScript never controls raw filesystem paths.
 #[tauri::command]
-pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+pub async fn pick_and_read_batch_file(app: AppHandle) -> Result<Option<PickedBatchFile>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Batch Lists", &["ef2", "txt"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let Some(file_path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("invalid selected file path: {e}"))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "ef2" && ext != "txt" {
+        return Err("only .ef2 and .txt batch files are supported".to_string());
+    }
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("failed to stat selected file: {e}"))?;
+    if meta.len() > MAX_BATCH_FILE_READ_BYTES {
+        return Err(format!(
+            "selected file exceeds {} MiB limit",
+            MAX_BATCH_FILE_READ_BYTES / (1024 * 1024)
+        ));
+    }
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("failed to read selected file: {e}"))?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("batch.txt")
+        .to_string();
+    Ok(Some(PickedBatchFile { filename, content }))
+}
+
+/// Opens a native save dialog for `.ef2` batch export and writes the UTF-8 content in Rust so
+/// webview JavaScript never controls raw filesystem write paths.
+#[tauri::command]
+pub async fn pick_and_write_ef2_file(app: AppHandle, content: String) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name("zing-export.ef2")
+        .add_filter("IDM Export (.ef2)", &["ef2"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let Some(file_path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("invalid export path: {e}"))?;
     tokio::fs::write(&path, content)
         .await
-        .map_err(|e| format!("failed to write '{path}': {e}"))
+        .map_err(|e| format!("failed to write export file: {e}"))?;
+    Ok(true)
 }
 
 /// Inspects Windows Registry & manifest status for Chrome, Edge, Brave, and Firefox.
@@ -426,6 +510,156 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("failed to launch browser: {e}"))
+}
+
+fn is_update_dismissed(state: &AppState, version: &str) -> bool {
+    state
+        .dismissed_update_version
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.as_deref() == Some(version))
+}
+
+/// Checks GitHub Releases once per launch (or forces a fresh check when invoked from Settings)
+/// and caches the result across close-to-tray main window reopen cycles.
+#[tauri::command]
+pub async fn check_app_update(
+    state: State<'_, Arc<AppState>>,
+    force: bool,
+) -> Result<AppUpdateCheckResult, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let mut cache = state.update_check_cache.lock().await;
+
+    if !force && let Some(cached) = cache.as_ref() {
+        let dismissed = cached
+            .as_ref()
+            .is_some_and(|info| is_update_dismissed(&state, &info.latest_version));
+        return Ok(AppUpdateCheckResult {
+            current_version,
+            update: cached.clone(),
+            dismissed,
+        });
+    }
+
+    let proxy = state
+        .engine
+        .get_settings_async()
+        .await
+        .ok()
+        .and_then(|s| s.default_proxy);
+
+    match updater::check_latest_release(proxy.as_ref()).await {
+        Ok(maybe_info) => {
+            *cache = Some(maybe_info.clone());
+            if force && maybe_info.is_some()
+                && let Ok(mut dismissed_guard) = state.dismissed_update_version.lock()
+            {
+                *dismissed_guard = None;
+            }
+            let dismissed = maybe_info
+                .as_ref()
+                .is_some_and(|info| is_update_dismissed(&state, &info.latest_version));
+            Ok(AppUpdateCheckResult {
+                current_version,
+                update: maybe_info,
+                dismissed,
+            })
+        }
+        Err(e) => {
+            if force {
+                Err(e)
+            } else {
+                tracing::debug!("launch update check skipped/failed: {e}");
+                *cache = Some(None);
+                Ok(AppUpdateCheckResult {
+                    current_version,
+                    update: None,
+                    dismissed: false,
+                })
+            }
+        }
+    }
+}
+
+/// Remembers for this session that the user dismissed the prompt for `version`.
+#[tauri::command]
+pub fn dismiss_app_update(state: State<'_, Arc<AppState>>, version: String) {
+    if let Ok(mut guard) = state.dismissed_update_version.lock() {
+        *guard = Some(version);
+    }
+}
+
+struct UpdateInstallGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl UpdateInstallGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpdateInstallGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Downloads and SHA-256 verifies the cached NSIS setup binary, launches it directly,
+/// and triggers a graceful exit so the installer can replace files cleanly.
+#[tauri::command]
+pub async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    on_progress: Channel<AppUpdateProgress>,
+) -> Result<(), String> {
+    let cached_info = {
+        let cache = state.update_check_cache.lock().await;
+        cache.as_ref().and_then(|opt| opt.clone())
+    }
+    .ok_or_else(|| "no update available".to_string())?;
+
+    if state.update_installing.swap(true, Ordering::AcqRel) {
+        return Err("update already in progress".to_string());
+    }
+    let mut install_guard = UpdateInstallGuard {
+        flag: state.update_installing.clone(),
+        armed: true,
+    };
+
+    let proxy = state
+        .engine
+        .get_settings_async()
+        .await
+        .ok()
+        .and_then(|s| s.default_proxy);
+
+    let installer_path = updater::download_and_verify_installer(
+        &cached_info,
+        &state.data_dir,
+        proxy.as_ref(),
+        |progress| {
+            let _ = on_progress.send(progress);
+        },
+    )
+    .await?;
+
+    let _ = on_progress.send(AppUpdateProgress {
+        stage: "launching".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+    });
+
+    std::process::Command::new(&installer_path)
+        .spawn()
+        .map_err(|e| format!("failed to launch installer: {e}"))?;
+
+    install_guard.disarm();
+    crate::initiate_graceful_exit(app);
+    Ok(())
 }
 
 /// Cleanly initiates application exit (flushes SQLite WAL and pauses active transfers).

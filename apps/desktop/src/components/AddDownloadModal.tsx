@@ -149,9 +149,12 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     );
   };
 
+  const probeSeqRef = React.useRef(0);
+
   const runProbe = async (targetUrl: string) => {
     const trimmed = targetUrl.trim();
     if (!trimmed) return;
+    const seq = ++probeSeqRef.current;
     setProbing(true);
     setError(null);
     setProbe(null);
@@ -161,11 +164,13 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     try {
       if (looksLikePlaylistUrl(trimmed)) {
         const pl = await api.probeMediaPlaylist(trimmed);
+        if (seq !== probeSeqRef.current) return;
         setPlaylist(pl);
         setSelectedPlaylistIndices(new Set(pl.entries.map((e) => e.index)));
         setCategory("video");
       } else if (looksLikeMediaManifestUrl(trimmed)) {
         const manifest = await api.probeMediaManifest(trimmed);
+        if (seq !== probeSeqRef.current) return;
         setMediaManifest(manifest);
         const defaultContainer: MediaContainer =
           manifest.video_variants.length > 0 ? "mp4" : "m4a";
@@ -177,18 +182,22 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         setCategory(defaultContainer === "m4a" ? "music" : "video");
       } else {
         const res = await api.probeDownload(trimmed);
+        if (seq !== probeSeqRef.current) return;
         setProbe(res);
         if (res.filename) setFilename(res.filename);
         setCategory(res.category);
       }
     } catch (err) {
+      if (seq !== probeSeqRef.current) return;
       setError(
         typeof err === "object" && err && "message" in err
           ? String((err as { message: string }).message)
           : String(err)
       );
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current) {
+        setProbing(false);
+      }
     }
   };
 

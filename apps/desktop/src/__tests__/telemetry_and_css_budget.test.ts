@@ -110,7 +110,12 @@ describe("TelemetryStore isolation & backpressure", () => {
     expect(telemetryStore.getInspectedSegments()?.id).toBe("item-a");
 
     telemetryStore.snapItem("item-a", 1, 75 * 4096, 75 * 4096, 0);
-    expect(telemetryStore.getItem("item-a")?.ratio).toBe(1);
+    expect(telemetryStore.getItem("item-a")).toBeUndefined();
+    expect(telemetryStore.getSpeedHistory("item-a")).toEqual([]);
+
+    telemetryStore.snapItem("item-b", 0.5, 512, 1024, 0);
+    expect(telemetryStore.getItem("item-b")?.ratio).toBe(0.5);
+    telemetryStore.clearItem("item-b");
 
     unsubA();
     unsubB();

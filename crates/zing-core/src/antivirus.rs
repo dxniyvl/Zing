@@ -66,9 +66,7 @@ pub fn discover_windows_defender() -> Option<PathBuf> {
     None
 }
 
-/// Validates that the configured scanner executable is not a shell wrapper (`.bat`, `.cmd`,
-/// `cmd.exe`, PowerShell, etc.) vulnerable to `&`/`%`/`^` command injection.
-pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
+fn validate_scanner_executable_single(exe: &Path) -> Result<(), CoreError> {
     let raw = exe.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(CoreError::Internal(
@@ -80,12 +78,38 @@ pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
         let ext_lower = ext.to_ascii_lowercase();
         if matches!(
             ext_lower.as_str(),
-            "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh"
+            "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "com"
+                | "msi"
+                | "scr"
+                | "hta"
+                | "lnk"
+                | "py"
+                | "pyw"
         ) {
             return Err(CoreError::Internal(format!(
                 "refusing to invoke shell script wrapper '.{ext_lower}' as antivirus scanner (use a native executable)"
             )));
         }
+        #[cfg(windows)]
+        if ext_lower != "exe" {
+            return Err(CoreError::Internal(format!(
+                "antivirus scanner path must be a native .exe binary on Windows, got '.{ext_lower}'"
+            )));
+        }
+    } else {
+        #[cfg(windows)]
+        return Err(CoreError::Internal(
+            "antivirus scanner path must be a native .exe binary on Windows".to_string(),
+        ));
     }
 
     if let Some(fname) = exe.file_name().and_then(|n| n.to_str()) {
@@ -103,6 +127,24 @@ pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
                 | "wscript.exe"
                 | "cscript"
                 | "cscript.exe"
+                | "mshta"
+                | "mshta.exe"
+                | "rundll32"
+                | "rundll32.exe"
+                | "regsvr32"
+                | "regsvr32.exe"
+                | "msiexec"
+                | "msiexec.exe"
+                | "python"
+                | "python.exe"
+                | "python3"
+                | "python3.exe"
+                | "pythonw"
+                | "pythonw.exe"
+                | "node"
+                | "node.exe"
+                | "wsl"
+                | "wsl.exe"
                 | "sh"
                 | "bash"
                 | "bash.exe"
@@ -113,6 +155,28 @@ pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
         }
     }
 
+    if !exe.is_absolute() {
+        return Err(CoreError::Internal(
+            "antivirus scanner executable path must be an absolute path".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates that the configured scanner executable is an absolute native binary (never a shell
+/// wrapper, script interpreter, or symlink/reparse point resolving to one).
+pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
+    validate_scanner_executable_single(exe)?;
+    if std::fs::symlink_metadata(exe).is_ok() {
+        let canonical = std::fs::canonicalize(exe).map_err(|e| {
+            CoreError::Internal(format!(
+                "failed to canonicalize antivirus scanner path {}: {e}",
+                exe.display()
+            ))
+        })?;
+        validate_scanner_executable_single(&canonical)?;
+    }
     Ok(())
 }
 
@@ -298,7 +362,11 @@ mod tests {
         assert!(validate_scanner_executable(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
         assert!(validate_scanner_executable(Path::new("scan.bat")).is_err());
         assert!(validate_scanner_executable(Path::new("scan.CMD")).is_err());
-        assert!(validate_scanner_executable(Path::new("MpCmdRun.exe")).is_ok());
+        assert!(validate_scanner_executable(Path::new("MpCmdRun.exe")).is_err());
+        assert!(
+            validate_scanner_executable(Path::new(r"C:\Program Files\Windows Defender\MpCmdRun.exe"))
+                .is_ok()
+        );
 
         assert!(validate_args_template(&["-Scan".into()]).is_err());
         assert!(validate_args_template(&["-File={file}".into()]).is_err());

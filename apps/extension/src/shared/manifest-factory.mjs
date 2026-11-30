@@ -20,7 +20,7 @@ export function buildExtensionManifest(target) {
     manifest_version: 3,
     name: "Zing Download Manager",
     short_name: "Zing",
-    version: "1.0.0",
+    version: "1.0.1",
     author: "dxniyvl",
     homepage_url: "https://github.com/dxniyvl/zing",
     description:
@@ -78,6 +78,7 @@ export function buildExtensionManifest(target) {
 
   return {
     ...base,
+    incognito: "split",
     key: CHROMIUM_MANIFEST_KEY,
     background: {
       service_worker: "background.js",

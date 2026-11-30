@@ -60,7 +60,14 @@ pub async fn serve_named_pipe_with_timeout(
         };
         let conn = tokio::select! {
             _ = shutdown.cancelled() => break,
-            res = server.accept() => res?,
+            res = server.accept() => match res {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("transient Named Pipe accept error (continuing): {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
         };
 
         let engine = engine.clone();
@@ -80,32 +87,51 @@ pub async fn serve_named_pipe_with_timeout(
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
                 };
 
-                if let WireMessage::Req {
-                    id, method, params, ..
+                let WireMessage::Req {
+                    id,
+                    client,
+                    method,
+                    params,
+                    ..
                 } = msg
-                {
-                    let reply = dispatch_rpc(
+                else {
+                    // Close immediately on unexpected non-Req frames so peers cannot reset idle timers.
+                    break;
+                };
+
+                let reply = match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    dispatch_pipe_rpc(
                         &engine,
+                        client,
                         &method,
                         params,
                         started_at,
                         &shutdown_clone,
-                    )
-                    .await;
-                    let frame = match reply {
-                        Ok(val) => WireMessage::ok_response(id, val),
-                        Err(err) => WireMessage::err_response(id, err),
-                    };
-                    let write_timeout = if shutdown_clone.is_cancelled() {
-                        idle_timeout.min(Duration::from_secs(2))
-                    } else {
-                        idle_timeout
-                    };
-                    let write_res =
-                        tokio::time::timeout(write_timeout, write_frame(&mut stream, &frame)).await;
-                    if !matches!(write_res, Ok(Ok(()))) || shutdown_clone.is_cancelled() {
-                        break;
-                    }
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("IPC RPC '{method}' timed out"),
+                        true,
+                    )),
+                };
+                let frame = match reply {
+                    Ok(val) => WireMessage::ok_response(id, val),
+                    Err(err) => WireMessage::err_response(id, err),
+                };
+                let write_timeout = if shutdown_clone.is_cancelled() {
+                    idle_timeout.min(Duration::from_secs(2))
+                } else {
+                    idle_timeout
+                };
+                let write_res =
+                    tokio::time::timeout(write_timeout, write_frame(&mut stream, &frame)).await;
+                if !matches!(write_res, Ok(Ok(()))) || shutdown_clone.is_cancelled() {
+                    break;
                 }
             }
         });
@@ -152,8 +178,145 @@ struct ListParams {
     limit: Option<usize>,
 }
 
+/// Strict RPC method allowlist for browser Native Messaging Host (`zing-nmh`) callers.
+pub fn is_nmh_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "system.ping"
+            | "system.focus_ui"
+            | "ext.get_status"
+            | "ext.get_refresh_watchers"
+            | "ext.intercept_download"
+            | "ext.report_media_stream"
+            | "media.probe_manifest"
+            | "media.probe_playlist"
+            | "download.add"
+            | "download.add_batch"
+            | "download.refresh_address"
+    )
+}
+
+/// Strict RPC method allowlist for external Windows Named Pipe callers (CLI & NMH).
+///
+/// Privileged UI-only RPCs (`settings.*`, `zip.extract`, `queue.upsert`/`update`/`delete`,
+/// `grabber.*`, `category.upsert`/`delete`, `credential.*`, `tools.*`, `batch.*`) are ONLY
+/// accessible via in-process Tauri commands calling [`dispatch_rpc`] directly.
+pub fn is_pipe_method_allowed(client: zing_ipc::ClientKind, method: &str) -> bool {
+    if matches!(
+        client,
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
+    ) {
+        return is_nmh_method_allowed(method);
+    }
+
+    is_nmh_method_allowed(method)
+        || matches!(
+            method,
+            "system.shutdown"
+                | "download.get"
+                | "download.list"
+                | "download.pause"
+                | "download.resume"
+                | "download.remove"
+                | "download.set_speed_limit"
+                | "queue.start"
+                | "queue.list"
+                | "zip.preview"
+        )
+}
+
+fn validate_external_add_params(
+    client: zing_ipc::ClientKind,
+    p: &AddDownloadParams,
+) -> Result<(), RpcError> {
+    if p.conflict_policy == zing_ipc::ConflictPolicy::Overwrite {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "conflict_policy 'overwrite' is not permitted over external IPC",
+            false,
+        ));
+    }
+    if matches!(
+        client,
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
+    ) && p.save_dir_override.is_some()
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "save_dir_override is not permitted from browser Native Messaging",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Dispatches a JSON-RPC method received over the external Windows Named Pipe.
+///
+/// Enforces a strict method allowlist and parameter restrictions so neither browser extensions
+/// nor external local pipe clients can invoke privileged UI-only operations (such as modifying
+/// antivirus/tool paths, reading proxy secrets, extracting ZIPs to arbitrary folders, or
+/// scheduling OS power actions).
+pub async fn dispatch_pipe_rpc(
+    engine: &DownloadEngine,
+    client: zing_ipc::ClientKind,
+    method: &str,
+    params: Value,
+    started_at: Instant,
+    shutdown: &CancellationToken,
+) -> Result<Value, RpcError> {
+    if !is_pipe_method_allowed(client, method) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("method '{method}' is not permitted over external IPC"),
+            false,
+        ));
+    }
+
+    match method {
+        "download.add" => {
+            let parsed: AddDownloadParams = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            validate_external_add_params(client, &parsed)?;
+        }
+        "download.add_batch" => {
+            let parsed: AddBatchParams = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            for item in &parsed.items {
+                validate_external_add_params(client, item)?;
+            }
+        }
+        _ => {}
+    }
+
+    dispatch_rpc(engine, method, params, started_at, shutdown).await
+}
+
+fn redact_proxy_json_value(proxy_val: &mut Value) {
+    let Some(obj) = proxy_val.as_object_mut() else {
+        return;
+    };
+    let has_pw = obj
+        .get("password")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    obj.insert("password".to_string(), Value::Null);
+    obj.insert("has_password".to_string(), Value::Bool(has_pw));
+    if let Some(fallbacks) = obj.get_mut("fallback_proxies").and_then(Value::as_array_mut) {
+        for fb in fallbacks {
+            redact_proxy_json_value(fb);
+        }
+    }
+}
+
+fn redact_settings_json_for_ipc(settings_val: &mut Value) {
+    if let Some(proxy_val) = settings_val.get_mut("default_proxy") {
+        redact_proxy_json_value(proxy_val);
+    }
+}
+
 /// Dispatches a single JSON-RPC method against `DownloadEngine`.
-/// Shared by both the Windows Named Pipe server and direct in-process Tauri IPC commands.
+/// Invoked directly by trusted in-process Tauri UI commands; external Named Pipe clients are
+/// gated through [`dispatch_pipe_rpc`].
 pub async fn dispatch_rpc(
     engine: &DownloadEngine,
     method: &str,
@@ -662,16 +825,20 @@ pub async fn dispatch_rpc(
                 .get_settings_async()
                 .await
                 .map_err(core_err_to_rpc)?;
-            serde_json::to_value(settings)
-                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+            let mut val = serde_json::to_value(settings)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))?;
+            redact_settings_json_for_ipc(&mut val);
+            Ok(val)
         }
         "settings.update" => {
             let settings = engine
                 .update_settings_async(params)
                 .await
                 .map_err(core_err_to_rpc)?;
-            serde_json::to_value(settings)
-                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+            let mut val = serde_json::to_value(settings)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))?;
+            redact_settings_json_for_ipc(&mut val);
+            Ok(val)
         }
         "category.list" => {
             let categories = engine

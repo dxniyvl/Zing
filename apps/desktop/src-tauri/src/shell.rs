@@ -1,5 +1,18 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+/// Rejects UNC / network share paths (`\\host\share`, `//host/share`, `\\?\UNC\...`) so shell
+/// open/reveal operations cannot trigger remote SMB/NTLM authentication or remote execution.
+pub fn reject_unc_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\")
+        || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+        || raw.starts_with("//")
+    {
+        return Err("UNC network paths are not permitted for shell open/reveal".to_string());
+    }
+    Ok(())
+}
 
 /// Resolves the active data directory using the following precedence:
 /// 1. `ZING_DATA_DIR` environment variable (isolated test / custom installs)
@@ -33,6 +46,15 @@ pub fn resolve_portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` when the desktop binary is running in portable mode (`portable.marker`
+/// present next to the executable).
+pub fn is_portable_mode() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(resolve_portable_data_dir))
+        .is_some()
+}
+
 /// Resolves the user's default Downloads folder (`%USERPROFILE%\Downloads`).
 pub fn resolve_default_downloads_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -44,30 +66,96 @@ pub fn resolve_default_downloads_dir() -> PathBuf {
     resolve_data_dir().join("Downloads")
 }
 
-/// Opens Windows Explorer and highlights the exact downloaded file (or opens its parent folder).
+/// Opens Windows Explorer and highlights the exact downloaded file (or opens its parent folder)
+/// using Win32 `SHOpenFolderAndSelectItems` (never spawning `explorer.exe /select,...`, which
+/// misparses paths containing commas).
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    reject_unc_path(path)?;
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
         if path.is_file() {
-            let arg = format!("/select,{}", path.display());
-            Command::new("explorer.exe")
-                .arg(arg)
-                .spawn()
-                .map_err(|e| format!("failed to launch Explorer: {e}"))?;
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: `wide` is NUL-terminated UTF-16; `ILCreateFromPathW` returns an owned PIDL
+            // freed via `ILFree`; `CoUninitialize` is called only if `CoInitializeEx` succeeded.
+            unsafe {
+                let hr_init = CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                );
+                let should_uninit = hr_init >= 0;
+
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if pidl.is_null() {
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    return Err(format!(
+                        "failed to resolve Explorer item for {}",
+                        path.display()
+                    ));
+                }
+                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+                if should_uninit {
+                    CoUninitialize();
+                }
+                if hr < 0 {
+                    return Err(format!(
+                        "SHOpenFolderAndSelectItems failed (HRESULT 0x{:08X})",
+                        hr as u32
+                    ));
+                }
+            }
             return Ok(());
         }
+
         let target_dir = if path.is_dir() {
             path
         } else {
             path.parent().unwrap_or(path)
         };
+        reject_unc_path(target_dir)?;
         if !target_dir.exists() {
             return Err(format!("folder does not exist: {}", target_dir.display()));
         }
-        Command::new("explorer.exe")
-            .arg(target_dir)
-            .spawn()
-            .map_err(|e| format!("failed to open folder in Explorer: {e}"))?;
+
+        let operation: Vec<u16> = "explore\0".encode_utf16().collect();
+        let target: Vec<u16> = target_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `operation` and `target` are NUL-terminated UTF-16 slices live for the call.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!(
+                "failed to open folder in Explorer (code {})",
+                rc as isize
+            ));
+        }
         Ok(())
     }
     #[cfg(not(windows))]
@@ -80,7 +168,8 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
 /// Opens a completed downloaded file with its associated default Windows application using
 /// direct Win32 `ShellExecuteW` (never spawning `cmd.exe`, eliminating shell metacharacter risks).
 pub fn open_downloaded_file(path: &Path) -> Result<(), String> {
-    if !path.exists() {
+    reject_unc_path(path)?;
+    if !path.is_file() {
         return Err(format!("file does not exist: {}", path.display()));
     }
     #[cfg(windows)]

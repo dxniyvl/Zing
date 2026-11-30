@@ -653,6 +653,22 @@ async fn run_download_supervisor_impl(
         }
     }
 
+    // Strip sensitive origin headers if probing redirected cross-origin or downgraded HTTPS -> HTTP
+    // so `Authorization`/`Cookie`/API keys are never forwarded to third-party CDNs or cleartext HTTP.
+    let origin_changed = match (Url::parse(&rec.summary.url), Url::parse(&probe.final_url)) {
+        (Ok(a), Ok(b)) => {
+            !a.scheme().eq_ignore_ascii_case(b.scheme())
+                || a.host_str().map(|h| h.to_ascii_lowercase())
+                    != b.host_str().map(|h| h.to_ascii_lowercase())
+                || a.port_or_known_default() != b.port_or_known_default()
+        }
+        _ => false,
+    };
+    if origin_changed {
+        rec.headers
+            .retain(|k, _| !zing_ipc::is_sensitive_header_name(k));
+    }
+
     // Populate probed metadata on fresh start (while respecting explicit filename/category overrides)
     rec.summary.url = redact_url_userinfo(&probe.final_url);
     rec.summary.total_bytes = probe.total_bytes;
@@ -948,7 +964,7 @@ async fn run_download_supervisor_impl(
             }
         };
 
-        let parsed_url = match Url::parse(&rec.summary.url) {
+        let mut parsed_url = match Url::parse(&rec.summary.url) {
             Ok(u) => u,
             Err(e) => {
                 drop(file);
@@ -965,6 +981,9 @@ async fn run_download_supervisor_impl(
         };
 
         let is_ftp = matches!(parsed_url.scheme(), "ftp" | "ftps");
+        if is_ftp {
+            crate::net::auth::apply_basic_auth_header_to_ftp_url(&mut parsed_url, &rec.headers);
+        }
         let download_result = if is_ftp {
             let mut current_offset = if effective_resume {
                 if rec.summary.downloaded_bytes > 0 {
@@ -1169,15 +1188,21 @@ async fn run_download_supervisor_impl(
             }
         };
 
-        // Explicitly close our `Arc<File>` handle before atomic rename on Windows.
+        // Explicitly close our `Arc<File>` handle before atomic rename or cleanup on Windows.
         drop(file);
 
         match download_result {
             Ok(()) => {}
             Err(CoreError::Cancelled) => {
+                if !rec.summary.resumable {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                }
                 return transition_paused(rec, &db, &telemetry, &events_tx).await;
             }
             Err(err) => {
+                if !rec.summary.resumable {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                }
                 return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
             }
         }
@@ -1410,11 +1435,12 @@ fn build_prefix_resume_spans(
 struct WorkerSlotGuard {
     active_workers: Arc<AtomicU32>,
     worker_done: Arc<Notify>,
+    already_decremented: bool,
 }
 
 impl Drop for WorkerSlotGuard {
     fn drop(&mut self) {
-        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if !self.already_decremented && self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.worker_done.notify_waiters();
         }
     }
@@ -1480,6 +1506,7 @@ async fn run_segmented_transfer(
         let guard = WorkerSlotGuard {
             active_workers: active_workers.clone(),
             worker_done: worker_done.clone(),
+            already_decremented: false,
         };
 
         let shared = shared_worker.clone();
@@ -1489,7 +1516,7 @@ async fn run_segmented_transfer(
         let active_cnt = active_workers.clone();
 
         tracker.spawn(async move {
-            let _slot_guard = guard;
+            let mut slot_guard = guard;
             let mut current_seg = initial_seg;
             // Hoist 256 KiB write slab across stolen segments so work-stealing never reallocates.
             let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
@@ -1498,7 +1525,15 @@ async fn run_segmented_transfer(
                     Some(s) => s,
                     None => {
                         let desired = max_conns.load(Ordering::Relaxed).clamp(1, 32);
-                        if active_cnt.load(Ordering::Acquire) > desired {
+                        // Atomically claim a connection-reduction exit slot so two finishing
+                        // workers can never both observe `active > desired` and both exit.
+                        if active_cnt
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                if cur > desired { Some(cur - 1) } else { None }
+                            })
+                            .is_ok()
+                        {
+                            slot_guard.already_decremented = true;
                             break;
                         }
                         match shared.pool.acquire_next_segment() {
@@ -1788,8 +1823,8 @@ async fn run_segment_worker(
 
             match next_item {
                 Some(Ok(chunk)) => {
-                    attempt = 0; // Reset retry budget after forward progress
                     if !chunk.is_empty() {
+                        attempt = 0; // Reset retry budget only after actual forward progress
                         limiter
                             .acquire(chunk.len(), cancel)
                             .await
@@ -1803,18 +1838,15 @@ async fn run_segment_worker(
                             last_speed_tick = Instant::now();
                         }
 
-                        // Stop reading early ONLY if work-stealing shrunk our upper bound below `req_end`.
-                        // Otherwise let `stream.next()` observe `None` (EOF) so hyper returns the warm
-                        // HTTP/1.1 keep-alive TCP socket to the connection pool for reuse.
-                        let was_stolen = seg.current_end() < req_end;
+                        // Stop immediately if our segment has no remaining budget (whether stolen
+                        // by work-stealing or because a server ignored the Range end and streamed
+                        // past `req_end`). Compliant servers yield `None` EOF right after the final
+                        // range byte without hitting this branch, preserving HTTP/1.1 keep-alive.
                         let remaining_allowed = seg
                             .current_end()
                             .saturating_sub(seg.current_committed() + slab.len() as u64);
                         if remaining_allowed == 0 {
-                            if was_stolen {
-                                break;
-                            }
-                            continue;
+                            break;
                         }
                         let take = (chunk.len() as u64).min(remaining_allowed) as usize;
                         // Fill slab strictly up to `WRITE_SLAB_BYTES` so Vec capacity never doubles to 512 KiB.
@@ -1829,14 +1861,14 @@ async fn run_segment_worker(
                                 flush_slab_async(file, seg, slab)
                                     .await
                                     .map_err(WorkerErr::Core)?;
-                                if was_stolen && seg.is_complete() {
+                                if seg.current_end() < req_end && seg.is_complete() {
                                     stolen_done = true;
                                     break;
                                 }
                             }
                         }
 
-                        if stolen_done || (was_stolen && (take as u64) >= remaining_allowed) {
+                        if stolen_done || (seg.current_end() < req_end && (take as u64) >= remaining_allowed) {
                             break;
                         }
                     }
@@ -2003,6 +2035,7 @@ async fn run_single_stream_transfer(
             break Err(err);
         }
 
+        let expected_total = rec.summary.total_bytes.or_else(|| resp.content_length());
         let mut offset = 0u64;
         telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
         let mut slab = Vec::with_capacity(WRITE_SLAB_BYTES);
@@ -2061,6 +2094,18 @@ async fn run_single_stream_transfer(
             offset += written;
             telemetry.downloaded_bytes.store(offset, Ordering::Relaxed);
         }
+        if let Some(expected) = expected_total
+            && offset < expected
+        {
+            if attempt < cfg.max_retries {
+                attempt += 1;
+                sleep_backoff(attempt, cfg.retry_base_delay_ms, cancel).await?;
+                continue;
+            }
+            break Err(CoreError::Network(format!(
+                "truncated single-stream transfer: received {offset} of {expected} bytes"
+            )));
+        }
         let f_len = file.clone();
         tokio::task::spawn_blocking(move || f_len.set_len(offset))
             .await
@@ -2079,7 +2124,11 @@ async fn sleep_backoff(
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
     let shift = attempt.min(6);
-    let delay = Duration::from_millis((base_delay_ms * (1u64 << shift)).min(5000));
+    let base = (base_delay_ms.saturating_mul(1u64 << shift)).min(5000);
+    // Add deterministic-free ±20% jitter so concurrent workers do not retry in lockstep.
+    let jitter_pct = u64::from(Uuid::now_v7().as_bytes()[15] % 41); // 0..=40 -> 80%..=120%
+    let jittered = (base.saturating_mul(80 + jitter_pct) / 100).min(5000);
+    let delay = Duration::from_millis(jittered);
     tokio::select! {
         _ = cancel.cancelled() => Err(CoreError::Cancelled),
         _ = tokio::time::sleep(delay) => Ok(()),

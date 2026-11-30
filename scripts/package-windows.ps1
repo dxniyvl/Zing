@@ -27,6 +27,22 @@ $DistDir = Join-Path $Root "dist"
 
 Write-Host "==> Packaging Zing v$Version for Windows (x64)" -ForegroundColor Cyan
 
+# Cross-manifest version parity guard: ensure every Cargo, Tauri, and package.json matches $Version
+$CargoTomlText = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+if ($CargoTomlText -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($Version))`"") {
+    throw "Version mismatch: Cargo.toml workspace.package.version does not match package.json ($Version)"
+}
+$TauriConf = Get-Content (Join-Path $Root "apps\desktop\src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
+if ($TauriConf.version -ne $Version) {
+    throw "Version mismatch: tauri.conf.json ($($TauriConf.version)) != package.json ($Version)"
+}
+foreach ($pkgRel in @("apps\desktop\package.json", "apps\extension\package.json", "packages\protocol\package.json")) {
+    $subPkg = Get-Content (Join-Path $Root $pkgRel) -Raw | ConvertFrom-Json
+    if ($subPkg.version -ne $Version) {
+        throw "Version mismatch: $pkgRel ($($subPkg.version)) != root package.json ($Version)"
+    }
+}
+
 if (-not $SkipFrontendBuild) {
     Write-Host "==> Building TypeScript desktop UI & browser extensions..." -ForegroundColor Cyan
     Push-Location $Root
@@ -119,7 +135,27 @@ $FirefoxXpiStage = Join-Path $StageExt "zing-extension-firefox.xpi"
 $SignedFirefoxXpi = Join-Path $Root "apps\extension\signed\zing-extension-firefox.xpi"
 New-ForwardSlashZip -SourceDir (Join-Path $StageExt "chrome") -DestinationPath $ChromeZipStage
 if (Test-Path $SignedFirefoxXpi) {
-    Write-Host "    Using Mozilla-signed Firefox XPI: $SignedFirefoxXpi" -ForegroundColor Green
+    # Validate embedded manifest.json version inside signed XPI so a stale v1.0.0 XPI can never ship in v1.0.1+.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $xpiZip = [System.IO.Compression.ZipFile]::OpenRead($SignedFirefoxXpi)
+    try {
+        $manifestEntry = $xpiZip.GetEntry("manifest.json")
+        if (-not $manifestEntry) {
+            throw "Signed Firefox XPI '$SignedFirefoxXpi' is missing manifest.json"
+        }
+        $reader = New-Object System.IO.StreamReader($manifestEntry.Open())
+        try {
+            $xpiManifest = $reader.ReadToEnd() | ConvertFrom-Json
+        } finally {
+            $reader.Dispose()
+        }
+        if ($xpiManifest.version -ne $Version) {
+            throw "Stale signed Firefox XPI: '$SignedFirefoxXpi' has manifest version '$($xpiManifest.version)' != '$Version'. Re-sign on AMO before packaging."
+        }
+    } finally {
+        $xpiZip.Dispose()
+    }
+    Write-Host "    Using Mozilla-signed Firefox XPI (v$Version verified): $SignedFirefoxXpi" -ForegroundColor Green
     Copy-Item $SignedFirefoxXpi $FirefoxXpiStage -Force
 } else {
     New-ForwardSlashZip -SourceDir (Join-Path $StageExt "firefox") -DestinationPath $FirefoxXpiStage
@@ -157,6 +193,18 @@ Write-Host "    Portable archive ready: $PortableZip" -ForegroundColor Green
 
 # Build NSIS (.exe) + WiX (.msi) installers via Tauri v2 CLI
 if (-not $PortableOnly) {
+    # Guard against Tauri WiX auto-harvesting stray DLLs (e.g., legacy WinUI `zing_bridge.dll`) from target\release.
+    $StaleWinUiDll = Join-Path $ReleaseDir "zing_bridge.dll"
+    if (Test-Path $StaleWinUiDll) {
+        Write-Host "    Removing stale legacy DLL before bundling: $StaleWinUiDll" -ForegroundColor Yellow
+        Remove-Item $StaleWinUiDll -Force
+    }
+    $UnexpectedDlls = Get-ChildItem -Path $ReleaseDir -Filter "*.dll" -File -ErrorAction SilentlyContinue
+    if ($UnexpectedDlls) {
+        $names = ($UnexpectedDlls | ForEach-Object { $_.Name }) -join ", "
+        throw "Unexpected DLL(s) found in target\release ($names); remove them before building WiX MSI."
+    }
+
     Write-Host "==> Building NSIS (.exe) and WiX (.msi) installers via Tauri v2..." -ForegroundColor Cyan
     Push-Location (Join-Path $Root "apps\desktop")
     try {
@@ -166,6 +214,25 @@ if (-not $PortableOnly) {
         Pop-Location
     }
     Write-Host "    Installers generated under target\release\bundle\nsis and target\release\bundle\msi" -ForegroundColor Green
+
+    # Stage installers matching $Version into dist\ alongside Portable ZIP and extension archives
+    $NsisExe = Get-ChildItem -Path (Join-Path $ReleaseDir "bundle\nsis") -Filter "*$Version*.exe" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $WixMsi = Get-ChildItem -Path (Join-Path $ReleaseDir "bundle\msi") -Filter "*$Version*.msi" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $NsisExe) { throw "Expected NSIS installer for v$Version not found under target\release\bundle\nsis" }
+    if (-not $WixMsi) { throw "Expected WiX MSI installer for v$Version not found under target\release\bundle\msi" }
+    Copy-Item $NsisExe.FullName (Join-Path $DistDir $NsisExe.Name) -Force
+    Copy-Item $WixMsi.FullName (Join-Path $DistDir $WixMsi.Name) -Force
+}
+
+# Generate SHA256SUMS.txt covering all staged release artifacts in dist\
+$ReleaseFiles = Get-ChildItem -Path $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+if ($ReleaseFiles) {
+    $ShaLines = foreach ($f in $ReleaseFiles) {
+        $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $($f.Name)"
+    }
+    Set-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value $ShaLines -Encoding Ascii
+    Write-Host "    SHA256SUMS.txt updated ($(@($ReleaseFiles).Count) artifacts)" -ForegroundColor Green
 }
 
 Write-Host "==> Packaging complete." -ForegroundColor Cyan

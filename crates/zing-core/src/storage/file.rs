@@ -216,14 +216,12 @@ fn finalize_part_file_windows(part_path: &Path, final_path: &Path) -> std::io::R
     match move_file_ex_with_retry(part_path, final_path) {
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error().map(|c| c as u32) == Some(ERROR_NOT_SAME_DEVICE) => {
-            // Cross-volume fallback: copy into a temporary sibling in the destination directory,
-            // flush to disk, atomically replace `final_path`, then remove `part_path`.
+            // Cross-volume fallback: copy into a short temporary sibling wrapped with extended-path
+            // prefix (so 215..239-char final paths never exceed MAX_PATH), flush, and replace.
             let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-            let base = final_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("download");
-            let temp_path = parent.join(format!("{base}.zingtmp.{}", uuid::Uuid::now_v7()));
+            let temp_path = to_windows_extended_path(
+                &parent.join(format!(".zingtmp.{}", uuid::Uuid::now_v7())),
+            );
 
             let copy_res = (|| -> std::io::Result<()> {
                 use std::io::Write;

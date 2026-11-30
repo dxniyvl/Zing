@@ -104,11 +104,16 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
     });
   };
 
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const save = async () => {
     setBusy(true);
+    setErrorMsg(null);
     try {
       await api.upsertQueue(draft);
       await onRefreshQueues();
+    } catch (err) {
+      setErrorMsg(String(err));
     } finally {
       setBusy(false);
     }
@@ -116,6 +121,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
 
   const toggleRun = async () => {
     setBusy(true);
+    setErrorMsg(null);
     try {
       if (draft.running) {
         await api.stopQueue(draft.id);
@@ -125,6 +131,8 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
       }
       await onRefreshQueues();
       setDraft((d) => ({ ...d, running: !d.running }));
+    } catch (err) {
+      setErrorMsg(String(err));
     } finally {
       setBusy(false);
     }
@@ -133,10 +141,13 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   const handleDelete = async () => {
     if (draft.id === "main" || draft.id === "sync") return;
     setBusy(true);
+    setErrorMsg(null);
     try {
       await api.deleteQueue(draft.id);
       await onRefreshQueues();
       if (queues[0]) selectQueue(queues[0]);
+    } catch (err) {
+      setErrorMsg(String(err));
     } finally {
       setBusy(false);
     }
@@ -372,6 +383,9 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                       ? { action: "hibernate" }
                       : val === "shutdown"
                       ? { action: "shutdown" }
+                      : val === "disable_network_adapter" &&
+                        draft.post_action.action === "disable_network_adapter"
+                      ? draft.post_action
                       : { action: "none" };
                   setDraft({ ...draft, post_action });
                 }}
@@ -382,7 +396,17 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                 <option value="sleep">{t("scheduler.actionSleep")}</option>
                 <option value="hibernate">{t("scheduler.actionHibernate")}</option>
                 <option value="shutdown">{t("scheduler.actionShutdown")}</option>
+                {draft.post_action.action === "disable_network_adapter" && (
+                  <option value="disable_network_adapter">
+                    Disable network adapter ({draft.post_action.adapter_name})
+                  </option>
+                )}
               </select>
+              {errorMsg && (
+                <p className="mt-2 rounded-lg border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-3 py-1.5 text-[11.5px] text-[var(--state-error)]">
+                  {errorMsg}
+                </p>
+              )}
             </div>
           </div>
         </div>

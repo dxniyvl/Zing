@@ -99,6 +99,46 @@ pub fn validate_zip_entry_path(name: &str) -> Result<PathBuf, CoreError> {
                 "ZIP entry path contains control character: '{name}'"
             )));
         }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return Err(CoreError::ZipPreview(format!(
+                "ZIP entry path contains forbidden trailing dot/space: '{name}'"
+            )));
+        }
+        let stem = segment
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(CoreError::ZipPreview(format!(
+                "ZIP entry path contains reserved Windows device name '{segment}': '{name}'"
+            )));
+        }
         rel.push(segment);
     }
 
@@ -123,7 +163,23 @@ pub fn resolve_confined_zip_path(root_dir: &Path, entry_name: &str) -> Result<Pa
         match comp {
             Component::Normal(seg) => {
                 current.push(seg);
-                if current.exists() {
+                // Use `symlink_metadata` so even dangling symlinks / NTFS junctions are caught.
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::ZipPreview(format!(
+                            "ZIP entry '{entry_name}' traverses symlink component"
+                        )));
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return Err(CoreError::ZipPreview(format!(
+                                "ZIP entry '{entry_name}' traverses NTFS reparse point"
+                            )));
+                        }
+                    }
                     let canonical_cur = std::fs::canonicalize(&current)?;
                     if !canonical_cur.starts_with(&canonical_root) {
                         return Err(CoreError::ZipPreview(format!(
@@ -402,6 +458,27 @@ pub async fn extract_zip_entry(
     if entry.is_dir {
         std::fs::create_dir_all(dest_path)?;
         return Ok(0);
+    }
+
+    // Zip-bomb safety caps: enforce hard per-entry max size (4 GiB) and suspicious expansion ratio
+    // (> 100:1 for entries larger than 10 MiB).
+    const MAX_ZIP_EXTRACT_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const RATIO_CHECK_MIN_BYTES: u64 = 10 * 1024 * 1024;
+    const MAX_DECOMPRESSION_RATIO: u64 = 100;
+    if entry.uncompressed_size > MAX_ZIP_EXTRACT_ENTRY_BYTES {
+        return Err(CoreError::ZipPreview(format!(
+            "ZIP entry '{}' exceeds maximum extractable size ({} bytes)",
+            entry.name, entry.uncompressed_size
+        )));
+    }
+    if entry.uncompressed_size > RATIO_CHECK_MIN_BYTES
+        && (entry.compressed_size == 0
+            || entry.uncompressed_size / entry.compressed_size > MAX_DECOMPRESSION_RATIO)
+    {
+        return Err(CoreError::ZipPreview(format!(
+            "ZIP entry '{}' rejected: suspicious decompression ratio ({} -> {} bytes)",
+            entry.name, entry.compressed_size, entry.uncompressed_size
+        )));
     }
 
     let url = Url::parse(raw_url)

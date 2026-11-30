@@ -37,6 +37,8 @@ use crate::storage::vault::CredentialVault;
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper bound for AES-128 encrypted or init segments buffered in memory.
 pub const MAX_BUFFERED_SEGMENT_BYTES: usize = 256 * 1024 * 1024;
+/// Tighter upper bound for `#EXT-X-MAP` / DASH init segments buffered in memory (16 MiB).
+pub const MAX_MEDIA_INIT_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper bound for AES-128 key responses (must be 16 bytes).
 pub const MAX_KEY_BYTES: usize = 64;
 /// Hard upper bound for a single unencrypted segment streamed to disk.
@@ -71,8 +73,8 @@ pub fn is_same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// Strips sensitive auth/cookie headers (`Authorization`, `Cookie`, `Proxy-Authorization`)
-/// whenever `target_url` has a different origin from `origin_url`.
+/// Strips all sensitive auth/cookie/API-key headers whenever `target_url` has a different origin
+/// from `origin_url`.
 pub fn scoped_headers_for_url(
     origin_url: &Url,
     target_url: &Url,
@@ -83,14 +85,43 @@ pub fn scoped_headers_for_url(
     }
     headers
         .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.to_ascii_lowercase().as_str(),
-                "authorization" | "cookie" | "proxy-authorization"
-            )
-        })
+        .filter(|(k, _)| !zing_ipc::is_sensitive_header_name(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+/// Blocks SSRF from public HLS/DASH manifests into loopback, private, link-local, metadata, or
+/// CGNAT endpoints (including DNS-resolved targets), while still allowing local loopback manifests.
+async fn validate_media_target_ssrf(
+    manifest_origin: &Url,
+    target_url: &Url,
+) -> Result<(), CoreError> {
+    let origin_is_local = manifest_origin
+        .host_str()
+        .is_some_and(crate::grabber::is_private_or_loopback_host);
+    if origin_is_local {
+        return Ok(());
+    }
+    let Some(host) = target_url.host_str() else {
+        return Err(CoreError::InvalidUrl("media URL missing host".to_string()));
+    };
+    if crate::grabber::is_private_or_loopback_host(host) {
+        return Err(CoreError::InvalidUrl(format!(
+            "SSRF guard blocked private/loopback media target host '{host}'"
+        )));
+    }
+    if host.parse::<std::net::IpAddr>().is_err()
+        && let Ok(addrs) = tokio::net::lookup_host((host, 0)).await
+    {
+        for addr in addrs {
+            if crate::grabber::is_disallowed_ssrf_ip(addr.ip()) {
+                return Err(CoreError::InvalidUrl(format!(
+                    "SSRF guard blocked media target '{host}' resolving to private/loopback IP"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Drops host-only (empty-domain) cookies when crossing origins so they cannot leak to third-party hosts.
@@ -177,8 +208,14 @@ pub async fn fetch_text_with_limit_cancellable(
         return Err(CoreError::Cancelled);
     }
     let parsed_url = parse_http_url(url)?;
+    validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
     let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
     let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+    let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
+        Some(vault)
+    } else {
+        None
+    };
     let req_headers = apply_request_headers(
         reqwest::header::HeaderMap::new(),
         &scoped_hdrs,
@@ -196,7 +233,7 @@ pub async fn fetch_text_with_limit_cancellable(
                     &parsed_url,
                     req_headers,
                     proxy,
-                    Some(vault),
+                    scoped_vault,
                 ) => r?,
             }
         }
@@ -207,7 +244,7 @@ pub async fn fetch_text_with_limit_cancellable(
                 &parsed_url,
                 req_headers,
                 proxy,
-                Some(vault),
+                scoped_vault,
             )
             .await?
         }
@@ -280,8 +317,14 @@ async fn fetch_bytes_with_retry(
             return Err(CoreError::Cancelled);
         }
         let parsed_url = parse_http_url(url)?;
+        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
+            Some(vault)
+        } else {
+            None
+        };
         let mut req_headers = apply_request_headers(
             reqwest::header::HeaderMap::new(),
             &scoped_hdrs,
@@ -308,7 +351,7 @@ async fn fetch_bytes_with_retry(
                 &parsed_url,
                 req_headers,
                 proxy,
-                Some(vault),
+                scoped_vault,
             )
             .await?;
             let status = resp.status();
@@ -397,8 +440,14 @@ async fn fetch_to_file_with_retry(
             return Err(CoreError::Cancelled);
         }
         let parsed_url = parse_http_url(url)?;
+        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
+            Some(vault)
+        } else {
+            None
+        };
         let mut req_headers = apply_request_headers(
             reqwest::header::HeaderMap::new(),
             &scoped_hdrs,
@@ -425,7 +474,7 @@ async fn fetch_to_file_with_retry(
                 &parsed_url,
                 req_headers,
                 proxy,
-                Some(vault),
+                scoped_vault,
             )
             .await?;
             let status = resp.status();
@@ -1051,7 +1100,7 @@ async fn download_segment_list(
                 manifest_origin,
                 proxy,
                 init_key.1,
-                MAX_BUFFERED_SEGMENT_BYTES,
+                MAX_MEDIA_INIT_MAP_BYTES,
                 headers,
                 cookies,
                 vault,

@@ -9,7 +9,7 @@ use zing_ipc::{ClientKind, ErrorCode, PROTOCOL_VERSION, RpcError, default_pipe_n
 #[cfg(windows)]
 use zing_ipc::{IpcError, PipeClient};
 
-use crate::framing::{read_native_message, write_native_message};
+use crate::framing::{NativeFrameReader, write_native_message};
 
 /// Configuration for the Native Messaging Host stdio <-> Named Pipe relay loop.
 #[derive(Debug, Clone)]
@@ -66,12 +66,40 @@ fn spawn_desktop_background(desktop_exe: &PathBuf) -> std::io::Result<()> {
 
     std::process::Command::new(desktop_exe)
         .arg("--background")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
 }
 
+/// Strict RPC method allowlist permitted from browser extensions over Native Messaging.
+///
+/// Any other method (such as `settings.get`, `settings.update`, `zip.extract`, `queue.upsert`,
+/// `grabber.*`, `credential.*`, `tools.*`, or `system.shutdown`) is rejected immediately before
+/// touching the Named Pipe or cold-starting `zing-desktop.exe`.
+pub fn is_browser_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "system.ping"
+            | "system.focus_ui"
+            | "ext.get_status"
+            | "ext.get_refresh_watchers"
+            | "ext.intercept_download"
+            | "ext.report_media_stream"
+            | "media.probe_manifest"
+            | "media.probe_playlist"
+            | "download.add"
+            | "download.add_batch"
+            | "download.refresh_address"
+    )
+}
+
 /// Normalizes an incoming browser Native Messaging JSON object into `(id, client, method, params)`.
+///
+/// Always pins `client` to `default_client` (never trusting caller-supplied `client`) and enforces
+/// [`is_browser_method_allowed`].
 fn parse_browser_request(
     msg: &Value,
     default_client: ClientKind,
@@ -98,18 +126,23 @@ fn parse_browser_request(
         ));
     };
 
-    let client = msg
-        .get("client")
-        .cloned()
-        .and_then(|v| serde_json::from_value::<ClientKind>(v).ok())
-        .unwrap_or(default_client);
+    if !is_browser_method_allowed(method) {
+        return Err((
+            id,
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("method '{method}' is not permitted over Native Messaging"),
+                false,
+            ),
+        ));
+    }
 
     let params = msg
         .get("params")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
 
-    Ok((id, client, method.to_string(), params))
+    Ok((id, default_client, method.to_string(), params))
 }
 
 fn ok_envelope(id: String, result: Value) -> Value {
@@ -157,7 +190,7 @@ const MAX_IN_FLIGHT_RPCS: usize = 16;
 /// Dispatches up to `MAX_IN_FLIGHT_RPCS` Named Pipe calls concurrently so slow media probes
 /// (e.g. `yt-dlp` on YouTube) never head-of-line block concurrent `ext.intercept_download` calls.
 pub async fn run_relay<R, W>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     cfg: RelayConfig,
 ) -> Result<(), anyhow::Error>
@@ -165,14 +198,15 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut frame_reader = NativeFrameReader::new(reader);
     let last_cold_start = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
     let mut in_flight: tokio::task::JoinSet<Value> = tokio::task::JoinSet::new();
-    let mut stdin_eof = false;
+    let stdin_eof = false;
 
     while !stdin_eof || !in_flight.is_empty() {
         if !stdin_eof && in_flight.len() < MAX_IN_FLIGHT_RPCS {
             tokio::select! {
-                msg_res = read_native_message(&mut reader) => {
+                msg_res = frame_reader.read_next() => {
                     match msg_res? {
                         Some(raw_msg) => {
                             let (req_id, client_kind, method, params) =
@@ -202,19 +236,22 @@ where
                             });
                         }
                         None => {
-                            stdin_eof = true;
+                            // Browser closed stdin — it can no longer read any responses, so abort
+                            // any stuck in-flight pipe tasks immediately instead of stranding zing-nmh.
+                            in_flight.abort_all();
+                            break;
                         }
                     }
                 }
                 Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
                     if let Ok(response) = done {
-                        write_native_message(&mut writer, &response).await?;
+                        write_response_or_oversized_err(&mut writer, &response).await?;
                     }
                 }
             }
         } else if let Some(done) = in_flight.join_next().await {
             if let Ok(response) = done {
-                write_native_message(&mut writer, &response).await?;
+                write_response_or_oversized_err(&mut writer, &response).await?;
             }
         }
     }
@@ -243,14 +280,30 @@ async fn dispatch_relay_rpc(
             None
         };
 
-        let first = client
-            .call_with_timeout(
+        const RPC_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+        let first = match tokio::time::timeout(
+            RPC_TOTAL_TIMEOUT,
+            client.call_with_timeout(
                 client_kind,
                 method.clone(),
                 params,
                 Duration::from_millis(300),
-            )
-            .await;
+            ),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return err_envelope(
+                    req_id,
+                    RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("Native Messaging RPC '{method}' timed out"),
+                        true,
+                    ),
+                );
+            }
+        };
 
         match first {
             Ok(val) => {
@@ -266,20 +319,27 @@ async fn dispatch_relay_rpc(
                 err_envelope(req_id, rpc_err)
             }
             Err(IpcError::Io(io_err)) if io_err.raw_os_error() == Some(2) && may_cold_start => {
-                let should_spawn = last_cold_start
+                // Distinguish:
+                // - `should_spawn`: cooldown elapsed -> spawn desktop & wait `cold_start_timeout`
+                // - `boot_in_progress`: another concurrent request just spawned desktop -> don't
+                //   spawn a duplicate, still wait `cold_start_timeout` for the pipe to come up.
+                let (should_spawn, boot_in_progress) = last_cold_start
                     .lock()
-                    .map(|mut g| {
-                        let ready = g
-                            .map(|t| t.elapsed() >= COLD_START_COOLDOWN)
-                            .unwrap_or(true);
-                        if ready {
+                    .map(|mut g| match *g {
+                        None => {
                             *g = Some(Instant::now());
+                            (true, false)
                         }
-                        ready
+                        Some(t) if t.elapsed() >= COLD_START_COOLDOWN => {
+                            *g = Some(Instant::now());
+                            (true, false)
+                        }
+                        Some(t) if t.elapsed() < cold_start_timeout => (false, true),
+                        Some(_) => (false, false),
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
 
-                if !should_spawn {
+                if !should_spawn && !boot_in_progress {
                     return err_envelope(
                         req_id,
                         RpcError::new(
@@ -290,31 +350,43 @@ async fn dispatch_relay_rpc(
                     );
                 }
 
-                if let Some(ref exe) = desktop_exe_path {
+                if should_spawn
+                    && let Some(ref exe) = desktop_exe_path
+                {
                     let _ = spawn_desktop_background(exe);
                 }
-                match client
-                    .call_with_timeout(
+                let retry_res = tokio::time::timeout(
+                    RPC_TOTAL_TIMEOUT,
+                    client.call_with_timeout(
                         client_kind,
                         method,
                         retry_params.unwrap_or(Value::Null),
                         cold_start_timeout,
-                    )
-                    .await
-                {
-                    Ok(val) => {
+                    ),
+                )
+                .await;
+                match retry_res {
+                    Err(_) => err_envelope(
+                        req_id,
+                        RpcError::new(
+                            ErrorCode::InternalError,
+                            "Zing desktop app RPC timed out after cold-start",
+                            true,
+                        ),
+                    ),
+                    Ok(Ok(val)) => {
                         if let Ok(mut g) = last_cold_start.lock() {
                             *g = None;
                         }
                         ok_envelope(req_id, val)
                     }
-                    Err(IpcError::Rpc(rpc_err)) => {
+                    Ok(Err(IpcError::Rpc(rpc_err))) => {
                         if let Ok(mut g) = last_cold_start.lock() {
                             *g = None;
                         }
                         err_envelope(req_id, rpc_err)
                     }
-                    Err(e) => err_envelope(
+                    Ok(Err(e)) => err_envelope(
                         req_id,
                         RpcError::new(
                             ErrorCode::InternalError,
@@ -374,7 +446,38 @@ pub fn run_stdio_host() -> anyhow::Result<()> {
         ..RelayConfig::default()
     };
 
-    rt.block_on(run_relay(tokio::io::stdin(), tokio::io::stdout(), cfg))
+    let res = rt.block_on(run_relay(tokio::io::stdin(), tokio::io::stdout(), cfg));
+    // Avoid blocking indefinitely in `Runtime::drop` on `tokio::io::stdin()`'s blocking ReadFile.
+    rt.shutdown_background();
+    res
+}
+
+async fn write_response_or_oversized_err<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &Value,
+) -> Result<(), crate::framing::NativeFramingError> {
+    match write_native_message(writer, response).await {
+        Ok(()) => Ok(()),
+        Err(crate::framing::NativeFramingError::MessageTooLarge { len, limit }) => {
+            let req_id = response
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let compact = err_envelope(
+                req_id,
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "native messaging response exceeded browser 1 MiB limit ({len} > {limit} bytes)"
+                    ),
+                    false,
+                ),
+            );
+            write_native_message(writer, &compact).await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

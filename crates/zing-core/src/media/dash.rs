@@ -392,10 +392,19 @@ fn finalize_representation(
         "audio".to_string()
     };
 
-    let (init_url, segments) = if expand_segments {
+    const MAX_GLOBAL_MPD_SEGMENTS: usize = 200_000;
+    let allocated_segments: usize = video_variants
+        .iter()
+        .map(|(_, r)| r.segments.len())
+        .chain(audio_tracks.iter().map(|(_, r)| r.segments.len()))
+        .chain(subtitle_tracks.iter().map(|(_, r)| r.segments.len()))
+        .sum();
+    let remaining_budget = MAX_GLOBAL_MPD_SEGMENTS.saturating_sub(allocated_segments);
+
+    let (init_url, segments) = if expand_segments && remaining_budget > 0 {
         let merged_tmpl =
             merge_segment_template(rep.seg_template.as_ref(), adapt.seg_template.as_ref());
-        resolve_rep_segments(
+        let (init, mut segs) = resolve_rep_segments(
             &rep_url_base,
             &rep.id,
             rep.bandwidth,
@@ -403,7 +412,11 @@ fn finalize_representation(
             merged_tmpl.as_ref(),
             rep.seg_list.as_ref().or(adapt.seg_list.as_ref()),
             rep.base_url.as_deref(),
-        )?
+        )?;
+        if segs.len() > remaining_budget {
+            segs.truncate(remaining_budget);
+        }
+        (init, segs)
     } else {
         (None, Vec::new())
     };
@@ -874,8 +887,8 @@ fn resolve_rep_segments(
                     1
                 };
                 for idx in 0..count {
-                    let num = start_number + idx;
-                    let time = idx * seg_dur;
+                    let num = start_number.saturating_add(idx);
+                    let time = idx.saturating_mul(seg_dur);
                     let rel = expand_template(media_pat, rep_id, num, time, bandwidth);
                     segments.push(DashSegmentSpec {
                         url: resolve_url_str(base, &rel)?,

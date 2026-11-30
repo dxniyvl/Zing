@@ -150,12 +150,25 @@ struct SpeedTracker {
     last_emitted_conn: u32,
 }
 
-/// Coalesces atomic byte counters from all active workers at 30–60 Hz (or parks at 0 Hz when idle)
-/// and publishes `ProgressTick` snapshots over a `watch` channel (latest-wins backpressure).
+#[inline]
+fn effective_sample_interval_ms(mode: TelemetryMode) -> Option<u64> {
+    match mode {
+        TelemetryMode::Interactive60Hz => Some(60),
+        TelemetryMode::Balanced30Hz => Some(100),
+        TelemetryMode::Background15Hz => Some(125),
+        TelemetryMode::Basket4Hz => Some(250),
+        TelemetryMode::Idle0Hz => None,
+    }
+}
+
+/// Coalesces atomic byte counters from all active workers at 10–16.7 Hz (or parks at 0 Hz when idle)
+/// and publishes `ProgressTick` snapshots over a `watch` channel for on-demand `poll_telemetry` reads.
 #[derive(Debug)]
 pub struct TelemetryController {
     mode: Mutex<TelemetryMode>,
     inspected_id: Mutex<Option<Uuid>>,
+    active_map: Arc<Mutex<HashMap<Uuid, Arc<ActiveTelemetry>>>>,
+    queued_count: Arc<AtomicU32>,
     /// Wakes the telemetry loop ONLY when parked at 0 Hz idle (never breaks active cadence!).
     activity_wake: Arc<Notify>,
     /// Wakes the telemetry loop immediately when UI changes `TelemetryMode` or `inspected_id`.
@@ -173,6 +186,8 @@ impl TelemetryController {
         let controller = Arc::new(Self {
             mode: Mutex::new(TelemetryMode::Balanced30Hz),
             inspected_id: Mutex::new(None),
+            active_map: active_map.clone(),
+            queued_count: queued_count.clone(),
             activity_wake: Arc::new(Notify::new()),
             mode_wake: Arc::new(Notify::new()),
             tick_tx,
@@ -221,6 +236,188 @@ impl TelemetryController {
     pub fn subscribe(&self) -> watch::Receiver<Option<ProgressTick>> {
         self.tick_tx.subscribe()
     }
+
+    /// Returns the latest coalesced `ProgressTick` snapshot for pull-based UI polling (`poll_telemetry`).
+    /// Guarantees `active_count == 0` when no transfers are active (never replaying stale speeds)
+    /// and strips `items` / `inspected_segments` when `include_items == false` (Drop Basket).
+    pub fn latest_snapshot(
+        &self,
+        inspected_override: Option<Uuid>,
+        include_items: bool,
+    ) -> ProgressTick {
+        if include_items
+            && let Ok(mut g) = self.inspected_id.lock()
+            && *g != inspected_override
+        {
+            *g = inspected_override;
+            self.mode_wake.notify_one();
+        }
+
+        let active_entries: Vec<Arc<ActiveTelemetry>> = self
+            .active_map
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        let queued = self.queued_count.load(Ordering::Relaxed);
+
+        if active_entries.is_empty() {
+            return ProgressTick {
+                tick_ms: Utc::now().timestamp_millis(),
+                global_bps: 0,
+                active_count: 0,
+                queued_count: queued,
+                overall_ratio: Some(0.0),
+                items: Vec::new(),
+                inspected_segments: None,
+            };
+        }
+
+        let target_inspected = if include_items {
+            inspected_override.or_else(|| self.inspected_id.lock().ok().and_then(|g| *g))
+        } else {
+            None
+        };
+
+        if let Some(mut tick) = self.tick_tx.borrow().clone()
+            && tick.active_count > 0
+        {
+            tick.queued_count = queued;
+            if !include_items {
+                if tick.overall_ratio.is_none() && !tick.items.is_empty() {
+                    let mut dl_sum = 0u64;
+                    let mut tot_sum = 0u64;
+                    for item in &tick.items {
+                        if let Some(tot) = item.total_bytes
+                            && tot > 0
+                        {
+                            dl_sum = dl_sum.saturating_add(item.dl_bytes.min(tot));
+                            tot_sum = tot_sum.saturating_add(tot);
+                        }
+                    }
+                    if tot_sum > 0 {
+                        tick.overall_ratio =
+                            Some((dl_sum as f32 / tot_sum as f32).clamp(0.0, 1.0));
+                    }
+                }
+                tick.items.clear();
+                tick.inspected_segments = None;
+                return tick;
+            }
+
+            if let Some(req_id) = target_inspected {
+                let needs_seg = tick
+                    .inspected_segments
+                    .as_ref()
+                    .is_none_or(|s| s.id != req_id);
+                if needs_seg {
+                    tick.inspected_segments = active_entries
+                        .iter()
+                        .find(|e| e.id == req_id)
+                        .and_then(|e| e.segment_pool.lock().ok().and_then(|g| g.clone()))
+                        .map(|pool| InspectedSegments {
+                            id: req_id,
+                            spans: pool
+                                .snapshot_spans()
+                                .into_iter()
+                                .map(|s| {
+                                    [
+                                        s.start_byte,
+                                        s.end_byte,
+                                        s.downloaded_bytes,
+                                        u64::from(s.active),
+                                    ]
+                                })
+                                .collect(),
+                        });
+                }
+            } else {
+                tick.inspected_segments = None;
+            }
+            return tick;
+        }
+
+        // Synthesize an immediate snapshot directly from atomics before the first loop tick fires.
+        let mut deltas = if include_items {
+            Vec::with_capacity(active_entries.len())
+        } else {
+            Vec::new()
+        };
+        let mut global_bps = 0u64;
+        let mut dl_sum = 0u64;
+        let mut tot_sum = 0u64;
+        let mut inspected_segments = None;
+
+        for entry in &active_entries {
+            let dl_bytes = if let Some(pool) = entry.segment_pool.lock().ok().and_then(|g| g.clone())
+            {
+                let sum = pool.total_downloaded_bytes();
+                if include_items && target_inspected == Some(entry.id) {
+                    inspected_segments = Some(InspectedSegments {
+                        id: entry.id,
+                        spans: pool
+                            .snapshot_spans()
+                            .into_iter()
+                            .map(|s| {
+                                [
+                                    s.start_byte,
+                                    s.end_byte,
+                                    s.downloaded_bytes,
+                                    u64::from(s.active),
+                                ]
+                            })
+                            .collect(),
+                    });
+                }
+                sum
+            } else {
+                entry.downloaded_bytes.load(Ordering::Relaxed)
+            };
+            let total_bytes = if entry.has_total.load(Ordering::Relaxed) {
+                Some(entry.total_bytes.load(Ordering::Relaxed))
+            } else {
+                None
+            };
+            if let Some(tot) = total_bytes
+                && tot > 0
+            {
+                dl_sum = dl_sum.saturating_add(dl_bytes.min(tot));
+                tot_sum = tot_sum.saturating_add(tot);
+            }
+            let bps = entry.speed_bps.load(Ordering::Relaxed);
+            global_bps = global_bps.saturating_add(bps);
+            if include_items {
+                deltas.push(ProgressDelta {
+                    id: entry.id,
+                    dl_bytes,
+                    total_bytes,
+                    bps,
+                    eta_s: entry.eta_seconds(),
+                    conn: entry.active_connections.load(Ordering::Relaxed),
+                    stage_pct: entry.stage_pct(),
+                });
+            }
+        }
+
+        let overall_ratio = if !include_items {
+            Some(if tot_sum > 0 {
+                (dl_sum as f32 / tot_sum as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            })
+        } else {
+            None
+        };
+
+        ProgressTick {
+            tick_ms: Utc::now().timestamp_millis(),
+            global_bps,
+            active_count: active_entries.len() as u32,
+            queued_count: queued,
+            overall_ratio,
+            items: deltas,
+            inspected_segments,
+        }
+    }
 }
 
 async fn run_telemetry_loop(
@@ -230,6 +427,7 @@ async fn run_telemetry_loop(
     shutdown: CancellationToken,
 ) {
     let mut trackers: HashMap<Uuid, SpeedTracker> = HashMap::new();
+    let mut had_active = false;
 
     loop {
         if shutdown.is_cancelled() {
@@ -237,14 +435,26 @@ async fn run_telemetry_loop(
         }
 
         let mode = ctrl.mode();
-        let interval_ms = mode.interval_ms();
+        let interval_ms = effective_sample_interval_ms(mode);
 
         let entries: Vec<Arc<ActiveTelemetry>> = active_map
             .lock()
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
 
-        if interval_ms.is_none() || entries.is_empty() {
+        if entries.is_empty() {
+            if had_active {
+                had_active = false;
+                let _ = ctrl.tick_tx.send(Some(ProgressTick {
+                    tick_ms: Utc::now().timestamp_millis(),
+                    global_bps: 0,
+                    active_count: 0,
+                    queued_count: queued_count.load(Ordering::Relaxed),
+                    overall_ratio: Some(0.0),
+                    items: Vec::new(),
+                    inspected_segments: None,
+                }));
+            }
             trackers.clear();
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -252,6 +462,17 @@ async fn run_telemetry_loop(
                 _ = ctrl.mode_wake.notified() => continue,
             }
         }
+
+        if interval_ms.is_none() {
+            trackers.clear();
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = ctrl.activity_wake.notified() => continue,
+                _ = ctrl.mode_wake.notified() => continue,
+            }
+        }
+
+        had_active = true;
 
         let include_segments = matches!(
             mode,

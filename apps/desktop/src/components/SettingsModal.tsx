@@ -35,7 +35,7 @@ import type {
 import { ACCENT_PRESETS, applyAccentToDocument, computeAccentTokens, normalizeHex } from "../lib/accent";
 import { formatBytes } from "../lib/format";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
-import { api, isTauriRuntime } from "../lib/ipc";
+import { api, isTauriRuntime, type AppUpdateInfo } from "../lib/ipc";
 import { useZingMotion } from "../lib/motion";
 import { getMissingTools, TOOL_META } from "./Overlays";
 
@@ -52,6 +52,7 @@ interface SettingsModalProps {
   onInstallTools?: (tools: MediaToolKind[]) => Promise<void>;
   onCancelToolsInstall?: () => Promise<void>;
   onRefreshToolsStatus?: (checkUpdates?: boolean) => Promise<void>;
+  onUpdateFound?: (info: AppUpdateInfo) => void;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRefreshCategories: () => Promise<void>;
@@ -68,6 +69,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onInstallTools,
   onCancelToolsInstall,
   onRefreshToolsStatus,
+  onUpdateFound,
   onClose,
   onUpdateSettings,
   onRefreshCategories,
@@ -75,9 +77,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { t } = useI18n();
   const { snappy, silk, exit, reduced } = useZingMotion(settings.reduced_motion);
   const [tab, setTab] = useState<SettingsTab>("appearance");
+  const initialSettingsRef = useRef<AppSettings>(structuredClone(settings));
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [hexInput, setHexInput] = useState(settings.accent_hex);
   const accentTimerRef = useRef<number | null>(null);
+  const savedRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [systemPing, setSystemPing] = useState<SystemPingResult | null>(null);
@@ -91,6 +95,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [checkingToolsUpdates, setCheckingToolsUpdates] = useState(false);
   const effectiveToolsStatus = externalToolsStatus ?? localToolsStatus;
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<{
+    kind: "uptodate" | "available" | "error";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -124,8 +133,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         window.clearTimeout(accentTimerRef.current);
         accentTimerRef.current = null;
       }
+      if (!savedRef.current) {
+        applyAccentToDocument(initialSettingsRef.current.accent_hex, effectiveTheme);
+      }
     };
-  }, [onRefreshToolsStatus]);
+  }, [onRefreshToolsStatus, effectiveTheme]);
 
   const handleInstallBrowsers = async () => {
     if (!isTauriRuntime()) return;
@@ -165,6 +177,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const applyImmediateAppearance = async (patch: Partial<AppSettings>) => {
     setDraft((d) => ({ ...d, ...patch }));
+    initialSettingsRef.current = { ...initialSettingsRef.current, ...patch };
     await onUpdateSettings(patch);
   };
 
@@ -173,15 +186,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const norm = normalizeHex(raw);
     if (norm) {
       setDraft((d) => ({ ...d, accent_hex: norm }));
-      // Live preview in CSS at 60fps; debounce SQLite persistence to avoid RPC storms while dragging.
+      // Live preview in CSS at 60fps; persisted on Save (and reverted on Cancel).
       applyAccentToDocument(norm, effectiveTheme);
-      if (accentTimerRef.current !== null) {
-        window.clearTimeout(accentTimerRef.current);
-      }
-      accentTimerRef.current = window.setTimeout(() => {
-        accentTimerRef.current = null;
-        onUpdateSettings({ accent_hex: norm }).catch(() => {});
-      }, 200);
     }
   };
 
@@ -214,7 +220,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSaving(true);
     setSaveError(null);
     try {
-      await onUpdateSettings(draft);
+      // Diff draft against the modal's initial snapshot so external edits to untouched keys
+      // are never clobbered on Save.
+      const patch: Partial<AppSettings> = {};
+      const baseline = initialSettingsRef.current;
+      for (const key of Object.keys(draft) as (keyof AppSettings)[]) {
+        if (JSON.stringify(draft[key]) !== JSON.stringify(baseline[key])) {
+          (patch as Record<string, unknown>)[key] = draft[key];
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        await onUpdateSettings(patch);
+      }
+      savedRef.current = true;
       onClose();
     } catch (err) {
       setSaveError(
@@ -1125,7 +1143,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.0.0"}
+                        v{systemPing?.version ?? "1.0.1"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1138,7 +1156,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.0.0"}
+                      v{systemPing?.version ?? "1.0.1"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">
@@ -1182,6 +1200,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.license")}</span>
                     <span className="font-telemetry text-[var(--text-primary)]">MIT</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <span className="text-[var(--text-secondary)]">{t("about.updates")}</span>
+                    <div className="flex items-center gap-2.5">
+                      {updateCheckStatus && (
+                        <span
+                          className={`text-[11px] ${
+                            updateCheckStatus.kind === "error"
+                              ? "max-w-[200px] truncate text-[var(--state-error)]"
+                              : updateCheckStatus.kind === "available"
+                              ? "font-medium text-[var(--accent)]"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                          title={updateCheckStatus.text}
+                        >
+                          {updateCheckStatus.text}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={updateChecking}
+                        onClick={async () => {
+                          if (!isTauriRuntime()) return;
+                          setUpdateChecking(true);
+                          setUpdateCheckStatus(null);
+                          try {
+                            const res = await api.checkAppUpdate(true);
+                            if (res.update) {
+                              setUpdateCheckStatus({
+                                kind: "available",
+                                text: t("about.updateAvailable", {
+                                  latest: res.update.latest_version,
+                                }),
+                              });
+                              onUpdateFound?.(res.update);
+                            } else {
+                              setUpdateCheckStatus({
+                                kind: "uptodate",
+                                text: t("about.upToDate"),
+                              });
+                            }
+                          } catch (err) {
+                            setUpdateCheckStatus({
+                              kind: "error",
+                              text: String(err),
+                            });
+                          } finally {
+                            setUpdateChecking(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${updateChecking ? "animate-spin" : ""}`}
+                        />
+                        <span>
+                          {updateChecking ? t("tools.checking") : t("about.checkForUpdates")}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 

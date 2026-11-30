@@ -53,19 +53,45 @@ export class ErrorBoundary extends React.Component<
     }
 
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--surface-base)] p-6 text-center text-[var(--text-primary)]">
+      <div className="relative flex h-screen w-screen flex-col items-center justify-center bg-[var(--surface-main)] p-6 text-center text-[var(--text-primary)]">
+        <div
+          data-tauri-drag-region
+          className="fixed inset-x-0 top-0 flex h-9 items-center justify-end px-2"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              import("@tauri-apps/api/window")
+                .then(({ getCurrentWindow }) => getCurrentWindow().close())
+                .catch(() => window.close());
+            }}
+            className="rounded px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--state-error)] hover:text-white"
+            title="Close"
+          >
+            ✕
+          </button>
+        </div>
         <div className="max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-6 shadow-xl">
           <h2 className="text-base font-semibold">Zing encountered an interface error</h2>
           <p className="mt-2 break-words font-mono text-xs text-[var(--text-secondary)]">
             {this.state.message}
           </p>
-          <button
-            type="button"
-            onClick={this.handleReload}
-            className="mt-4 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-contrast)] transition-opacity hover:opacity-90"
-          >
-            Reload Interface
-          </button>
+          <div className="mt-4 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: "" })}
+              className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+            >
+              Try Recovering
+            </button>
+            <button
+              type="button"
+              onClick={this.handleReload}
+              className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-contrast)] transition-opacity hover:opacity-90"
+            >
+              Reload Interface
+            </button>
+          </div>
         </div>
       </div>
     );

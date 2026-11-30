@@ -318,11 +318,15 @@ impl PowerActionExecutor for WindowsPowerExecutor {
                 }
                 Ok(())
             }
-            PostQueueAction::Shutdown => spawn_hidden("shutdown.exe", &["/s", "/t", "0", "/f"]),
-            PostQueueAction::Hibernate => spawn_hidden("shutdown.exe", &["/h"]),
+            PostQueueAction::Shutdown => {
+                spawn_hidden(&windows_system32_exe("shutdown.exe"), &["/s", "/t", "0", "/f"])
+            }
+            PostQueueAction::Hibernate => {
+                spawn_hidden(&windows_system32_exe("shutdown.exe"), &["/h"])
+            }
             PostQueueAction::Sleep => suspend_windows_sleep(),
             PostQueueAction::DisableNetworkAdapter { adapter_name } => spawn_hidden(
-                "netsh.exe",
+                &windows_system32_exe("netsh.exe"),
                 &[
                     "interface",
                     "set",
@@ -333,6 +337,14 @@ impl PowerActionExecutor for WindowsPowerExecutor {
             ),
         }
     }
+}
+
+fn windows_system32_exe(exe: &str) -> String {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    format!(r"{root}\System32\{exe}")
 }
 
 fn suspend_windows_sleep() -> Result<(), CoreError> {

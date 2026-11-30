@@ -18,7 +18,7 @@ use crate::scheduler::default_queues;
 use crate::storage::vault::{CredentialVault, dpapi_protect, dpapi_unprotect};
 
 const WRITE_QUEUE_CAPACITY: usize = 256;
-const READ_POOL_MAX_CONNS: usize = 4;
+const READ_POOL_MAX_CONNS: usize = 2;
 const SCHEMA_VERSION: i64 = 1;
 
 const SQL_SELECT_DOWNLOAD_BY_ID: &str = "
@@ -94,7 +94,7 @@ const SQL_FIND_RESUMABLE_BY_PART_PATH: &str = "
         conflict_policy, explicit_save_dir,
         headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json
     FROM downloads
-    WHERE part_path = ?1 AND id != ?2 AND state != 'completed'
+    WHERE part_path = ?1 AND id != ?2 AND state IN ('paused', 'error', 'queued')
     ORDER BY created_at_ms DESC
     LIMIT 1
 ";
@@ -178,9 +178,9 @@ impl ReadConnPool {
             "
             PRAGMA busy_timeout = 5000;
             PRAGMA query_only = ON;
-            PRAGMA cache_size = -2000;
+            PRAGMA cache_size = -512;
             PRAGMA temp_store = MEMORY;
-            PRAGMA mmap_size = 67108864;
+            PRAGMA mmap_size = 0;
             ",
         )?;
         Ok(conn)
@@ -191,6 +191,12 @@ impl ReadConnPool {
             && guard.len() < READ_POOL_MAX_CONNS
         {
             guard.push(conn);
+        }
+    }
+
+    fn clear_idle(&self) {
+        if let Ok(mut guard) = self.conns.lock() {
+            guard.clear();
         }
     }
 
@@ -378,10 +384,29 @@ impl DbActor {
             self.write_async(move |conn| f(conn)).await
         }
     }
+
+    pub(crate) async fn trim_idle_memory_async(&self) {
+        if let Some(ref pool) = self.read_pool {
+            pool.clear_idle();
+        }
+        let _ = self
+            .write_async(|conn| {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+                Ok(())
+            })
+            .await;
+    }
 }
 
 impl Drop for DbActor {
     fn drop(&mut self) {
+        // Close all pooled mmap'd read-only handles BEFORE stopping the writer thread so
+        // `PRAGMA wal_checkpoint(TRUNCATE)` can cleanly truncate and remove `-wal`/`-shm`.
+        if let Some(ref pool) = self.read_pool
+            && let Ok(mut conns) = pool.conns.lock()
+        {
+            conns.clear();
+        }
         if let Ok(mut guard) = self.write_tx.lock() {
             guard.take();
         }
@@ -403,15 +428,15 @@ fn init_write_connection(path: &Path) -> Result<Connection, CoreError> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
         PRAGMA journal_size_limit = 8388608;
         PRAGMA wal_autocheckpoint = 1000;
-        PRAGMA cache_size = -8000;
+        PRAGMA cache_size = -2000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA mmap_size = 67108864;
+        PRAGMA mmap_size = 8388608;
 
         CREATE TABLE IF NOT EXISTS downloads (
             id TEXT PRIMARY KEY,
@@ -619,6 +644,12 @@ impl StateDb {
         Ok(CredentialVault::from_actor(self.actor.clone()))
     }
 
+    /// Best-effort idle memory trim: drops pooled read connections, runs a passive WAL checkpoint,
+    /// and invokes `PRAGMA shrink_memory` on the writer connection without blocking readers.
+    pub async fn trim_idle_memory_async(&self) {
+        self.actor.trim_idle_memory_async().await;
+    }
+
     /// Inserts or updates the full download record.
     ///
     /// Headers and cookies are DPAPI-encrypted into `headers_blob` / `cookies_blob` (never stored
@@ -822,7 +853,7 @@ impl StateDb {
             .write_async(move |conn| {
                 let changed = if let Some(url) = safe_url {
                     conn.execute(
-                        "UPDATE downloads SET url = ?2, link_refresh_armed = ?3, error_json = NULL WHERE id = ?1",
+                        "UPDATE downloads SET url = CASE WHEN ephemeral_session != 0 THEN 'ephemeral://redacted' ELSE ?2 END, link_refresh_armed = ?3, error_json = NULL WHERE id = ?1",
                         params![id.to_string(), url, i32::from(link_refresh_armed)],
                     )?
                 } else {
@@ -1479,7 +1510,13 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
     let error_json = s
         .error
         .as_ref()
-        .map(serde_json::to_string)
+        .map(|err| {
+            if rec.ephemeral_session {
+                serde_json::to_string(&redact_error_for_ephemeral(err))
+            } else {
+                serde_json::to_string(err)
+            }
+        })
         .transpose()
         .map_err(|e| CoreError::Internal(e.to_string()))?;
 
@@ -1492,25 +1529,36 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
         let hb = if rec.headers.is_empty() {
             None
         } else {
-            let raw = serde_json::to_vec(&rec.headers)
+            let mut raw = serde_json::to_vec(&rec.headers)
                 .map_err(|e| CoreError::Internal(e.to_string()))?;
-            Some(dpapi_protect(&raw)?)
+            let enc = dpapi_protect(&raw);
+            zeroize::Zeroize::zeroize(&mut raw);
+            Some(enc?)
         };
         let cb = if rec.cookies.is_empty() {
             None
         } else {
-            let raw = serde_json::to_vec(&rec.cookies)
+            let mut raw = serde_json::to_vec(&rec.cookies)
                 .map_err(|e| CoreError::Internal(e.to_string()))?;
-            Some(dpapi_protect(&raw)?)
+            let enc = dpapi_protect(&raw);
+            zeroize::Zeroize::zeroize(&mut raw);
+            Some(enc?)
         };
         (hb, cb)
     };
-    let proxy_blob = match &rec.proxy {
-        Some(p) => {
-            let raw = serde_json::to_vec(p).map_err(|e| CoreError::Internal(e.to_string()))?;
-            Some(dpapi_protect(&raw)?)
+    let proxy_blob = if rec.ephemeral_session {
+        None
+    } else {
+        match &rec.proxy {
+            Some(p) => {
+                let mut raw =
+                    serde_json::to_vec(p).map_err(|e| CoreError::Internal(e.to_string()))?;
+                let enc = dpapi_protect(&raw);
+                zeroize::Zeroize::zeroize(&mut raw);
+                Some(enc?)
+            }
+            None => None,
         }
-        None => None,
     };
     let ftp_mode_str = ftp_mode_to_str(rec.ftp_mode);
     let conflict_policy_str = conflict_policy_to_str(rec.conflict_policy);
@@ -1623,6 +1671,47 @@ fn upsert_downloads_batch_on_conn(
     Ok(())
 }
 
+/// Scrubs any embedded `http://`/`https://`/`ftp://`/`ftps://` URLs (including query tokens)
+/// from error diagnostics before persisting an Incognito (`ephemeral_session`) row to SQLite.
+fn scrub_urls_for_ephemeral(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = rest.find("://") {
+        // Walk backwards over ASCII scheme chars before `://`.
+        let before = &rest[..pos];
+        let scheme_start = before
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let scheme = &before[scheme_start..];
+        let after = &rest[pos + 3..];
+        let token_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '<' | '>' | ',')
+            })
+            .unwrap_or(after.len());
+
+        if matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ftp" | "ftps"
+        ) {
+            out.push_str(&before[..scheme_start]);
+            out.push_str("ephemeral://redacted");
+        } else {
+            out.push_str(&rest[..pos + 3 + token_end]);
+        }
+        rest = &after[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_error_for_ephemeral(err: &DownloadErrorInfo) -> DownloadErrorInfo {
+    let mut scrubbed = err.clone();
+    scrubbed.message = scrub_urls_for_ephemeral(&err.message);
+    scrubbed
+}
+
 fn update_download_state_on_conn(
     conn: &Connection,
     id: Uuid,
@@ -1630,16 +1719,32 @@ fn update_download_state_on_conn(
     error: Option<&DownloadErrorInfo>,
     completed_at_ms: Option<i64>,
 ) -> Result<(), CoreError> {
+    let id_str = id.to_string();
+    let is_ephemeral: bool = conn
+        .query_row(
+            "SELECT ephemeral_session FROM downloads WHERE id = ?1",
+            params![&id_str],
+            |row| row.get::<_, i32>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        != 0;
     let state_str = download_state_to_str(state);
     let error_json = error
-        .map(serde_json::to_string)
+        .map(|err| {
+            if is_ephemeral {
+                serde_json::to_string(&redact_error_for_ephemeral(err))
+            } else {
+                serde_json::to_string(err)
+            }
+        })
         .transpose()
         .map_err(|e| CoreError::Internal(e.to_string()))?;
 
     let mut stmt = conn.prepare_cached(
         "UPDATE downloads SET state = ?2, error_json = ?3, completed_at_ms = COALESCE(?4, completed_at_ms) WHERE id = ?1",
     )?;
-    stmt.execute(params![id.to_string(), state_str, error_json, completed_at_ms])?;
+    stmt.execute(params![id_str, state_str, error_json, completed_at_ms])?;
     Ok(())
 }
 
@@ -1857,6 +1962,29 @@ fn upsert_queue_on_conn(conn: &Connection, cfg: &QueueConfig) -> Result<(), Core
 
 const SETTINGS_PROXY_CREDS_DPAPI_KEY: &str = "app_settings_default_proxy_dpapi";
 
+fn collect_and_strip_proxy_creds(
+    proxy: &mut ProxyConfig,
+    out: &mut Vec<(Option<String>, Option<String>)>,
+) {
+    out.push((proxy.username.take(), proxy.password.take()));
+    for fb in &mut proxy.fallback_proxies {
+        collect_and_strip_proxy_creds(fb, out);
+    }
+}
+
+fn restore_proxy_creds<'a, I>(proxy: &mut ProxyConfig, iter: &mut I)
+where
+    I: Iterator<Item = &'a (Option<String>, Option<String>)>,
+{
+    if let Some((username, password)) = iter.next() {
+        proxy.username = username.clone();
+        proxy.password = password.clone();
+    }
+    for fb in &mut proxy.fallback_proxies {
+        restore_proxy_creds(fb, iter);
+    }
+}
+
 fn load_settings_on_conn(conn: &Connection) -> Result<Option<AppSettings>, CoreError> {
     let raw: Option<String> = conn
         .query_row(
@@ -1880,12 +2008,22 @@ fn load_settings_on_conn(conn: &Connection) -> Result<Option<AppSettings>, CoreE
                     .optional()?;
                 if let Some(hex_str) = enc_hex
                     && let Ok(blob) = hex::decode(hex_str.trim())
-                    && let Ok(plain) = dpapi_unprotect(&blob)
-                    && let Ok((username, password)) =
-                        serde_json::from_slice::<(Option<String>, Option<String>)>(&plain)
+                    && let Ok(mut plain) = dpapi_unprotect(&blob)
                 {
-                    proxy.username = username;
-                    proxy.password = password;
+                    // Support both the v1.0.1 recursive Vec format (primary + fallbacks) and
+                    // legacy v1.0.0 single-tuple format for seamless upgrades.
+                    if let Ok(all_creds) =
+                        serde_json::from_slice::<Vec<(Option<String>, Option<String>)>>(&plain)
+                    {
+                        let mut iter = all_creds.iter();
+                        restore_proxy_creds(proxy, &mut iter);
+                    } else if let Ok((username, password)) =
+                        serde_json::from_slice::<(Option<String>, Option<String>)>(&plain)
+                    {
+                        proxy.username = username;
+                        proxy.password = password;
+                    }
+                    zeroize::Zeroize::zeroize(&mut plain);
                 }
             }
 
@@ -1897,23 +2035,22 @@ fn load_settings_on_conn(conn: &Connection) -> Result<Option<AppSettings>, CoreE
 
 fn save_settings_on_conn(conn: &mut Connection, settings: &AppSettings) -> Result<(), CoreError> {
     let mut sanitized = settings.clone();
-    let creds_to_protect = sanitized.default_proxy.as_mut().and_then(|proxy| {
-        let username = proxy.username.take();
-        let password = proxy.password.take();
-        if username.is_some() || password.is_some() {
-            Some((username, password))
-        } else {
-            None
-        }
-    });
+    let mut creds_list: Vec<(Option<String>, Option<String>)> = Vec::new();
+    if let Some(ref mut proxy) = sanitized.default_proxy {
+        collect_and_strip_proxy_creds(proxy, &mut creds_list);
+    }
+    let has_any_cred = creds_list
+        .iter()
+        .any(|(u, p)| u.is_some() || p.is_some());
 
     let json =
         serde_json::to_string(&sanitized).map_err(|e| CoreError::Internal(e.to_string()))?;
-    let encrypted_hex = if let Some(creds) = creds_to_protect {
-        let plain =
-            serde_json::to_vec(&creds).map_err(|e| CoreError::Internal(e.to_string()))?;
-        let enc = dpapi_protect(&plain)?;
-        Some(hex::encode(enc))
+    let encrypted_hex = if has_any_cred {
+        let mut plain =
+            serde_json::to_vec(&creds_list).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let enc_res = dpapi_protect(&plain);
+        zeroize::Zeroize::zeroize(&mut plain);
+        Some(hex::encode(enc_res?))
     } else {
         None
     };
@@ -2042,12 +2179,17 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     let explicit_category: i32 = row.get::<_, Option<i32>>(31)?.unwrap_or(0);
 
     let headers: HashMap<String, String> = if let Some(blob) = headers_blob {
-        let plain = dpapi_unprotect(&blob).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(28, rusqlite::types::Type::Blob, Box::new(e))
-        })?;
-        serde_json::from_slice(&plain).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(28, rusqlite::types::Type::Blob, Box::new(e))
-        })?
+        match dpapi_unprotect(&blob) {
+            Ok(mut plain) => {
+                let parsed = serde_json::from_slice(&plain).unwrap_or_default();
+                zeroize::Zeroize::zeroize(&mut plain);
+                parsed
+            }
+            Err(e) => {
+                tracing::warn!(download_id = %id, "DPAPI headers_blob unreadable (e.g. portable profile move); falling back to empty headers: {e}");
+                HashMap::new()
+            }
+        }
     } else {
         serde_json::from_str(&headers_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(19, rusqlite::types::Type::Text, Box::new(e))
@@ -2055,12 +2197,17 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     };
 
     let cookies: Vec<CookieSpec> = if let Some(blob) = cookies_blob {
-        let plain = dpapi_unprotect(&blob).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(29, rusqlite::types::Type::Blob, Box::new(e))
-        })?;
-        serde_json::from_slice(&plain).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(29, rusqlite::types::Type::Blob, Box::new(e))
-        })?
+        match dpapi_unprotect(&blob) {
+            Ok(mut plain) => {
+                let parsed = serde_json::from_slice(&plain).unwrap_or_default();
+                zeroize::Zeroize::zeroize(&mut plain);
+                parsed
+            }
+            Err(e) => {
+                tracing::warn!(download_id = %id, "DPAPI cookies_blob unreadable (e.g. portable profile move); falling back to empty cookies: {e}");
+                Vec::new()
+            }
+        }
     } else {
         serde_json::from_str(&cookies_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e))
@@ -2085,23 +2232,17 @@ fn row_to_persisted_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persis
     let explicit_save_dir: i32 = row.get::<_, Option<i32>>(27)?.unwrap_or(0);
 
     let proxy = match proxy_blob {
-        Some(blob) => {
-            let plain = dpapi_unprotect(&blob).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    24,
-                    rusqlite::types::Type::Blob,
-                    Box::new(e),
-                )
-            })?;
-            let cfg: ProxyConfig = serde_json::from_slice(&plain).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    24,
-                    rusqlite::types::Type::Blob,
-                    Box::new(e),
-                )
-            })?;
-            Some(cfg)
-        }
+        Some(blob) => match dpapi_unprotect(&blob) {
+            Ok(mut plain) => {
+                let parsed = serde_json::from_slice::<ProxyConfig>(&plain).ok();
+                zeroize::Zeroize::zeroize(&mut plain);
+                parsed
+            }
+            Err(e) => {
+                tracing::warn!(download_id = %id, "DPAPI proxy_blob unreadable (e.g. portable profile move); falling back to default proxy: {e}");
+                None
+            }
+        },
         None => None,
     };
 

@@ -1499,6 +1499,11 @@ where
                     return None;
                 }
 
+                // Defense-in-depth SSRF guard before `robots.txt` or page/asset fetch.
+                if is_redirect_ssrf_blocked(&start_url_c, &task.url) {
+                    return None;
+                }
+
                 let origin_key = origin_key_for(&task.url);
 
                 // Fetch & check `robots.txt` per origin when enabled.
@@ -1636,6 +1641,9 @@ where
                 ) else {
                     continue;
                 };
+                if is_redirect_ssrf_blocked(&clean_start, &link.url) {
+                    continue;
+                }
                 let key = link.url.as_str().to_string();
                 if visited.insert(key) {
                     queue.push_back(CrawlTask {
@@ -1769,7 +1777,38 @@ fn path_and_query_for(url: &Url) -> String {
     }
 }
 
-fn is_private_or_loopback_host(host: &str) -> bool {
+/// Returns `true` if `ip` is loopback, private (RFC 1918 / ULA), link-local (including cloud
+/// metadata `169.254.169.254` and `fe80::/10`), CGNAT (`100.64.0.0/10`), unspecified, broadcast,
+/// or multicast.
+pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 0x40;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                is_disallowed_ssrf_ip(IpAddr::V4(mapped))
+            } else {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
+                    || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+            }
+        }
+    }
+}
+
+pub fn is_private_or_loopback_host(host: &str) -> bool {
     let clean = host
         .trim()
         .trim_start_matches('[')
@@ -1779,33 +1818,115 @@ fn is_private_or_loopback_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = clean.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-            }
-            IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    mapped.is_loopback()
-                        || mapped.is_private()
-                        || mapped.is_link_local()
-                        || mapped.is_unspecified()
-                } else {
-                    let seg0 = v6.segments()[0];
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || v6.is_multicast()
-                        || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
-                        || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                }
-            }
-        };
+        return is_disallowed_ssrf_ip(ip);
     }
     false
+}
+
+/// DNS resolver wrapper for public Site Grabber crawls that blocks hostnames resolving to
+/// loopback, private, link-local, metadata, or CGNAT IP addresses (preventing DNS-rebinding SSRF).
+pub struct SsrfGuardedDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs.iter().any(|a| is_disallowed_ssrf_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked private/loopback DNS resolution for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+const MAX_CACHED_GRABBER_CLIENTS: usize = 4;
+
+fn grabber_client_cache()
+-> &'static std::sync::Mutex<HashMap<String, (Instant, Instant, Client)>> {
+    static GRABBER_CLIENT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (Instant, Instant, Client)>>,
+    > = std::sync::OnceLock::new();
+    GRABBER_CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Builds (or returns a cached) non-redirecting HTTP client for Site Grabber. When `start_url`
+/// is a public origin, attaches [`SsrfGuardedDnsResolver`] so DNS-resolved private/loopback
+/// hosts are blocked before TCP connect while avoiding repeated TLS root-store initialization.
+pub fn build_grabber_http_client(
+    start_url: &str,
+    proxy: Option<&zing_ipc::ProxyConfig>,
+) -> Result<Client, CoreError> {
+    let start_is_local = Url::parse(start_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(is_private_or_loopback_host))
+        .unwrap_or(false);
+
+    if start_is_local || proxy.is_some_and(|p| !matches!(p.kind, zing_ipc::ProxyKind::None | zing_ipc::ProxyKind::System)) {
+        return crate::net::proxy::build_http_client_no_redirect_with_proxy(proxy);
+    }
+
+    let cache_key = serde_json::to_string(&proxy).ok();
+    let is_system_proxy = proxy.is_some_and(|p| p.kind == zing_ipc::ProxyKind::System);
+
+    if let Some(ref key) = cache_key
+        && let Ok(mut guard) = grabber_client_cache().lock()
+        && let Some((created_at, last_used, client)) = guard.get_mut(key)
+        && (!is_system_proxy || created_at.elapsed() <= Duration::from_secs(120))
+    {
+        *last_used = Instant::now();
+        return Ok(client.clone());
+    }
+
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfGuardedDnsResolver))
+        .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate();
+
+    if proxy.is_some_and(|p| p.kind == zing_ipc::ProxyKind::None) {
+        builder = builder.no_proxy();
+    }
+
+    let built = builder
+        .build()
+        .map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
+
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = grabber_client_cache().lock()
+    {
+        if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_GRABBER_CLIENTS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        let now = Instant::now();
+        guard.insert(key, (now, now, built.clone()));
+    }
+
+    Ok(built)
 }
 
 /// Blocks SSRF redirects from public origins into loopback/private/link-local addresses while
@@ -2090,7 +2211,9 @@ async fn fetch_and_process_node(
         };
         let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
         let mut actual_size = 0u64;
-        let max_file_bytes = project.max_file_bytes;
+        // Enforce a 512 MiB default per-file cap when `max_file_bytes` is unset so tarpit/endless
+        // responses cannot exhaust disk space.
+        let max_file_bytes = Some(project.max_file_bytes.unwrap_or(512 * 1024 * 1024));
         let mut stream = resp.bytes_stream();
         let mut ok = true;
 

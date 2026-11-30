@@ -26,7 +26,8 @@ import {
   isTauriRuntime,
   listen,
   subscribeEngineEvents,
-  subscribeEngineTelemetry,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
   type UnlistenFn,
 } from "./lib/ipc";
 import { resolveReducedMotion } from "./lib/motion";
@@ -45,6 +46,7 @@ import {
   DownloadCompleteToast,
   MissingToolsBanner,
   PostActionBanner,
+  UpdateAvailableBanner,
 } from "./components/Overlays";
 
 const InspectorDrawer = React.lazy(() =>
@@ -114,7 +116,101 @@ function sanitizeToolbarOrder(raw: string[] | undefined): ToolbarButtonId[] {
   return filtered.length > 0 ? filtered : [...DEFAULT_TOOLBAR_ORDER];
 }
 
+const UI_STATE_STORAGE_KEY = "zing.uiState.v1";
+
+interface PersistedUiState {
+  sidebarCollapsed: boolean;
+  sidebarFilter: SidebarFilter;
+  statusFilter: StatusFilter;
+  sortCol: SortColumn;
+  sortDir: SortDir;
+  inspectedId: string | null;
+}
+
+const VALID_STATUS_FILTERS = new Set<string>([
+  "all",
+  "queued",
+  "probing",
+  "downloading",
+  "paused",
+  "error",
+  "merging",
+  "scanning",
+  "completed",
+]);
+const VALID_SORT_COLS = new Set<string>([
+  "filename",
+  "size",
+  "status",
+  "speed",
+  "eta",
+  "queue",
+  "created",
+]);
+
+function loadSavedUiState(): PersistedUiState {
+  const defaults: PersistedUiState = {
+    sidebarCollapsed: false,
+    sidebarFilter: { kind: "view", value: "all" },
+    statusFilter: "all",
+    sortCol: "created",
+    sortDir: "desc",
+    inspectedId: null,
+  };
+  try {
+    const raw = localStorage.getItem(UI_STATE_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PersistedUiState> | null;
+    if (!parsed || typeof parsed !== "object") return defaults;
+
+    const sf = parsed.sidebarFilter;
+    let sidebarFilter: SidebarFilter = defaults.sidebarFilter;
+    if (sf && typeof sf === "object") {
+      if (
+        sf.kind === "view" &&
+        (sf.value === "all" || sf.value === "unfinished" || sf.value === "finished")
+      ) {
+        sidebarFilter = { kind: "view", value: sf.value };
+      } else if (
+        sf.kind === "category" &&
+        typeof sf.value === "string" &&
+        ["compressed", "documents", "music", "programs", "video", "general"].includes(sf.value)
+      ) {
+        sidebarFilter = { kind: "category", value: sf.value as CategoryKind };
+      } else if (sf.kind === "queue" && typeof sf.value === "string" && sf.value.length > 0) {
+        sidebarFilter = { kind: "queue", value: sf.value };
+      } else if (sf.kind === "grabber") {
+        sidebarFilter = {
+          kind: "grabber",
+          projectId: typeof sf.projectId === "string" ? sf.projectId : null,
+        };
+      }
+    }
+
+    return {
+      sidebarCollapsed:
+        typeof parsed.sidebarCollapsed === "boolean"
+          ? parsed.sidebarCollapsed
+          : defaults.sidebarCollapsed,
+      sidebarFilter,
+      statusFilter:
+        typeof parsed.statusFilter === "string" && VALID_STATUS_FILTERS.has(parsed.statusFilter)
+          ? (parsed.statusFilter as StatusFilter)
+          : defaults.statusFilter,
+      sortCol:
+        typeof parsed.sortCol === "string" && VALID_SORT_COLS.has(parsed.sortCol)
+          ? (parsed.sortCol as SortColumn)
+          : defaults.sortCol,
+      sortDir: parsed.sortDir === "asc" || parsed.sortDir === "desc" ? parsed.sortDir : "desc",
+      inspectedId: typeof parsed.inspectedId === "string" ? parsed.inspectedId : null,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
 export const App: React.FC = () => {
+  const initialUi = useMemo(() => loadSavedUiState(), []);
   const [downloads, setDownloads] = useState<DownloadSummary[]>([]);
   const [queues, setQueues] = useState<QueueConfig[]>([]);
   const [categories, setCategories] = useState<CategoryRule[]>([]);
@@ -124,18 +220,29 @@ export const App: React.FC = () => {
   const [effectiveTheme, setEffectiveTheme] = useState<"dark" | "light">("dark");
   const [basketVisible, setBasketVisible] = useState(false);
 
-  // Navigation & table UI state
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>({
-    kind: "view",
-    value: "all",
-  });
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  // Navigation & table UI state (rehydrated seamlessly across close-to-tray destroy/reopen)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialUi.sidebarCollapsed);
+  const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>(initialUi.sidebarFilter);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUi.statusFilter);
   const [search, setSearch] = useState("");
-  const [sortCol, setSortCol] = useState<SortColumn>("created");
-  const [sortDir, setSortDir] = useState<SortDir>("desc");
+  const [sortCol, setSortCol] = useState<SortColumn>(initialUi.sortCol);
+  const [sortDir, setSortDir] = useState<SortDir>(initialUi.sortDir);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const [inspectedId, setInspectedId] = useState<string | null>(initialUi.inspectedId);
+
+  useEffect(() => {
+    try {
+      const stateToSave: PersistedUiState = {
+        sidebarCollapsed,
+        sidebarFilter,
+        statusFilter,
+        sortCol,
+        sortDir,
+        inspectedId,
+      };
+      localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(stateToSave));
+    } catch {}
+  }, [sidebarCollapsed, sidebarFilter, statusFilter, sortCol, sortDir, inspectedId]);
 
   // Modals & Overlays
   const [addModalUrl, setAddModalUrl] = useState<string | null>(null);
@@ -164,6 +271,10 @@ export const App: React.FC = () => {
       return false;
     }
   });
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef(settings);
@@ -261,6 +372,16 @@ export const App: React.FC = () => {
         console.error("Failed to hydrate Zing desktop state:", err);
       }
 
+      // Non-blocking, one-time-per-launch GitHub Releases check (cached across tray reopen).
+      api
+        .checkAppUpdate(false)
+        .then((res) => {
+          if (!cancelled && res.update && !res.dismissed) {
+            setAvailableUpdate(res.update);
+          }
+        })
+        .catch(() => {});
+
       // Reliable discrete engine events
       await subscribeEngineEvents((evt: ServerEvent) => {
         switch (evt.topic) {
@@ -269,6 +390,7 @@ export const App: React.FC = () => {
               evt.payload.item,
               ...prev.filter((d) => d.id !== evt.payload.item.id),
             ]);
+            telemetryStore.wakePoll();
             break;
           case "evt.state_changed": {
             const updated = evt.payload.item;
@@ -277,6 +399,7 @@ export const App: React.FC = () => {
               if (!exists) return [updated, ...prev];
               return prev.map((d) => (d.id === updated.id ? updated : d));
             });
+            telemetryStore.wakePoll();
             if (updated.state === "completed") {
               telemetryStore.snapItem(
                 updated.id,
@@ -357,10 +480,11 @@ export const App: React.FC = () => {
 
       if (cancelled) return;
 
-      // Coalesced 30-60Hz telemetry snapshots
-      await subscribeEngineTelemetry("balanced_30hz", (tick) => {
-        if (!cancelled) telemetryStore.ingestTick(tick);
-      });
+      // Visibility-gated pull-polling telemetry (10 Hz default, 16.7 Hz when inspected, 0 Hz idle/hidden)
+      const stopTelemetryPoll = telemetryStore.startPolling((inspected) =>
+        api.pollTelemetry(inspected, true)
+      );
+      unlisteners.push(stopTelemetryPoll);
 
       const register = async (promise: Promise<UnlistenFn>) => {
         const unlisten = await promise;
@@ -375,6 +499,7 @@ export const App: React.FC = () => {
       await register(
         listen<boolean>("zing://basket-visibility", (ev) => {
           setBasketVisible(ev.payload);
+          setSettings((s) => ({ ...s, show_drop_basket: ev.payload }));
         })
       );
       await register(
@@ -384,8 +509,15 @@ export const App: React.FC = () => {
       );
       await register(
         listen<string[]>("zing://clipboard-urls", (ev) => {
-          if (ev.payload.length > 0) {
+          if (ev.payload.length === 1) {
             setAddModalUrl(ev.payload[0]);
+          } else if (ev.payload.length > 1) {
+            api
+              .addBatch(
+                ev.payload.map((u) => ({ url: u, start_mode: "queue" })),
+                "main"
+              )
+              .catch(() => {});
           }
         })
       );
@@ -410,12 +542,34 @@ export const App: React.FC = () => {
         })
       );
       await register(
+        listen<void>("zing://resync", async () => {
+          try {
+            const [dlRes, qRes, grabRes, syncRes] = await Promise.all([
+              api.listDownloads(),
+              api.listQueues(),
+              api.listGrabberProjects().catch(() => ({ projects: [] })),
+              api.listSyncItems().catch(() => ({ items: [] })),
+            ]);
+            if (cancelled) return;
+            setDownloads(dlRes.items);
+            setQueues(qRes.queues);
+            setGrabberProjects(grabRes.projects);
+            setSyncItems(syncRes.items);
+            telemetryStore.wakePoll();
+          } catch {}
+        })
+      );
+      await register(
         getCurrentWebview().onDragDropEvent((ev) => {
           if (ev.payload.type === "drop" && ev.payload.paths.length > 0) {
             api.dispatchDroppedPayload(null, ev.payload.paths).catch(() => {});
           }
         })
       );
+
+      if (!cancelled) {
+        await api.notifyMainReady().catch(() => {});
+      }
     };
 
     boot();
@@ -489,17 +643,66 @@ export const App: React.FC = () => {
     [syncVisualTokens]
   );
 
-  // Sync inspected download ID cleanly with engine telemetry (avoids AnimatePresence unmount race)
+  const hasActiveDownloads = useMemo(
+    () =>
+      downloads.some(
+        (d) =>
+          d.state === "downloading" ||
+          d.state === "probing" ||
+          d.state === "merging" ||
+          d.state === "scanning"
+      ),
+    [downloads]
+  );
+
+  // Sync active download presence & inspected ID cleanly with pull-polling telemetry
   useEffect(() => {
+    telemetryStore.setPollingContext(hasActiveDownloads, inspectedId);
     if (!isTauriRuntime()) return;
     api
       .setTelemetryMode(inspectedId ? "interactive_60hz" : "balanced_30hz", inspectedId)
       .catch(() => {});
-  }, [inspectedId]);
+  }, [hasActiveDownloads, inspectedId]);
+
+  // Pause CSS shimmer/indeterminate animations when window is hidden/occluded
+  useEffect(() => {
+    const syncVisibilityAttr = () => {
+      document.documentElement.setAttribute("data-window-inactive", String(document.hidden));
+    };
+    syncVisibilityAttr();
+    document.addEventListener("visibilitychange", syncVisibilityAttr);
+    return () => document.removeEventListener("visibilitychange", syncVisibilityAttr);
+  }, []);
 
   const handleToggleInspect = useCallback((id: string) => {
     setInspectedId((prev) => (prev === id ? null : id));
   }, []);
+
+  const handleInstallAppUpdate = useCallback(async () => {
+    if (!availableUpdate || updateInstalling) return;
+    if (!availableUpdate.can_auto_install) {
+      await api.openExternalUrl(availableUpdate.release_url).catch(() => {});
+      return;
+    }
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({ stage: "downloading", downloaded_bytes: 0, total_bytes: null });
+    try {
+      await api.installAppUpdate((prog) => {
+        setUpdateProgress(prog);
+      });
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateInstalling(false);
+    }
+  }, [availableUpdate, updateInstalling]);
+
+  const handleDismissAppUpdate = useCallback(() => {
+    if (!availableUpdate || updateInstalling) return;
+    api.dismissAppUpdate(availableUpdate.latest_version).catch(() => {});
+    setAvailableUpdate(null);
+    setUpdateError(null);
+  }, [availableUpdate, updateInstalling]);
 
   const deferredSearch = useDeferredValue(search);
 
@@ -553,10 +756,16 @@ export const App: React.FC = () => {
           return ((a.total_bytes ?? a.downloaded_bytes) - (b.total_bytes ?? b.downloaded_bytes)) * mult;
         case "status":
           return a.state.localeCompare(b.state) * mult;
-        case "speed":
-          return (a.speed_bps - b.speed_bps) * mult;
-        case "eta":
-          return ((a.eta_seconds ?? Number.MAX_SAFE_INTEGER) - (b.eta_seconds ?? Number.MAX_SAFE_INTEGER)) * mult;
+        case "speed": {
+          const aBps = telemetryStore.getItem(a.id)?.displayBps ?? a.speed_bps;
+          const bBps = telemetryStore.getItem(b.id)?.displayBps ?? b.speed_bps;
+          return (aBps - bBps) * mult;
+        }
+        case "eta": {
+          const aEta = telemetryStore.getItem(a.id)?.displayEtaS ?? a.eta_seconds ?? Number.MAX_SAFE_INTEGER;
+          const bEta = telemetryStore.getItem(b.id)?.displayEtaS ?? b.eta_seconds ?? Number.MAX_SAFE_INTEGER;
+          return (aEta - bEta) * mult;
+        }
         case "queue":
           return a.queue_id.localeCompare(b.queue_id) * mult;
         case "created":
@@ -584,43 +793,19 @@ export const App: React.FC = () => {
     setAddModalUrl(clipUrl);
   }, []);
 
+  const hasOpenModal =
+    addModalUrl !== null ||
+    zipPreviewUrl !== null ||
+    refreshItem !== null ||
+    showBatch ||
+    showScheduler ||
+    showSettings ||
+    showGrabberWizard;
+
   // Global keyboard shortcuts (Ctrl+N, Ctrl+F, Ctrl+A, Space, Delete, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT");
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        handleOpenAddModal();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      } else if (!inInput && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        e.preventDefault();
-        setSelectedIds(new Set(filteredDownloads.map((d) => d.id)));
-      } else if (!inInput && (e.key === "ArrowDown" || e.key === "ArrowUp") && filteredDownloads.length > 0) {
-        e.preventDefault();
-        const currentId = Array.from(selectedIds)[0];
-        const idx = currentId ? filteredDownloads.findIndex((d) => d.id === currentId) : -1;
-        const nextIdx =
-          e.key === "ArrowDown"
-            ? Math.min(filteredDownloads.length - 1, idx + 1)
-            : Math.max(0, idx <= 0 ? 0 : idx - 1);
-        setSelectedIds(new Set([filteredDownloads[nextIdx].id]));
-      } else if (!inInput && e.key === " " && selectedIds.size === 1) {
-        e.preventDefault();
-        const only = Array.from(selectedIds)[0];
-        setInspectedId((prev) => (prev === only ? null : only));
-      } else if (!inInput && e.key === "Delete" && selectedIds.size > 0) {
-        e.preventDefault();
-        api.removeDownloads(Array.from(selectedIds), false).catch(() => {});
-      } else if (e.key === "Escape") {
+      if (e.key === "Escape") {
         setAddModalUrl(null);
         setZipPreviewUrl(null);
         setRefreshItem(null);
@@ -629,11 +814,69 @@ export const App: React.FC = () => {
         setShowSettings(false);
         setShowGrabberWizard(false);
         setEditingGrabberProject(null);
+        return;
+      }
+
+      if (hasOpenModal) return;
+
+      const target = e.target as HTMLElement | null;
+      const inInput = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+      );
+      const onInteractiveControl = Boolean(target?.closest("button, a, [role='button']"));
+      const inDownloadsTable = sidebarFilter.kind !== "grabber";
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        handleOpenAddModal();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (
+        inDownloadsTable &&
+        !inInput &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "a"
+      ) {
+        e.preventDefault();
+        setSelectedIds(new Set(filteredDownloads.map((d) => d.id)));
+      } else if (
+        inDownloadsTable &&
+        !inInput &&
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        filteredDownloads.length > 0
+      ) {
+        e.preventDefault();
+        const currentId = Array.from(selectedIds)[0];
+        const idx = currentId ? filteredDownloads.findIndex((d) => d.id === currentId) : -1;
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? Math.min(filteredDownloads.length - 1, idx + 1)
+            : Math.max(0, idx <= 0 ? 0 : idx - 1);
+        setSelectedIds(new Set([filteredDownloads[nextIdx].id]));
+      } else if (
+        inDownloadsTable &&
+        !inInput &&
+        !onInteractiveControl &&
+        e.key === " " &&
+        selectedIds.size === 1
+      ) {
+        e.preventDefault();
+        const only = Array.from(selectedIds)[0];
+        setInspectedId((prev) => (prev === only ? null : only));
+      } else if (inDownloadsTable && !inInput && e.key === "Delete" && selectedIds.size > 0) {
+        e.preventDefault();
+        api.removeDownloads(Array.from(selectedIds), false).catch(() => {});
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filteredDownloads, selectedIds, handleOpenAddModal]);
+  }, [filteredDownloads, selectedIds, handleOpenAddModal, hasOpenModal, sidebarFilter.kind]);
 
   const handleToolbarAction = (id: ToolbarButtonId) => {
     const ids = Array.from(selectedIds);
@@ -672,11 +915,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const fullFilePath = useCallback((item: DownloadSummary) => {
-    const sep = item.save_dir.endsWith("\\") || item.save_dir.endsWith("/") ? "" : "\\";
-    return `${item.save_dir}${sep}${item.filename}`;
-  }, []);
-
   const handleResumeDownloads = useCallback((ids: string[]) => {
     api.resumeDownloads(ids, true).catch(() => {});
   }, []);
@@ -689,12 +927,9 @@ export const App: React.FC = () => {
     api.retryDownloads(ids).catch(() => {});
   }, []);
 
-  const handleOpenFolder = useCallback(
-    (item: DownloadSummary) => {
-      api.revealInExplorer(fullFilePath(item)).catch(() => {});
-    },
-    [fullFilePath]
-  );
+  const handleOpenFolder = useCallback((item: DownloadSummary) => {
+    api.revealInExplorer(item.id).catch(() => {});
+  }, []);
 
   const inspectedItem = useMemo(
     () => (inspectedId ? downloads.find((d) => d.id === inspectedId) ?? null : null),
@@ -808,6 +1043,22 @@ export const App: React.FC = () => {
           }}
         />
 
+        {availableUpdate && (
+          <UpdateAvailableBanner
+            update={availableUpdate}
+            installing={updateInstalling}
+            progress={updateProgress}
+            error={updateError}
+            onInstall={() => {
+              handleInstallAppUpdate().catch(() => {});
+            }}
+            onOpenRelease={() => {
+              api.openExternalUrl(availableUpdate.release_url).catch(() => {});
+            }}
+            onDismiss={handleDismissAppUpdate}
+          />
+        )}
+
         {postActionAlert && (
           <PostActionBanner
             queueId={postActionAlert.queueId}
@@ -891,8 +1142,8 @@ export const App: React.FC = () => {
                     setSidebarFilter({ kind: "grabber", projectId: null });
                   }
                 }}
-                onOpenFolder={(dir) => {
-                  api.revealInExplorer(dir).catch(() => {});
+                onOpenFolder={(projectId) => {
+                  api.revealGrabberFolder(projectId).catch(() => {});
                 }}
                 onAddSyncItem={async (item) => {
                   const res = await api.upsertSyncItem(item);
@@ -936,7 +1187,7 @@ export const App: React.FC = () => {
                 onPause={handlePauseDownloads}
                 onRetry={handleRetryDownloads}
                 onRefreshAddress={(item) => setRefreshItem(item)}
-                onOpenFile={(item) => api.openDownloadedFile(fullFilePath(item)).catch(() => {})}
+                onOpenFile={(item) => api.openDownloadedFile(item.id).catch(() => {})}
                 onOpenFolder={handleOpenFolder}
                 onZipPreview={(item) => setZipPreviewUrl(item.url)}
                 onTrackSync={async (item) => {
@@ -970,8 +1221,16 @@ export const App: React.FC = () => {
                 }}
                 onMoveToQueue={(ids, qid) => api.moveToQueue(ids, qid).catch(() => {})}
                 onCopyUrl={(item) => {
-                  if (isTauriRuntime()) writeText(item.url).catch(() => {});
-                  else navigator.clipboard?.writeText(item.url).catch(() => {});
+                  if (isTauriRuntime()) {
+                    api
+                      .suppressClipboardUrl(item.url)
+                      .catch(() => {})
+                      .finally(() => {
+                        writeText(item.url).catch(() => {});
+                      });
+                  } else {
+                    navigator.clipboard?.writeText(item.url).catch(() => {});
+                  }
                 }}
                 onRemove={(ids, deleteFiles) =>
                   api.removeDownloads(ids, deleteFiles).catch(() => {})
@@ -992,10 +1251,10 @@ export const App: React.FC = () => {
                     onPause={() => api.pauseDownloads([inspectedItem.id]).catch(() => {})}
                     onResume={() => api.resumeDownloads([inspectedItem.id], true).catch(() => {})}
                     onOpenFile={() =>
-                      api.openDownloadedFile(fullFilePath(inspectedItem)).catch(() => {})
+                      api.openDownloadedFile(inspectedItem.id).catch(() => {})
                     }
                     onOpenFolder={() =>
-                      api.revealInExplorer(fullFilePath(inspectedItem)).catch(() => {})
+                      api.revealInExplorer(inspectedItem.id).catch(() => {})
                     }
                     onUpdateQueuePostAction={async (q, action) => {
                       await api.upsertQueue({ ...q, post_action: action }).catch(() => {});
@@ -1126,6 +1385,10 @@ export const App: React.FC = () => {
               onInstallTools={handleInstallTools}
               onCancelToolsInstall={handleCancelToolsInstall}
               onRefreshToolsStatus={handleRefreshToolsStatus}
+              onUpdateFound={(info) => {
+                setUpdateError(null);
+                setAvailableUpdate(info);
+              }}
               onClose={() => setShowSettings(false)}
               onUpdateSettings={async (patch) => {
                 await handleUpdateSettings(patch);
@@ -1151,10 +1414,10 @@ export const App: React.FC = () => {
               item={completedToast}
               reducedMotion={settings.reduced_motion}
               onOpenFile={() =>
-                api.openDownloadedFile(fullFilePath(completedToast)).catch(() => {})
+                api.openDownloadedFile(completedToast.id).catch(() => {})
               }
               onOpenFolder={() =>
-                api.revealInExplorer(fullFilePath(completedToast)).catch(() => {})
+                api.revealInExplorer(completedToast.id).catch(() => {})
               }
               onDismiss={() => setCompletedToast(null)}
             />

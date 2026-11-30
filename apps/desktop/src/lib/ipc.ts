@@ -32,6 +32,30 @@ import type {
   ZipEntryInfo,
 } from "@zing/protocol";
 
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  release_url: string;
+  installer_filename: string | null;
+  installer_url: string | null;
+  installer_sha256: string | null;
+  is_portable: boolean;
+  can_auto_install: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  current_version: string;
+  update: AppUpdateInfo | null;
+  dismissed: boolean;
+}
+
+export interface AppUpdateProgress {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -216,25 +240,39 @@ export const api = {
 
   openMainWindow: (action?: string) => invoke<void>("open_main_window", { action: action ?? null }),
 
+  notifyMainReady: () => invoke<void>("notify_main_ready"),
+
+  pollTelemetry: (inspectedId: string | null, includeItems: boolean) =>
+    invoke<ProgressTick>("poll_telemetry", { inspectedId, includeItems }),
+
   dispatchDroppedPayload: (rawText?: string | null, filePaths?: string[] | null) =>
     invoke<string[]>("dispatch_dropped_payload", {
       rawText: rawText ?? null,
       filePaths: filePaths ?? null,
     }),
 
-  revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
+  revealInExplorer: (downloadId: string) =>
+    invoke<void>("reveal_in_explorer", { downloadId, grabberProjectId: null }),
 
-  openDownloadedFile: (path: string) => invoke<void>("open_downloaded_file", { path }),
+  revealGrabberFolder: (grabberProjectId: string) =>
+    invoke<void>("reveal_in_explorer", { downloadId: null, grabberProjectId }),
+
+  openDownloadedFile: (downloadId: string) =>
+    invoke<void>("open_downloaded_file", { downloadId }),
 
   setClipboardWatcher: (enabled: boolean) =>
     invoke<boolean>("set_clipboard_watcher", { enabled }),
 
+  suppressClipboardUrl: (url: string) =>
+    invoke<void>("suppress_clipboard_url", { url }),
+
   updateTrayTooltip: (tooltip: string) => invoke<void>("update_tray_tooltip", { tooltip }),
 
-  readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
+  pickAndReadBatchFile: () =>
+    invoke<{ filename: string; content: string } | null>("pick_and_read_batch_file"),
 
-  writeTextFile: (path: string, content: string) =>
-    invoke<void>("write_text_file", { path, content }),
+  pickAndWriteEf2File: (content: string) =>
+    invoke<boolean>("pick_and_write_ef2_file", { content }),
 
   getBrowserIntegrationStatus: () =>
     invoke<BrowserIntegrationStatus>("get_browser_integration_status"),
@@ -253,6 +291,18 @@ export const api = {
 
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
+  checkAppUpdate: (force = false) =>
+    invoke<AppUpdateCheckResult>("check_app_update", { force }),
+
+  dismissAppUpdate: (version: string) =>
+    invoke<void>("dismiss_app_update", { version }),
+
+  installAppUpdate: (onProgress: (p: AppUpdateProgress) => void) => {
+    const channel = new Channel<AppUpdateProgress>();
+    channel.onmessage = onProgress;
+    return invoke<void>("install_app_update", { onProgress: channel });
+  },
+
   quitApp: () => invoke<void>("quit_app"),
 };
 
@@ -262,15 +312,6 @@ export async function subscribeEngineEvents(
   const channel = new Channel<ServerEvent>();
   channel.onmessage = handler;
   await invoke("subscribe_events", { onEvent: channel });
-}
-
-export async function subscribeEngineTelemetry(
-  mode: TelemetryMode | null,
-  handler: (tick: ProgressTick) => void
-): Promise<void> {
-  const channel = new Channel<ProgressTick>();
-  channel.onmessage = handler;
-  await invoke("subscribe_telemetry", { mode, onTick: channel });
 }
 
 export { emit, listen };

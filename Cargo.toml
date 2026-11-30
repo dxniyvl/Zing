@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -75,6 +75,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
@@ -87,11 +88,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Tauri v2 Desktop
-tauri = { version = "2.4", features = ["tray-icon", "protocol-asset"] }
+tauri = { version = "2.4", features = ["tray-icon"] }
 tauri-build = { version = "2.1", features = [] }
 tauri-plugin-autostart = "2.2"
 tauri-plugin-clipboard-manager = "2.2"

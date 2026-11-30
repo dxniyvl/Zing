@@ -57,7 +57,7 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: -3, transition: exit }}
         transition={silk}
-        className="zing-popover fixed top-11 right-4 z-50 w-[308px] rounded-xl p-3.5 text-xs"
+        className="zing-popover fixed top-11 end-4 z-50 w-[308px] rounded-xl p-3.5 text-xs"
       >
         <div className="mb-3 flex items-center justify-between">
           <span className="flex items-center gap-1.5 text-[12px] font-semibold tracking-tight text-[var(--text-primary)]">

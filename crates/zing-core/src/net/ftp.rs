@@ -570,6 +570,9 @@ impl FtpSession {
     }
 
     async fn read_reply(&mut self, cancel: &CancellationToken) -> Result<(u16, String), CoreError> {
+        const MAX_FTP_REPLY_BYTES: usize = 64 * 1024;
+        const MAX_FTP_REPLY_LINES: usize = 512;
+
         let mut first_line = String::new();
         let timeout = self.io_timeout;
         let n = run_cancellable_io(
@@ -581,6 +584,11 @@ impl FtpSession {
         .await?;
         if n == 0 {
             return Err(CoreError::Network("FTP control channel closed".to_string()));
+        }
+        if first_line.len() > MAX_FTP_REPLY_BYTES {
+            return Err(CoreError::Ftp(
+                "FTP control reply exceeded 64 KiB safety limit".to_string(),
+            ));
         }
         let trimmed = first_line.trim_end_matches(['\r', '\n']);
         if trimmed.len() < 3 {
@@ -594,7 +602,14 @@ impl FtpSession {
         // Multi-line FTP reply continues until `<code> <text>`
         if trimmed.as_bytes().get(3) == Some(&b'-') {
             let end_prefix = format!("{code} ");
+            let mut line_count = 1usize;
             loop {
+                line_count += 1;
+                if line_count > MAX_FTP_REPLY_LINES {
+                    return Err(CoreError::Ftp(
+                        "FTP multi-line reply exceeded 512-line safety limit".to_string(),
+                    ));
+                }
                 let mut line = String::new();
                 let r = run_cancellable_io(
                     cancel,
@@ -605,6 +620,11 @@ impl FtpSession {
                 .await?;
                 if r == 0 {
                     break;
+                }
+                if body.len().saturating_add(line.len()) > MAX_FTP_REPLY_BYTES {
+                    return Err(CoreError::Ftp(
+                        "FTP multi-line reply exceeded 64 KiB safety limit".to_string(),
+                    ));
                 }
                 let t = line.trim_end_matches(['\r', '\n']);
                 body.push('\n');
@@ -629,6 +649,7 @@ impl FtpSession {
     async fn open_data_channel(
         &mut self,
         mode: FtpMode,
+        vault: Option<&CredentialVault>,
         cancel: &CancellationToken,
     ) -> Result<DataChannelOpener, CoreError> {
         match mode {
@@ -655,9 +676,27 @@ impl FtpSession {
                     let addr = parse_pasv_addr(&p_msg).ok_or_else(|| {
                         CoreError::Ftp(format!("failed to parse PASV address from: {p_msg}"))
                     })?;
-                    (addr.ip().to_string(), addr.port())
+                    // Ignore the server-supplied PASV IP to prevent SSRF to loopback/LAN/metadata
+                    // hosts and to work cleanly with NATted FTP servers.
+                    let target_host = if self.socks5_proxy.is_some() {
+                        self.host.clone()
+                    } else {
+                        self.peer_ip.to_string()
+                    };
+                    (target_host, addr.port())
                 };
-                Ok(DataChannelOpener::Passive(data_host, data_port))
+                // Open the passive TCP connection before sending RETR/MLSD so servers that block
+                // in `accept()` prior to emitting `150`/`125` never deadlock.
+                let tcp = connect_tcp_maybe_via_socks5(
+                    &data_host,
+                    data_port,
+                    self.socks5_proxy.as_ref(),
+                    vault,
+                    self.io_timeout,
+                    cancel,
+                )
+                .await?;
+                Ok(DataChannelOpener::Passive(tcp))
             }
             FtpMode::Active => {
                 if self.socks5_proxy.is_some() {
@@ -697,31 +736,41 @@ impl FtpSession {
     async fn finalize_data_stream(
         &self,
         opener: DataChannelOpener,
-        vault: Option<&CredentialVault>,
+        _vault: Option<&CredentialVault>,
         cancel: &CancellationToken,
     ) -> Result<MaybeTlsStream, CoreError> {
         let tcp = match opener {
-            DataChannelOpener::Passive(host, port) => {
-                connect_tcp_maybe_via_socks5(
-                    &host,
-                    port,
-                    self.socks5_proxy.as_ref(),
-                    vault,
-                    self.io_timeout,
-                    cancel,
-                )
-                .await?
-            }
+            DataChannelOpener::Passive(stream) => stream,
             DataChannelOpener::Active(listener) => {
-                let (stream, _) = run_cancellable_io(
-                    cancel,
-                    self.io_timeout,
-                    "FTP active data accept failed",
-                    listener.accept(),
-                )
-                .await?;
-                let _ = stream.set_nodelay(true);
-                stream
+                let deadline = tokio::time::Instant::now() + self.io_timeout;
+                loop {
+                    let remaining = deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .ok_or_else(|| {
+                            CoreError::Network(
+                                "FTP active data accept timed out waiting for control peer"
+                                    .to_string(),
+                            )
+                        })?;
+                    let (stream, peer_addr) = run_cancellable_io(
+                        cancel,
+                        remaining,
+                        "FTP active data accept failed",
+                        listener.accept(),
+                    )
+                    .await?;
+                    if peer_addr.ip() != self.peer_ip {
+                        tracing::warn!(
+                            expected = %self.peer_ip,
+                            actual = %peer_addr.ip(),
+                            "dropping unexpected FTP active data peer"
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    break stream;
+                }
             }
         };
 
@@ -757,7 +806,7 @@ impl FtpSession {
             None => (".", remote_path),
         };
         validate_ftp_arg(dir, "MLSD directory")?;
-        let opener = self.open_data_channel(mode, cancel).await?;
+        let opener = self.open_data_channel(mode, vault, cancel).await?;
         let (code, _) = self.cmd(&format!("MLSD {dir}"), cancel).await?;
         if code != 150 && code != 125 {
             return Ok(None);
@@ -765,11 +814,12 @@ impl FtpSession {
 
         let mut data = self.finalize_data_stream(opener, vault, cancel).await?;
         let mut listing = String::new();
+        const MAX_MLSD_BYTES: u64 = 4 * 1024 * 1024;
         run_cancellable_io(
             cancel,
             self.io_timeout,
             "FTP MLSD listing read failed",
-            data.read_to_string(&mut listing),
+            (&mut data).take(MAX_MLSD_BYTES).read_to_string(&mut listing),
         )
         .await?;
         drop(data);
@@ -786,7 +836,7 @@ impl FtpSession {
 }
 
 enum DataChannelOpener {
-    Passive(String, u16),
+    Passive(TcpStream),
     Active(TcpListener),
 }
 
@@ -969,7 +1019,7 @@ pub async fn download_ftp_with_options(
 
     // Open data channel FIRST (`EPSV`/`PASV`/`PORT`), then send `REST` immediately before `RETR`
     // per RFC 3659 §5.4.
-    let opener = session.open_data_channel(mode, cancel).await?;
+    let opener = session.open_data_channel(mode, vault, cancel).await?;
     if offset > 0 {
         let (r_code, r_msg) = session.cmd(&format!("REST {offset}"), cancel).await?;
         if r_code != 350 {

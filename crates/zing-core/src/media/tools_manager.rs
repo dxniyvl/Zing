@@ -736,7 +736,7 @@ pub fn extract_zip_filtered(
         file.seek(SeekFrom::Start(eocd_abs - 20))?;
         if file.read_exact(&mut loc).is_ok() && read_u32_le(&loc, 0) == Some(0x0706_4b50) {
             let z64_off = read_u64_le(&loc, 8).unwrap_or(0);
-            if z64_off + 56 <= file_len {
+            if z64_off.checked_add(56).is_some_and(|end| end <= file_len) {
                 let mut z64 = [0u8; 56];
                 file.seek(SeekFrom::Start(z64_off))?;
                 file.read_exact(&mut z64)?;
@@ -883,7 +883,11 @@ pub fn extract_zip_filtered(
             )));
         }
 
-        if entry.local_header_offset + 30 > file_len {
+        if entry
+            .local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > file_len)
+        {
             return Err(CoreError::Media(
                 "ZIP local file header offset out of bounds".to_string(),
             ));
@@ -1033,6 +1037,109 @@ impl Drop for StagingDirGuard {
     }
 }
 
+const MAX_TOOL_REDIRECT_HOPS: usize = 10;
+
+fn is_loopback_tool_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    clean == "localhost"
+        || clean == "127.0.0.1"
+        || clean == "::1"
+}
+
+fn is_allowed_github_tool_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "raw.githubusercontent.com"
+    )
+}
+
+/// Validates that a tool checksum/asset URL (or redirect hop) preserves HTTPS and stays on the
+/// pinned official GitHub release hosts (or the same loopback test host during local tests).
+fn validate_tool_fetch_url(initial: &Url, target: &Url) -> Result<(), CoreError> {
+    let init_host = initial.host_str().unwrap_or_default();
+    let target_host = target.host_str().unwrap_or_default();
+    if is_loopback_tool_host(init_host) {
+        if !matches!(target.scheme(), "http" | "https")
+            || !target_host.eq_ignore_ascii_case(init_host)
+        {
+            return Err(CoreError::Network(format!(
+                "refused tool redirect from loopback '{init_host}' to '{}'",
+                target.origin().ascii_serialization()
+            )));
+        }
+        return Ok(());
+    }
+
+    if target.scheme() != "https" {
+        return Err(CoreError::Network(format!(
+            "refused non-HTTPS tool download URL (scheme '{}')",
+            target.scheme()
+        )));
+    }
+    if !is_allowed_github_tool_host(target_host) && !target_host.eq_ignore_ascii_case(init_host) {
+        return Err(CoreError::Network(format!(
+            "refused tool download redirect to untrusted host '{target_host}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Sends a GET request following at most `MAX_TOOL_REDIRECT_HOPS` redirects while enforcing
+/// HTTPS-only and pinned upstream host validation on every hop.
+async fn send_pinned_tool_get(
+    proxy: Option<&ProxyConfig>,
+    raw_url: &str,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, CoreError> {
+    let initial = Url::parse(raw_url)
+        .map_err(|e| CoreError::InvalidUrl(format!("invalid tool URL '{raw_url}': {e}")))?;
+    validate_tool_fetch_url(&initial, &initial)?;
+
+    let no_redirect = build_http_client_no_redirect_with_proxy(proxy)?;
+    let mut current = initial.clone();
+
+    for _ in 0..=MAX_TOOL_REDIRECT_HOPS {
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            r = no_redirect.get(current.as_str()).send() => {
+                r.map_err(|e| CoreError::Network(format!("tool request failed for '{current}': {e}")))?
+            }
+        };
+
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoreError::Network(format!("tool redirect missing Location header for '{current}'"))
+                })?;
+            let next = current
+                .join(loc.trim())
+                .map_err(|e| CoreError::Network(format!("invalid tool redirect Location: {e}")))?;
+            validate_tool_fetch_url(&initial, &next)?;
+            current = next;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err(CoreError::Network(format!(
+        "tool download exceeded maximum redirect hops ({MAX_TOOL_REDIRECT_HOPS})"
+    )))
+}
+
 /// Follows a `302` redirect on `releases/latest` (never calling `api.github.com`) to lock a
 /// concrete release tag (`.../releases/tag/<TAG>`) and derive matched checksum + asset URLs.
 async fn resolve_locked_release_urls(
@@ -1047,6 +1154,10 @@ async fn resolve_locked_release_urls(
             source.asset_url.clone(),
         ));
     };
+
+    let base = Url::parse(latest_url)
+        .map_err(|e| CoreError::InvalidUrl(format!("invalid latest_release_url: {e}")))?;
+    validate_tool_fetch_url(&base, &base)?;
 
     let probe_client = build_http_client_no_redirect_with_proxy(proxy)?;
     let resp = tokio::select! {
@@ -1068,17 +1179,26 @@ async fn resolve_locked_release_urls(
     if resp.status().is_redirection()
         && let Some(loc_hdr) = resp.headers().get(reqwest::header::LOCATION)
         && let Ok(loc_str) = loc_hdr.to_str()
-        && let Ok(base) = Url::parse(latest_url)
         && let Ok(target) = base.join(loc_str.trim())
-        && let Some((prefix, raw_tag)) = target.path().rsplit_once("/releases/tag/")
     {
-        let tag = raw_tag.trim_matches('/').to_string();
-        if !tag.is_empty() && !tag.contains('/') {
-            let origin = target.origin().ascii_serialization();
-            let dl_base = format!("{origin}{prefix}/releases/download/{tag}");
-            let checksum_url = format!("{dl_base}/{}", source.checksum_filename);
-            let asset_url = format!("{dl_base}/{}", source.asset_filename);
-            return Ok((Some(tag), checksum_url, asset_url));
+        if target.scheme() != base.scheme()
+            || target.host_str() != base.host_str()
+            || target.port_or_known_default() != base.port_or_known_default()
+        {
+            return Err(CoreError::Network(format!(
+                "refused cross-origin or scheme-downgraded latest release redirect to '{}'",
+                target.origin().ascii_serialization()
+            )));
+        }
+        if let Some((prefix, raw_tag)) = target.path().rsplit_once("/releases/tag/") {
+            let tag = raw_tag.trim_matches('/').to_string();
+            if !tag.is_empty() && !tag.contains('/') {
+                let origin = target.origin().ascii_serialization();
+                let dl_base = format!("{origin}{prefix}/releases/download/{tag}");
+                let checksum_url = format!("{dl_base}/{}", source.checksum_filename);
+                let asset_url = format!("{dl_base}/{}", source.asset_filename);
+                return Ok((Some(tag), checksum_url, asset_url));
+            }
         }
     }
 
@@ -1090,15 +1210,12 @@ async fn resolve_locked_release_urls(
 }
 
 async fn fetch_checksum_text(
-    client: &Client,
+    _client: &Client,
+    proxy: Option<&ProxyConfig>,
     url: &str,
     cancel: &CancellationToken,
 ) -> Result<String, CoreError> {
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        r = client.get(url).send() => r.map_err(|e| CoreError::Network(format!("failed to fetch checksum '{url}': {e}")))?,
-    };
+    let resp = send_pinned_tool_get(proxy, url, cancel).await?;
     if !resp.status().is_success() {
         return Err(CoreError::HttpStatus {
             status: resp.status().as_u16(),
@@ -1126,18 +1243,15 @@ async fn fetch_checksum_text(
 
 /// Downloads `url` into `dest_path` while computing its SHA-256 digest in a single streaming pass.
 async fn download_and_hash_asset(
-    client: &Client,
+    _client: &Client,
+    proxy: Option<&ProxyConfig>,
     url: &str,
     dest_path: &Path,
     tool: MediaToolKind,
     events_tx: &broadcast::Sender<ServerEvent>,
     cancel: &CancellationToken,
 ) -> Result<(u64, Option<u64>, String), CoreError> {
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        r = client.get(url).send() => r.map_err(|e| CoreError::Network(format!("failed to download '{url}': {e}")))?,
-    };
+    let resp = send_pinned_tool_get(proxy, url, cancel).await?;
     if !resp.status().is_success() {
         return Err(CoreError::HttpStatus {
             status: resp.status().as_u16(),
@@ -1394,7 +1508,7 @@ impl ToolsManager {
                     sha256: None,
                 })
             } else {
-                let text = fetch_checksum_text(client, &source.checksum_url, &cancel)
+                let text = fetch_checksum_text(client, proxy, &source.checksum_url, &cancel)
                     .await
                     .ok()?;
                 let sha = parse_sha256_checksum(&text, Some(&source.asset_filename)).ok()?;
@@ -1686,7 +1800,7 @@ impl ToolsManager {
         let (release_tag, checksum_url, asset_url) =
             resolve_locked_release_urls(source, proxy, cancel).await?;
 
-        let checksum_text = fetch_checksum_text(client, &checksum_url, cancel).await?;
+        let checksum_text = fetch_checksum_text(client, proxy, &checksum_url, cancel).await?;
         let expected_sha256 =
             parse_sha256_checksum(&checksum_text, Some(&source.asset_filename))?;
 
@@ -1695,6 +1809,7 @@ impl ToolsManager {
 
         let (dl_bytes, total_bytes, actual_sha256) = download_and_hash_asset(
             client,
+            proxy,
             &asset_url,
             &staged_asset_path,
             tool,

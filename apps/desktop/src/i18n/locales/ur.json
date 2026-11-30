@@ -337,5 +337,19 @@
   "about.version": "ورژن",
   "about.author": "تخلیق کار",
   "about.github": "GitHub",
-  "about.license": "لائسنس"
+  "about.license": "لائسنس",
+  "about.updates": "اپ ڈیٹس",
+  "about.checkForUpdates": "اپ ڈیٹ چیک کریں",
+  "about.upToDate": "اپ ٹو ڈیٹ",
+  "about.updateAvailable": "v{latest} دستیاب ہے",
+
+  "update.bannerPrompt": "Zing v{latest} دستیاب ہے (آپ کے پاس v{current} ہے)",
+  "update.updateNow": "ابھی اپ ڈیٹ کریں",
+  "update.download": "ڈاؤن لوڈ کریں",
+  "update.releaseNotes": "ریلیز نوٹس",
+  "update.later": "بعد میں",
+  "update.downloading": "Zing v{latest} ڈاؤن لوڈ ہو رہا ہے…",
+  "update.verifying": "SHA-256 تصدیق…",
+  "update.launching": "انسٹالر شروع ہو رہا ہے…",
+  "update.openReleasePage": "ریلیز صفحہ کھولیں"
 }

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use zing_core::engine::DownloadEngine;
 use zing_ipc::ServerEvent;
 
-use crate::{AppState, dwm};
+use crate::AppState;
 
 pub const TRAY_ID: &str = "zing-tray";
 
@@ -88,11 +88,18 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
                         .get_webview_window("basket")
                         .and_then(|w| w.is_visible().ok())
                         .unwrap_or(false);
+                    let next = !visible;
                     if visible {
                         crate::destroy_basket(app, &state);
                     } else {
                         let _ = crate::show_or_create_basket(app, &state);
                     }
+                    let engine = state.engine.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = engine
+                            .update_settings_async(serde_json::json!({ "show_drop_basket": next }))
+                            .await;
+                    });
                 }
             }
             "tray_clipboard" => {
@@ -107,6 +114,12 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
                         let _ = handles.clipboard_item.set_checked(next);
                     }
                     let _ = app.emit_to("main", "zing://clipboard-watcher-changed", next);
+                    let engine = state.engine.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = engine
+                            .update_settings_async(serde_json::json!({ "clipboard_watcher": next }))
+                            .await;
+                    });
                 }
             }
             "tray_pause_all" => {
@@ -138,16 +151,10 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
     })
 }
 
-/// Restores, resumes suspended WebView2, unminimizes, and focuses the `main` window in `< 16 ms`.
+/// Restores (or recreates) and focuses the `main` window cleanly from the tray or IPC triggers.
 pub fn restore_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        dwm::resume_webview(&win);
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
     if let Some(state) = app.try_state::<Arc<AppState>>() {
-        crate::recompute_telemetry_mode(app, &state);
+        let _ = crate::show_or_create_main_window(app, &state);
     }
 }
 

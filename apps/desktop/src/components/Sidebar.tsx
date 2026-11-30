@@ -116,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {!collapsed && <span className="truncate">{label}</span>}
         </span>
         {!collapsed && (
-          <span className="relative z-10 ml-auto flex items-center gap-1.5">
+          <span className="relative z-10 ms-auto flex items-center gap-1.5">
             {runningDot && (
               <span
                 className="h-1.5 w-1.5 rounded-full bg-[var(--state-completed)]"

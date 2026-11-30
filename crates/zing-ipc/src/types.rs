@@ -472,6 +472,11 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
         || lower.contains("token")
         || lower.contains("secret")
         || lower.contains("password")
+        || lower.contains("session")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("signature")
+        || lower.contains("credential")
 }
 
 /// Helper wrapper for `Debug` formatting header maps with secret header values redacted.

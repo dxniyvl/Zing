@@ -295,16 +295,9 @@ async fn nmh_stdio_relay_end_to_end_expired_403_refresh_and_canary_guard() {
     );
     assert!(server.expire_old_token.load(Ordering::Relaxed));
 
-    // 3. Arm "Refresh Download Address" & verify extension sees active watcher
-    let armed = nmh_call(
-        &mut browser_to_nmh,
-        &mut nmh_to_browser,
-        "r4",
-        "download.arm_link_refresh",
-        json!({ "id": dl_id.to_string() }),
-    )
-    .await;
-    assert_eq!(armed["ok"], true);
+    // 3. Arm "Refresh Download Address" (desktop UI action) & verify extension sees active watcher
+    let armed = engine.arm_link_refresh_async(dl_id).await.expect("arm link refresh");
+    assert_eq!(armed.download_id, dl_id);
 
     let watchers = nmh_call(
         &mut browser_to_nmh,
@@ -378,6 +371,246 @@ async fn nmh_stdio_relay_end_to_end_expired_403_refresh_and_canary_guard() {
     assert_eq!(hex::encode(Sha256::digest(&final_bytes)), expected_sha);
 
     // Cleanly close stdio EOF -> relay exits cleanly
+    drop(browser_to_nmh);
+    relay_handle.await.expect("relay join");
+    shutdown.cancel();
+    pipe_handle.await.expect("pipe join");
+    engine.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn p0_1_nmh_and_pipe_enforce_allowlists_and_redact_proxy_passwords() {
+    use zing_core::ipc_server::dispatch_rpc;
+    use zing_ipc::PipeClient;
+
+    let tmp = std::env::temp_dir().join(format!("zing_p0_1_ipc_{}", Uuid::now_v7()));
+    let db_path = tmp.join("state.db");
+    let save_dir = tmp.join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let engine = Arc::new(
+        DownloadEngine::new(EngineConfig::new(db_path, save_dir.clone())).expect("engine"),
+    );
+
+    // 1. In-process `dispatch_rpc`: configure a proxy with a secret password and verify
+    //    `settings.get` NEVER exposes plaintext password, exposes `has_password: true`,
+    //    and round-tripping `settings.update` with redacted `password: null` preserves the secret.
+    let started_at = std::time::Instant::now();
+    let shutdown = CancellationToken::new();
+
+    let updated = dispatch_rpc(
+        &engine,
+        "settings.update",
+        json!({
+            "default_proxy": {
+                "kind": "http",
+                "host": "proxy.example.test",
+                "port": 8080,
+                "username": "alice",
+                "password": "super-secret-proxy-password",
+                "no_proxy": []
+            }
+        }),
+        started_at,
+        &shutdown,
+    )
+    .await
+    .expect("in-process settings.update");
+    assert!(updated["default_proxy"]["password"].is_null());
+    assert_eq!(updated["default_proxy"]["has_password"], true);
+
+    let fetched = dispatch_rpc(&engine, "settings.get", json!({}), started_at, &shutdown)
+        .await
+        .expect("in-process settings.get");
+    assert!(fetched["default_proxy"]["password"].is_null());
+    assert_eq!(fetched["default_proxy"]["has_password"], true);
+
+    // Round-trip redacted settings (like SettingsModal Save) -> stored secret must remain intact
+    let _ = dispatch_rpc(
+        &engine,
+        "settings.update",
+        json!({ "default_proxy": fetched["default_proxy"] }),
+        started_at,
+        &shutdown,
+    )
+    .await
+    .expect("round-trip redacted proxy");
+    let internal = engine.get_settings_async().await.expect("internal settings");
+    assert_eq!(
+        internal
+            .default_proxy
+            .as_ref()
+            .and_then(|p| p.password.as_deref()),
+        Some("super-secret-proxy-password")
+    );
+
+    // Explicit clear via `has_password: false` must remove stored password
+    let cleared = dispatch_rpc(
+        &engine,
+        "settings.update",
+        json!({
+            "default_proxy": {
+                "kind": "http",
+                "host": "proxy.example.test",
+                "port": 8080,
+                "username": "alice",
+                "password": null,
+                "has_password": false,
+                "no_proxy": []
+            }
+        }),
+        started_at,
+        &shutdown,
+    )
+    .await
+    .expect("explicit clear proxy password");
+    assert_eq!(cleared["default_proxy"]["has_password"], false);
+    let internal_after = engine.get_settings_async().await.expect("internal settings");
+    assert_eq!(
+        internal_after
+            .default_proxy
+            .as_ref()
+            .and_then(|p| p.password.as_deref()),
+        None
+    );
+
+    // 2. Start external Named Pipe + NMH relay
+    let pipe_name = format!(r"\\.\pipe\zing-p0-1-test-{}", Uuid::now_v7());
+    let pipe_engine = engine.clone();
+    let pipe_shutdown = shutdown.clone();
+    let pipe_name_srv = pipe_name.clone();
+    let pipe_handle = tokio::spawn(async move {
+        let _ = serve_named_pipe(pipe_name_srv, pipe_engine, pipe_shutdown).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (mut browser_to_nmh, nmh_stdin) = tokio::io::duplex(64 * 1024);
+    let (nmh_stdout, mut nmh_to_browser) = tokio::io::duplex(64 * 1024);
+    let relay_cfg = RelayConfig {
+        pipe_name: pipe_name.clone(),
+        desktop_exe_path: None,
+        cold_start_timeout: Duration::from_secs(1),
+        default_client: ClientKind::NmhChrome,
+    };
+    let relay_handle = tokio::spawn(async move {
+        run_relay(nmh_stdin, nmh_stdout, relay_cfg)
+            .await
+            .expect("relay clean exit");
+    });
+
+    async fn nmh_raw(
+        tx: &mut tokio::io::DuplexStream,
+        rx: &mut tokio::io::DuplexStream,
+        msg: serde_json::Value,
+    ) -> serde_json::Value {
+        write_native_message(tx, &msg).await.expect("write");
+        read_native_message(rx)
+            .await
+            .expect("read")
+            .expect("some")
+    }
+
+    // 3. Privileged RPCs must be rejected by NMH even when spoofing `client: "ui_main"`
+    for blocked in [
+        "settings.get",
+        "settings.update",
+        "zip.extract",
+        "queue.upsert",
+        "grabber.run",
+        "system.shutdown",
+        "download.arm_link_refresh",
+    ] {
+        let res = nmh_raw(
+            &mut browser_to_nmh,
+            &mut nmh_to_browser,
+            json!({
+                "v": 1,
+                "kind": "req",
+                "id": format!("blk-{blocked}"),
+                "client": "ui_main",
+                "method": blocked,
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(res["ok"], false, "NMH must block {blocked}: {res:?}");
+    }
+
+    // 4. NMH `download.add` must reject `save_dir_override` and `conflict_policy: "overwrite"`
+    let res_dir = nmh_raw(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        json!({
+            "v": 1,
+            "kind": "req",
+            "id": "blk-savedir",
+            "client": "ui_main",
+            "method": "download.add",
+            "params": {
+                "url": "https://example.test/a.bin",
+                "save_dir_override": save_dir.to_string_lossy(),
+                "start_mode": "paused"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(res_dir["ok"], false, "NMH must reject save_dir_override: {res_dir:?}");
+
+    let res_ow = nmh_raw(
+        &mut browser_to_nmh,
+        &mut nmh_to_browser,
+        json!({
+            "v": 1,
+            "kind": "req",
+            "id": "blk-overwrite",
+            "client": "nmh_chrome",
+            "method": "download.add",
+            "params": {
+                "url": "https://example.test/a.bin",
+                "conflict_policy": "overwrite",
+                "start_mode": "paused"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(res_ow["ok"], false, "NMH must reject overwrite: {res_ow:?}");
+
+    // 5. Direct Named Pipe client (even spoofing `ClientKind::UiMain`) must ALSO be blocked
+    //    from privileged UI-only methods & `overwrite`, while legitimate CLI methods succeed.
+    let pipe_client = PipeClient::new(pipe_name);
+    for blocked in ["settings.get", "settings.update", "zip.extract", "queue.upsert", "grabber.run"] {
+        let err = pipe_client
+            .call(ClientKind::UiMain, blocked, json!({}))
+            .await
+            .expect_err(&format!("Named Pipe must block {blocked}"));
+        assert!(
+            err.to_string().contains("not permitted"),
+            "unexpected error for {blocked}: {err}"
+        );
+    }
+
+    let ow_err = pipe_client
+        .call(
+            ClientKind::Cli,
+            "download.add",
+            json!({
+                "url": "https://example.test/b.bin",
+                "conflict_policy": "overwrite",
+                "start_mode": "paused"
+            }),
+        )
+        .await
+        .expect_err("Named Pipe CLI must block overwrite");
+    assert!(ow_err.to_string().contains("overwrite"));
+
+    let ping_ok = pipe_client
+        .call(ClientKind::Cli, "system.ping", json!({}))
+        .await
+        .expect("CLI system.ping must succeed");
+    assert!(ping_ok.get("version").is_some());
+
     drop(browser_to_nmh);
     relay_handle.await.expect("relay join");
     shutdown.cancel();

@@ -21,6 +21,104 @@ pub enum NativeFramingError {
     Io(#[from] std::io::Error),
 }
 
+/// Cancel-safe stateful reader for WebExtension Native Messaging (`u32` LE length-prefixed JSON)
+/// frames.
+///
+/// Unlike [`read_native_message`], partial header/body progress is stored on `self` rather than in
+/// the future's stack frame, so dropping an in-flight [`NativeFrameReader::read_next`] future inside
+/// `tokio::select!` never loses bytes or desynchronizes framing.
+pub struct NativeFrameReader<R> {
+    reader: R,
+    len_buf: [u8; 4],
+    len_pos: usize,
+    expected_len: Option<usize>,
+    body_buf: Vec<u8>,
+    body_pos: usize,
+}
+
+impl<R> Drop for NativeFrameReader<R> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.body_buf);
+    }
+}
+
+impl<R> NativeFrameReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            len_buf: [0u8; 4],
+            len_pos: 0,
+            expected_len: None,
+            body_buf: Vec::new(),
+            body_pos: 0,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.len_buf = [0u8; 4];
+        self.len_pos = 0;
+        self.expected_len = None;
+        zeroize::Zeroize::zeroize(&mut self.body_buf);
+        self.body_buf.clear();
+        self.body_pos = 0;
+    }
+}
+
+impl<R: AsyncRead + Unpin> NativeFrameReader<R> {
+    /// Cancel-safely reads the next Native Messaging JSON frame.
+    ///
+    /// Returns `Ok(None)` on clean EOF before the 4-byte length prefix. If cancelled mid-frame
+    /// (e.g., inside `tokio::select!`), calling `read_next` again resumes at the exact byte offset.
+    pub async fn read_next(&mut self) -> Result<Option<Value>, NativeFramingError> {
+        if self.expected_len.is_none() {
+            while self.len_pos < 4 {
+                let n = self.reader.read(&mut self.len_buf[self.len_pos..]).await?;
+                if n == 0 {
+                    if self.len_pos == 0 {
+                        return Ok(None);
+                    }
+                    self.reset_state();
+                    return Err(NativeFramingError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated native messaging length header",
+                    )));
+                }
+                self.len_pos += n;
+            }
+
+            let frame_len = u32::from_le_bytes(self.len_buf) as usize;
+            if frame_len > MAX_INBOUND_BROWSER_BYTES {
+                self.reset_state();
+                return Err(NativeFramingError::MessageTooLarge {
+                    len: frame_len,
+                    limit: MAX_INBOUND_BROWSER_BYTES,
+                });
+            }
+
+            self.expected_len = Some(frame_len);
+            self.body_buf = vec![0u8; frame_len];
+            self.body_pos = 0;
+        }
+
+        let frame_len = self.expected_len.unwrap_or(0);
+        while self.body_pos < frame_len {
+            let n = self.reader.read(&mut self.body_buf[self.body_pos..]).await?;
+            if n == 0 {
+                self.reset_state();
+                return Err(NativeFramingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated native messaging body",
+                )));
+            }
+            self.body_pos += n;
+        }
+
+        let val = serde_json::from_slice::<Value>(&self.body_buf);
+        self.reset_state();
+        Ok(Some(val?))
+    }
+}
+
 /// Reads one WebExtension Native Messaging length-prefixed (`u32` little-endian) UTF-8 JSON
 /// message from `reader`. Returns `Ok(None)` on clean EOF before the 4-byte header.
 pub async fn read_native_message<R: AsyncRead + Unpin>(
@@ -148,5 +246,56 @@ mod tests {
             read_native_message(&mut r2).await,
             Err(NativeFramingError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[tokio::test]
+    async fn native_frame_reader_is_cancel_safe_across_select_interruptions() {
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut reader = NativeFrameReader::new(rx);
+
+        let msg1 = json!({ "id": "m1", "method": "system.ping", "params": { "seq": 1 } });
+        let msg2 = json!({ "id": "m2", "method": "ext.get_status", "params": { "seq": 2 } });
+        let bytes1 = serde_json::to_vec(&msg1).unwrap();
+        let len1 = (bytes1.len() as u32).to_le_bytes();
+
+        // 1. Write only 2 of the 4 length-prefix bytes, then cancel `read_next()` via `select!`.
+        tx.write_all(&len1[..2]).await.unwrap();
+        let (cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let _ = cancel_tx1.send(());
+        });
+        let cancelled = tokio::select! {
+            _ = cancel_rx1 => true,
+            _ = reader.read_next() => false,
+        };
+        assert!(cancelled, "expected select! to cancel mid-header");
+
+        // 2. Write remaining 2 header bytes + half the JSON body, then cancel again mid-body.
+        let split = bytes1.len() / 2;
+        tx.write_all(&len1[2..]).await.unwrap();
+        tx.write_all(&bytes1[..split]).await.unwrap();
+        let (cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let _ = cancel_tx2.send(());
+        });
+        let cancelled2 = tokio::select! {
+            _ = cancel_rx2 => true,
+            _ = reader.read_next() => false,
+        };
+        assert!(cancelled2, "expected select! to cancel mid-body");
+
+        // 3. Write the rest of msg1 plus a full msg2 — both must decode cleanly with zero corruption.
+        tx.write_all(&bytes1[split..]).await.unwrap();
+        write_native_message(&mut tx, &msg2).await.unwrap();
+
+        let got1 = reader.read_next().await.expect("read1").expect("some1");
+        let got2 = reader.read_next().await.expect("read2").expect("some2");
+        assert_eq!(got1, msg1);
+        assert_eq!(got2, msg2);
+
+        drop(tx);
+        assert!(reader.read_next().await.expect("eof").is_none());
     }
 }

@@ -256,7 +256,10 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
 
     #[cfg(not(windows))]
     {
-        Ok(plaintext.to_vec())
+        let _ = plaintext;
+        Err(CoreError::Internal(
+            "DPAPI credential encryption is only supported on Windows".to_string(),
+        ))
     }
 }
 
@@ -315,7 +318,10 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
 
     #[cfg(not(windows))]
     {
-        Ok(ciphertext.to_vec())
+        let _ = ciphertext;
+        Err(CoreError::Internal(
+            "DPAPI credential decryption is only supported on Windows".to_string(),
+        ))
     }
 }
 

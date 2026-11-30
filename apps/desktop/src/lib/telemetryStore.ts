@@ -221,6 +221,116 @@ class TelemetryStore {
   private rafId: number | null = null;
   private lastRafMs = 0;
 
+  // Visibility-gated pull-polling state (zero ExecuteScript push calls)
+  private pollFetcher: ((inspectedId: string | null) => Promise<ProgressTick>) | null = null;
+  private pollTimer: number | null = null;
+  private pollInFlight = false;
+  private pollHasActive = false;
+  private pollInspectedId: string | null = null;
+  private pollActive = false;
+
+  startPolling(fetcher: (inspectedId: string | null) => Promise<ProgressTick>): () => void {
+    this.stopPolling();
+    this.pollFetcher = fetcher;
+    this.pollActive = true;
+
+    const onVisibilityOrFocus = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        this.clearPollTimer();
+      } else if (this.pollHasActive || this.globalState.activeCount > 0) {
+        this.wakePoll();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onVisibilityOrFocus);
+    }
+
+    if (this.pollHasActive || this.globalState.activeCount > 0) {
+      this.wakePoll();
+    }
+
+    return () => {
+      this.stopPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onVisibilityOrFocus);
+      }
+    };
+  }
+
+  private stopPolling() {
+    this.pollActive = false;
+    this.pollFetcher = null;
+    this.clearPollTimer();
+  }
+
+  private clearPollTimer() {
+    if (this.pollTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  setPollingContext(hasActive: boolean, inspectedId: string | null) {
+    const becameActive = !this.pollHasActive && hasActive;
+    const inspectedChanged = this.pollInspectedId !== inspectedId;
+    this.pollHasActive = hasActive;
+    this.pollInspectedId = inspectedId;
+
+    if (!hasActive && this.globalState.activeCount === 0) {
+      this.clearPollTimer();
+      return;
+    }
+    if (becameActive || (inspectedChanged && hasActive)) {
+      this.wakePoll();
+    }
+  }
+
+  wakePoll() {
+    if (!this.pollActive || !this.pollFetcher) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this.pollInFlight) return;
+    this.clearPollTimer();
+    void this.runPollTick();
+  }
+
+  private async runPollTick() {
+    if (!this.pollActive || !this.pollFetcher || this.pollInFlight) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+
+    this.pollInFlight = true;
+    try {
+      const tick = await this.pollFetcher(this.pollInspectedId);
+      if (this.pollActive) {
+        this.ingestTick(tick);
+      }
+    } catch {
+      // Ignore transient IPC errors while window is closing/reopening
+    } finally {
+      this.pollInFlight = false;
+    }
+
+    if (
+      this.pollActive &&
+      (typeof document === "undefined" || !document.hidden) &&
+      (this.pollHasActive || this.globalState.activeCount > 0) &&
+      typeof window !== "undefined"
+    ) {
+      const delay = this.pollInspectedId ? 60 : 100;
+      this.clearPollTimer();
+      this.pollTimer = window.setTimeout(() => {
+        this.pollTimer = null;
+        void this.runPollTick();
+      }, delay);
+    }
+  }
+
   ingestTick(tick: ProgressTick) {
     let totalDl = 0;
     let totalAll = 0;
@@ -329,11 +439,19 @@ class TelemetryStore {
   /** Snaps an item's metrics & progress bar immediately on discrete state transition. */
   snapItem(id: string, ratio: number, dlBytes: number, totalBytes: number | null, bps = 0) {
     const clamped = Math.max(0, Math.min(1, ratio));
+    const node = this.barNodes.get(id);
+    if (node) {
+      node.currentRatio = clamped;
+      node.targetRatio = clamped;
+      node.el.style.transform = `scaleX(${clamped.toFixed(5)})`;
+    }
+
     if (clamped >= 1 && bps === 0) {
-      // Completed download no longer needs rolling speed/ETA estimators or sparkline ring buffer.
+      // Completed download no longer needs rolling speed/ETA estimators, sparkline, or live map entry.
       this.itemSpeedAvg.delete(id);
       this.itemEtaEst.delete(id);
       this.speedHistory.delete(id);
+      this.items.delete(id);
     } else {
       const avg = this.itemSpeedAvg.get(id);
       if (avg) {
@@ -343,24 +461,19 @@ class TelemetryStore {
       if (etaEst) {
         etaEst.reset();
       }
+      this.items.set(id, {
+        dlBytes,
+        totalBytes,
+        bps,
+        displayBps: Math.round(bps),
+        etaS: null,
+        displayEtaS: null,
+        conn: 0,
+        stagePct: null,
+        ratio: clamped,
+      });
     }
-    this.items.set(id, {
-      dlBytes,
-      totalBytes,
-      bps,
-      displayBps: Math.round(bps),
-      etaS: null,
-      displayEtaS: null,
-      conn: 0,
-      stagePct: null,
-      ratio: clamped,
-    });
-    const node = this.barNodes.get(id);
-    if (node) {
-      node.currentRatio = clamped;
-      node.targetRatio = clamped;
-      node.el.style.transform = `scaleX(${clamped.toFixed(5)})`;
-    }
+
     const listeners = this.itemListeners.get(id);
     if (listeners) {
       for (const fn of listeners) fn();

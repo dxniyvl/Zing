@@ -422,6 +422,38 @@ fn split_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
     Some((raw.to_string(), default_port))
 }
 
+fn format_proxy_uri_with_auth(cfg: &ProxyConfig) -> Result<String, CoreError> {
+    let scheme = match cfg.kind {
+        ProxyKind::Http => "http",
+        ProxyKind::Https => "https",
+        ProxyKind::Socks4 => "socks4",
+        ProxyKind::Socks5 => "socks5h",
+        ProxyKind::System | ProxyKind::None => {
+            return Err(CoreError::Proxy(
+                "cannot format proxy URI for System/None proxy kind".to_string(),
+            ));
+        }
+    };
+    if cfg.port == 0 {
+        return Err(CoreError::Proxy("proxy port must be non-zero".to_string()));
+    }
+    let host = validate_proxy_host(&cfg.host)?;
+
+    let uri = match (cfg.kind, &cfg.username) {
+        (ProxyKind::Socks4, Some(user)) if !user.is_empty() => {
+            let encoded_user = percent_encode_userinfo(user);
+            format!("{scheme}://{encoded_user}@{host}:{}", cfg.port)
+        }
+        (_, Some(user)) if !user.is_empty() => {
+            let encoded_user = percent_encode_userinfo(user);
+            let encoded_pass = percent_encode_userinfo(cfg.password.as_deref().unwrap_or(""));
+            format!("{scheme}://{encoded_user}:{encoded_pass}@{host}:{}", cfg.port)
+        }
+        _ => format!("{scheme}://{host}:{}", cfg.port),
+    };
+    Ok(uri)
+}
+
 fn format_proxy_uri(cfg: &ProxyConfig) -> Result<String, CoreError> {
     let scheme = match cfg.kind {
         ProxyKind::Http => "http",
@@ -480,11 +512,11 @@ fn base_client_builder_with_redirect(
     follow_redirects: bool,
 ) -> Result<reqwest::ClientBuilder, CoreError> {
     let mut builder = Client::builder()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(20))
         .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(2 * 1024 * 1024)
-        .http2_initial_connection_window_size(16 * 1024 * 1024)
+        .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
@@ -523,7 +555,7 @@ fn build_http_client_with_windows_proxy_rules_inner(
         let http_url = rules
             .http_proxy
             .as_ref()
-            .map(format_proxy_uri)
+            .map(format_proxy_uri_with_auth)
             .transpose()?
             .map(|u| Url::parse(&u))
             .transpose()
@@ -531,7 +563,7 @@ fn build_http_client_with_windows_proxy_rules_inner(
         let https_url = rules
             .https_proxy
             .as_ref()
-            .map(format_proxy_uri)
+            .map(format_proxy_uri_with_auth)
             .transpose()?
             .map(|u| Url::parse(&u))
             .transpose()
@@ -540,7 +572,7 @@ fn build_http_client_with_windows_proxy_rules_inner(
             .all_proxy
             .as_ref()
             .or(rules.socks_proxy.as_ref())
-            .map(format_proxy_uri)
+            .map(format_proxy_uri_with_auth)
             .transpose()?
             .map(|u| Url::parse(&u))
             .transpose()
@@ -608,10 +640,15 @@ pub fn build_http_client_no_redirect_with_proxy(
     build_http_client_with_proxy_and_options(proxy_cfg, &[], false)
 }
 
-fn http_client_cache()
--> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Client)>> {
+const MAX_CACHED_HTTP_CLIENTS: usize = 4;
+
+fn http_client_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::Instant, std::time::Instant, Client)>,
+> {
     static CLIENT_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Client)>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, (std::time::Instant, std::time::Instant, Client)>,
+        >,
     > = std::sync::OnceLock::new();
     CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -629,10 +666,11 @@ fn build_http_client_with_proxy_and_options(
     let is_system_proxy = proxy_cfg.is_some_and(|c| c.kind == ProxyKind::System);
 
     if let Some(ref key) = cache_key
-        && let Ok(guard) = http_client_cache().lock()
-        && let Some((created_at, client)) = guard.get(key)
+        && let Ok(mut guard) = http_client_cache().lock()
+        && let Some((created_at, last_used, client)) = guard.get_mut(key)
         && (!is_system_proxy || created_at.elapsed() <= Duration::from_secs(120))
     {
+        *last_used = std::time::Instant::now();
         return Ok(client.clone());
     }
 
@@ -645,10 +683,16 @@ fn build_http_client_with_proxy_and_options(
     if let Some(key) = cache_key
         && let Ok(mut guard) = http_client_cache().lock()
     {
-        if guard.len() >= 16 {
-            guard.clear();
+        if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_HTTP_CLIENTS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
         }
-        guard.insert(key, (std::time::Instant::now(), built.clone()));
+        let now = std::time::Instant::now();
+        guard.insert(key, (now, now, built.clone()));
     }
 
     Ok(built)

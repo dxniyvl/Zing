@@ -242,7 +242,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: -3, transition: exit }}
                   transition={silk}
-                  className="zing-popover absolute right-0 top-8 z-50 w-[232px] rounded-xl p-3 text-xs"
+                  className="zing-popover absolute end-0 top-8 z-50 w-[232px] rounded-xl p-3 text-xs"
                 >
                   <div className="mb-2 flex items-center justify-between">
                     <span className="font-semibold text-[var(--text-primary)]">

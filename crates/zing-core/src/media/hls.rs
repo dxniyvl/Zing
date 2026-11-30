@@ -516,7 +516,7 @@ pub fn parse_media_playlist(
 
         // Media segment URI
         let seg_url = resolve_url(&base, line)?;
-        let seq = media_seq + segments.len() as u64;
+        let seq = media_seq.saturating_add(segments.len() as u64);
         total_duration_secs += pending_duration;
         let discontinuity = std::mem::take(&mut pending_discontinuity);
         segments.push(HlsSegment {

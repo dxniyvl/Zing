@@ -117,6 +117,58 @@ fn same_extension(a: &str, b: &str) -> bool {
 }
 
 /// Computes the byte offsets to verify with 64-byte canary probes given persisted segment spans.
+/// Selects `(offset, len)` canary ranges guaranteed to have been written to `.zingpart`
+/// (strictly inside committed segment ranges), covering short `< 64`-byte files and cases where
+/// segment 0 has 0 committed bytes while later segments already wrote data.
+pub fn select_canary_ranges(segments: &[SegmentSpan], total_downloaded: u64) -> Vec<(u64, usize)> {
+    let mut ranges: Vec<(u64, usize)> = Vec::new();
+    if total_downloaded == 0 {
+        return ranges;
+    }
+
+    if segments.is_empty() {
+        let len = total_downloaded.min(CANARY_LEN as u64) as usize;
+        if len > 0 {
+            ranges.push((0, len));
+        }
+        return ranges;
+    }
+
+    // 1. Prefer segment 0 if committed, else the lowest-offset segment with any committed bytes.
+    let first_seg = segments
+        .iter()
+        .find(|s| s.start_byte == 0 && s.downloaded_bytes > 0)
+        .or_else(|| {
+            segments
+                .iter()
+                .filter(|s| s.downloaded_bytes > 0)
+                .min_by_key(|s| s.start_byte)
+        });
+    if let Some(seg) = first_seg {
+        let len = seg.downloaded_bytes.min(CANARY_LEN as u64) as usize;
+        if len > 0 {
+            ranges.push((seg.start_byte, len));
+        }
+    }
+
+    // 2. When >= 128 bytes are committed, also sample up to 64 bytes at the tail of the highest
+    //    committed segment range so files with all-zero/identical headers are still verified.
+    if total_downloaded >= 128
+        && let Some(best) = segments
+            .iter()
+            .filter(|s| s.downloaded_bytes > 0)
+            .max_by_key(|s| s.start_byte + s.downloaded_bytes)
+    {
+        let tail_len = best.downloaded_bytes.min(CANARY_LEN as u64) as usize;
+        let tail_offset = best.start_byte + best.downloaded_bytes - tail_len as u64;
+        if !ranges.iter().any(|(o, _)| *o == tail_offset) {
+            ranges.push((tail_offset, tail_len));
+        }
+    }
+
+    ranges
+}
+
 /// Only offsets guaranteed to have been written to `.zingpart` (within committed ranges of
 /// segments) are sampled, avoiding sparse zero holes from unstarted segments.
 pub fn select_canary_offsets(segments: &[SegmentSpan], total_downloaded: u64) -> Vec<u64> {
@@ -150,8 +202,8 @@ pub fn select_canary_offsets(segments: &[SegmentSpan], total_downloaded: u64) ->
 
 /// Mandatory 64-byte canary integrity check (`docs/PROTOCOL.md` §4.2):
 /// Before swapping a download's URL and writing new bytes into `.zingpart`, fetches
-/// `Range: bytes=<offset>-<offset+63>` from `candidate_url` and verifies byte-for-byte
-/// equality against the existing `.zingpart` bytes on disk.
+/// `Range: bytes=<offset>-<offset+len-1>` from `candidate_url`, validates `206 Partial Content`
+/// and `Content-Range`, and verifies byte-for-byte equality against `.zingpart` on disk.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_canary_integrity(
     client: &Client,
@@ -164,25 +216,34 @@ pub async fn verify_canary_integrity(
     segments: &[SegmentSpan],
     total_downloaded: u64,
 ) -> Result<(), CoreError> {
-    let offsets = select_canary_offsets(segments, total_downloaded);
-    if offsets.is_empty() {
+    let ranges = select_canary_ranges(segments, total_downloaded);
+    if ranges.is_empty() {
         return Ok(());
     }
 
-    let file_len = match tokio::fs::metadata(part_path).await {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(CoreError::Io(e)),
-    };
-    for offset in offsets {
-        if offset + CANARY_LEN as u64 > file_len {
-            continue;
+    let eff_part_path = crate::storage::file::to_windows_extended_path(part_path);
+    let file_len = tokio::fs::metadata(&eff_part_path)
+        .await
+        .map_err(|e| {
+            CoreError::RemoteFileChanged {
+                expected: format!("existing .zingpart with >= {total_downloaded} committed bytes"),
+                actual: format!("unable to stat .zingpart: {e}"),
+            }
+        })?
+        .len();
+
+    for (offset, len) in ranges {
+        if offset.saturating_add(len as u64) > file_len {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("at least {} bytes in .zingpart", offset + len as u64),
+                actual: format!("truncated .zingpart ({file_len} bytes)"),
+            });
         }
-        let path_clone = part_path.to_path_buf();
+        let path_clone = eff_part_path.clone();
         let disk_bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
             let mut f = std::fs::File::open(&path_clone)?;
             f.seek(SeekFrom::Start(offset))?;
-            let mut buf = vec![0u8; CANARY_LEN];
+            let mut buf = vec![0u8; len];
             f.read_exact(&mut buf)?;
             Ok(buf)
         })
@@ -192,7 +253,7 @@ pub async fn verify_canary_integrity(
         let parsed = Url::parse(candidate_url)
             .map_err(|e| CoreError::InvalidUrl(format!("invalid canary URL: {e}")))?;
         let mut req_headers = apply_request_headers(HeaderMap::new(), headers, cookies, &parsed);
-        let range_val = format!("bytes={}-{}", offset, offset + CANARY_LEN as u64 - 1);
+        let range_val = format!("bytes={}-{}", offset, offset + len as u64 - 1);
         req_headers.insert(
             RANGE,
             HeaderValue::from_str(&range_val)
@@ -219,13 +280,36 @@ pub async fn verify_canary_integrity(
             });
         }
 
-        // Stream strictly up to `CANARY_LEN` bytes so a misbehaving server ignoring the Range end
+        // Validate Content-Range offset so a server ignoring the requested byte offset cannot pass.
+        if let Some(cr_hdr) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            match crate::net::probe::parse_content_range(cr_hdr) {
+                Some(cr) if cr.start == offset => {}
+                Some(cr) => {
+                    return Err(CoreError::RemoteFileChanged {
+                        expected: format!("Content-Range starting at {offset}"),
+                        actual: format!("Content-Range starting at {}", cr.start),
+                    });
+                }
+                None => {
+                    return Err(CoreError::RemoteFileChanged {
+                        expected: format!("valid Content-Range starting at {offset}"),
+                        actual: format!("malformed Content-Range '{cr_hdr}'"),
+                    });
+                }
+            }
+        }
+
+        // Stream strictly up to `len` bytes so a misbehaving server ignoring the Range end
         // can never cause unbounded RAM allocation.
-        let mut remote_bytes = Vec::with_capacity(CANARY_LEN);
-        while remote_bytes.len() < CANARY_LEN {
+        let mut remote_bytes = Vec::with_capacity(len);
+        while remote_bytes.len() < len {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let take = (CANARY_LEN - remote_bytes.len()).min(chunk.len());
+                    let take = (len - remote_bytes.len()).min(chunk.len());
                     remote_bytes.extend_from_slice(&chunk[..take]);
                 }
                 Ok(None) => break,
@@ -235,10 +319,10 @@ pub async fn verify_canary_integrity(
             }
         }
 
-        if remote_bytes.len() < CANARY_LEN || remote_bytes[..CANARY_LEN] != disk_bytes[..] {
+        if remote_bytes.len() < len || remote_bytes[..len] != disk_bytes[..] {
             return Err(CoreError::ChecksumMismatch {
                 expected: hex::encode(&disk_bytes),
-                actual: hex::encode(&remote_bytes[..remote_bytes.len().min(CANARY_LEN)]),
+                actual: hex::encode(&remote_bytes[..remote_bytes.len().min(len)]),
             });
         }
     }
