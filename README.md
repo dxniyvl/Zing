@@ -299,8 +299,10 @@ Deep-dive docs: [Architecture](docs/ARCHITECTURE.md) &middot; [IPC Protocol](doc
 
 Licensed under the [MIT License](LICENSE).
 
+This software uses code of FFmpeg licensed under the LGPLv2.1, and its source can be downloaded from the [Zing Releases page][release-url] (`ffmpeg-9.1.tar.xz` and `lame-3.100.tar.gz`) or upstream ([ffmpeg-9.1.tar.xz](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) / [ffmpeg.org](https://ffmpeg.org)).
+
 Zing bundles or downloads the following third-party components under their respective licenses:
-- **FFmpeg 9.1 (stripped shared build)** (GNU LGPL v2.1+): Built strictly without `--enable-gpl` / `--enable-nonfree` (with LGPL `libmp3lame` for MP3 extraction). Matching FFmpeg and LAME source tarballs, build manifests, `COPYING.LGPLv2.1`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published on the [Zing Releases page][release-url] ([ffmpeg.org](https://ffmpeg.org)).
+- **FFmpeg 9.1 (stripped shared build)** (GNU LGPL v2.1+): Built strictly without `--enable-gpl` / `--enable-nonfree` (with LGPL `libmp3lame` for MP3 extraction). Matching FFmpeg and LAME source tarballs, build manifests, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published on the [Zing Releases page][release-url] ([ffmpeg.org](https://ffmpeg.org)).
 - **QuickJS-NG (`qjs.exe`)** (MIT License): [github.com/quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs)
 - **yt-dlp** (The Unlicense, downloaded on demand by the user into `%LOCALAPPDATA%\Zing\bin\`): [github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)
 

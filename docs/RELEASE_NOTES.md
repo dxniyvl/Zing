@@ -47,8 +47,10 @@ Match the output against `SHA256SUMS.txt`. If SmartScreen appears, click **More 
 
 ## License & Third-Party Attribution
 
+This software uses code of FFmpeg licensed under the LGPLv2.1, and its source can be downloaded from the [Zing v1.1.0 Release assets](https://github.com/dxniyvl/Zing/releases/tag/v1.1.0) (`ffmpeg-9.1.tar.xz` and `lame-3.100.tar.gz`) or upstream ([ffmpeg-9.1.tar.xz](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) / [ffmpeg.org](https://ffmpeg.org)).
+
 - **Zing**: [MIT License](../LICENSE)
-- **FFmpeg 9.1 (stripped shared build + LGPL `libmp3lame`)**: Licensed under **GNU LGPL v2.1+** — matching source tarballs, `COPYING.LGPLv2.1`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published alongside this release at [github.com/dxniyvl/Zing/releases](https://github.com/dxniyvl/Zing/releases).
+- **FFmpeg 9.1 (stripped shared build + LGPL `libmp3lame`)**: Licensed under **GNU LGPL v2.1+** — matching source tarballs (`ffmpeg-9.1.tar.xz`, `lame-3.100.tar.gz`), `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published alongside this release at [github.com/dxniyvl/Zing/releases/tag/v1.1.0](https://github.com/dxniyvl/Zing/releases/tag/v1.1.0).
 - **QuickJS-NG (`qjs.exe`)**: Licensed under the **MIT License** ([github.com/quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs)).
 - **yt-dlp** (downloaded on demand): Released into the public domain (**The Unlicense**).
 
