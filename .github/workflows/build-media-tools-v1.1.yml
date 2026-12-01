@@ -1,0 +1,297 @@
+name: Build Media Tools v1.1 (LGPL FFmpeg 9.1 + QuickJS-NG)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag to upload assets to (e.g. v1.1.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-media-tools:
+    name: Build FFmpeg 9.1 LGPL + QuickJS-NG (win64)
+    runs-on: ubuntu-latest
+
+    env:
+      FFMPEG_VERSION: "9.1"
+      FFMPEG_URL: "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+      LAME_VERSION: "3.100"
+      LAME_URL: "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
+      LAME_SHA256: "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+      QJS_VERSION: "v0.18.0"
+      QJS_URL: "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe"
+
+    steps:
+      - name: Install cross-compilation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            ca-certificates \
+            xz-utils \
+            tar \
+            zip \
+            pkg-config \
+            nasm \
+            yasm \
+            mingw-w64 \
+            gcc-mingw-w64-x86-64-win32 \
+            binutils-mingw-w64-x86-64
+
+          # Prefer win32 thread-model MinGW GCC so libwinpthread-1.dll is never linked.
+          if [ -x /usr/bin/x86_64-w64-mingw32-gcc-win32 ]; then
+            sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
+          fi
+          x86_64-w64-mingw32-gcc --version
+
+      - name: Prepare workspace directories
+        run: |
+          mkdir -p work/src work/deps work/ffmpeg-prefix work/pkg work/out
+
+      - name: Download upstream source tarballs and QuickJS-NG
+        run: |
+          curl -fsSL --retry 3 -o "work/out/ffmpeg-${FFMPEG_VERSION}.tar.xz" "${FFMPEG_URL}"
+          curl -fsSL --retry 3 -o "work/out/lame-${LAME_VERSION}.tar.gz" "${LAME_URL}"
+          echo "${LAME_SHA256}  work/out/lame-${LAME_VERSION}.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 -o "work/out/qjs.exe" "${QJS_URL}"
+          ls -lh work/out/
+
+      - name: Cross-compile static LGPL libmp3lame
+        run: |
+          DEPS_PREFIX="$(realpath work/deps)"
+          tar -xzf "work/out/lame-${LAME_VERSION}.tar.gz" -C work/src
+          cd "work/src/lame-${LAME_VERSION}"
+          CFLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion" \
+          ./configure \
+            --host=x86_64-w64-mingw32 \
+            --prefix="${DEPS_PREFIX}" \
+            --disable-shared \
+            --enable-static \
+            --disable-frontend \
+            --disable-decoder
+          make -j"$(nproc)"
+          make install
+
+      - name: Configure and verify FFmpeg 9.1 LGPL components
+        run: |
+          DEPS_PREFIX="$(realpath work/deps)"
+          FFMPEG_PREFIX="$(realpath work/ffmpeg-prefix)"
+          PKG_DIR="$(realpath work/pkg)"
+          tar -xJf "work/out/ffmpeg-${FFMPEG_VERSION}.tar.xz" -C work/src
+          cd "work/src/ffmpeg-${FFMPEG_VERSION}"
+
+          CONFIGURE_FLAGS=(
+            "--arch=x86_64"
+            "--target-os=mingw32"
+            "--cross-prefix=x86_64-w64-mingw32-"
+            "--pkg-config=pkg-config"
+            "--prefix=${FFMPEG_PREFIX}"
+            "--extra-cflags=-I${DEPS_PREFIX}/include"
+            "--extra-ldflags=-L${DEPS_PREFIX}/lib -static-libgcc"
+            "--extra-ldsoflags=-L${DEPS_PREFIX}/lib -static-libgcc"
+            "--disable-gpl"
+            "--disable-nonfree"
+            "--disable-static"
+            "--enable-shared"
+            "--enable-small"
+            "--disable-debug"
+            "--disable-doc"
+            "--disable-ffplay"
+            "--disable-network"
+            "--disable-autodetect"
+            "--disable-pthreads"
+            "--enable-w32threads"
+            "--disable-everything"
+            "--enable-ffmpeg"
+            "--enable-ffprobe"
+            "--enable-libmp3lame"
+            "--enable-protocol=file,pipe,concat"
+            "--enable-demuxer=mov,matroska,mpegts,concat,flv,ogg,mp3,aac,flac,wav,ac3,eac3,srt,webvtt,ass"
+            "--enable-muxer=mp4,matroska,webm,ipod,mp3,adts,ogg,opus,flac,wav,mpegts,srt,webvtt,ass"
+            "--enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,opus,vorbis,mpegaudio,flac,ac3"
+            "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata"
+            "--enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,mov_text,text"
+            "--enable-encoder=aac,libmp3lame,mov_text,subrip,srt,webvtt,ass,text"
+            "--enable-filter=abuffer,abuffersink,aformat,aresample,anull"
+          )
+
+          printf '%s\n' "${CONFIGURE_FLAGS[@]}" > "${PKG_DIR}/CONFIGURE_FLAGS.txt"
+          ./configure "${CONFIGURE_FLAGS[@]}"
+
+          # Verify strict LGPL license and required CLI/library macros in ffbuild/config.h
+          grep -Eq '^#define CONFIG_GPL 0$' ffbuild/config.h
+          grep -Eq '^#define CONFIG_NONFREE 0$' ffbuild/config.h
+          grep -Eq '^#define CONFIG_FFMPEG 1$' ffbuild/config.h
+          grep -Eq '^#define CONFIG_FFPROBE 1$' ffbuild/config.h
+          grep -Eq '^#define CONFIG_LIBMP3LAME 1$' ffbuild/config.h
+
+          # Verify all critical components in ffbuild/config_components.h
+          REQUIRED_COMPONENTS=(
+            CONFIG_FILE_PROTOCOL
+            CONFIG_PIPE_PROTOCOL
+            CONFIG_CONCAT_PROTOCOL
+            CONFIG_MOV_DEMUXER
+            CONFIG_MATROSKA_DEMUXER
+            CONFIG_MPEGTS_DEMUXER
+            CONFIG_CONCAT_DEMUXER
+            CONFIG_FLV_DEMUXER
+            CONFIG_OGG_DEMUXER
+            CONFIG_MP3_DEMUXER
+            CONFIG_AAC_DEMUXER
+            CONFIG_FLAC_DEMUXER
+            CONFIG_WAV_DEMUXER
+            CONFIG_SRT_DEMUXER
+            CONFIG_WEBVTT_DEMUXER
+            CONFIG_ASS_DEMUXER
+            CONFIG_MP4_MUXER
+            CONFIG_MATROSKA_MUXER
+            CONFIG_WEBM_MUXER
+            CONFIG_IPOD_MUXER
+            CONFIG_MP3_MUXER
+            CONFIG_ADTS_MUXER
+            CONFIG_OGG_MUXER
+            CONFIG_OPUS_MUXER
+            CONFIG_MPEGTS_MUXER
+            CONFIG_SRT_MUXER
+            CONFIG_WEBVTT_MUXER
+            CONFIG_ASS_MUXER
+            CONFIG_H264_PARSER
+            CONFIG_HEVC_PARSER
+            CONFIG_VP8_PARSER
+            CONFIG_VP9_PARSER
+            CONFIG_AV1_PARSER
+            CONFIG_AAC_PARSER
+            CONFIG_AAC_LATM_PARSER
+            CONFIG_OPUS_PARSER
+            CONFIG_VORBIS_PARSER
+            CONFIG_MPEGAUDIO_PARSER
+            CONFIG_FLAC_PARSER
+            CONFIG_AAC_ADTSTOASC_BSF
+            CONFIG_H264_MP4TOANNEXB_BSF
+            CONFIG_HEVC_MP4TOANNEXB_BSF
+            CONFIG_VP9_SUPERFRAME_BSF
+            CONFIG_EXTRACT_EXTRADATA_BSF
+            CONFIG_AAC_DECODER
+            CONFIG_AAC_LATM_DECODER
+            CONFIG_OPUS_DECODER
+            CONFIG_VORBIS_DECODER
+            CONFIG_MP3_DECODER
+            CONFIG_MP3FLOAT_DECODER
+            CONFIG_FLAC_DECODER
+            CONFIG_PCM_S16LE_DECODER
+            CONFIG_SUBRIP_DECODER
+            CONFIG_WEBVTT_DECODER
+            CONFIG_ASS_DECODER
+            CONFIG_MOV_TEXT_DECODER
+            CONFIG_AAC_ENCODER
+            CONFIG_LIBMP3LAME_ENCODER
+            CONFIG_MOV_TEXT_ENCODER
+            CONFIG_SUBRIP_ENCODER
+            CONFIG_WEBVTT_ENCODER
+            CONFIG_ASS_ENCODER
+            CONFIG_ABUFFER_FILTER
+            CONFIG_ABUFFERSINK_FILTER
+            CONFIG_AFORMAT_FILTER
+            CONFIG_ARESAMPLE_FILTER
+            CONFIG_ANULL_FILTER
+          )
+
+          missing=0
+          for sym in "${REQUIRED_COMPONENTS[@]}"; do
+            if ! grep -Eq "^#define ${sym} 1$" ffbuild/config_components.h; then
+              echo "::error::Missing or disabled FFmpeg component: ${sym}"
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Build, strip, and audit DLL imports
+        run: |
+          FFMPEG_PREFIX="$(realpath work/ffmpeg-prefix)"
+          cd "work/src/ffmpeg-${FFMPEG_VERSION}"
+          make -j"$(nproc)"
+          make install
+
+          test -f "${FFMPEG_PREFIX}/bin/ffmpeg.exe"
+          test -f "${FFMPEG_PREFIX}/bin/ffprobe.exe"
+
+          x86_64-w64-mingw32-strip --strip-unneeded \
+            "${FFMPEG_PREFIX}/bin/"*.exe \
+            "${FFMPEG_PREFIX}/bin/"*.dll
+
+          echo "=== Packaged FFmpeg binaries & DLLs ==="
+          ls -lh "${FFMPEG_PREFIX}/bin/"
+
+          bad_deps=0
+          for bin in "${FFMPEG_PREFIX}/bin/"*.exe "${FFMPEG_PREFIX}/bin/"*.dll; do
+            echo "--- Imports for $(basename "${bin}") ---"
+            imports="$(x86_64-w64-mingw32-objdump -p "${bin}" | grep -i 'DLL Name:' || true)"
+            echo "${imports}"
+            if echo "${imports}" | grep -Eqi 'libgcc|libwinpthread|libstdc'; then
+              echo "::error::Unbundled MinGW runtime DLL detected in ${bin}"
+              bad_deps=1
+            fi
+          done
+          if [ "${bad_deps}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Package zing-ffmpeg-win64-lgpl.zip and generate SHA-256 sums
+        run: |
+          mkdir -p work/pkg/bin
+          cp work/ffmpeg-prefix/bin/*.exe work/pkg/bin/
+          cp work/ffmpeg-prefix/bin/*.dll work/pkg/bin/
+          cp "work/src/ffmpeg-${FFMPEG_VERSION}/COPYING.LGPLv2.1" work/pkg/COPYING.LGPLv2.1
+          cp "work/src/lame-${LAME_VERSION}/COPYING" work/pkg/COPYING
+
+          {
+            echo "FFmpeg version: ${FFMPEG_VERSION} (LGPL v2.1+)"
+            echo "LAME version: ${LAME_VERSION} (LGPL v2+, statically linked)"
+            echo "Target: x86_64-w64-mingw32"
+            echo "QuickJS-NG version: ${QJS_VERSION}"
+            echo "Built at (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo ""
+            echo "./configure flags:"
+            cat work/pkg/CONFIGURE_FLAGS.txt
+          } > work/pkg/BUILD_INFO.txt
+          rm -f work/pkg/CONFIGURE_FLAGS.txt
+
+          (
+            cd work/pkg
+            zip -9 -r ../out/zing-ffmpeg-win64-lgpl.zip \
+              bin/ffmpeg.exe \
+              bin/ffprobe.exe \
+              bin/*.dll \
+              COPYING.LGPLv2.1 \
+              COPYING \
+              BUILD_INFO.txt
+          )
+
+          (
+            cd work/out
+            sha256sum zing-ffmpeg-win64-lgpl.zip qjs.exe > MEDIA_TOOLS_SHA256SUMS.txt
+            cat MEDIA_TOOLS_SHA256SUMS.txt
+          )
+          ls -lh work/out/
+
+      - name: Upload media tools workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zing-media-tools-v1.1-win64
+          path: work/out/*
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub release (optional)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" work/out/* --clobber
