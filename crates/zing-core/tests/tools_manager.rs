@@ -21,9 +21,10 @@ use zing_core::media::{
     ZipExtractTarget, detect_ytdlp_js_runtime_arg_for, extract_zip_filtered, is_valid_sha256_hex,
     load_managed_manifest, managed_ffmpeg_dir, managed_ffmpeg_path, managed_ffprobe_path,
     managed_quickjs_path, managed_ytdlp_path, parse_sha256_checksum, resolve_ffmpeg_binary_in,
-    resolve_ffmpeg_binary_with_dirs, resolve_ffprobe_binary_with_dirs, resolve_quickjs_binary_in,
-    resolve_quickjs_binary_with_dirs, resolve_ytdlp_binary_in, validate_configured_quickjs_path,
-    verify_quickjs_binary,
+    resolve_ffmpeg_binary_in_dirs, resolve_ffmpeg_binary_with_dirs,
+    resolve_ffprobe_binary_in_dirs, resolve_ffprobe_binary_with_dirs, resolve_quickjs_binary_in,
+    resolve_quickjs_binary_in_dirs, resolve_quickjs_binary_with_dirs, resolve_ytdlp_binary_in,
+    validate_configured_quickjs_path, verify_quickjs_binary,
 };
 use zing_core::{DownloadEngine, EngineConfig};
 use zing_ipc::{
@@ -1137,5 +1138,75 @@ fn resolver_priority_custom_managed_bundled_path() {
             Some(path_os)
         ),
         Some(custom_ffp)
+    );
+}
+
+#[test]
+fn resolver_priority_tools_dir_resource_dir_beats_exe_dir_beats_path() {
+    let bins = mock_tool_binaries();
+    let tmp = TempDir::new().expect("tmp");
+
+    let managed_dir = tmp.path().join("managed");
+    let resource_dir = tmp.path().join("resources");
+    let exe_dir = tmp.path().join("portable-exe");
+    let path_dir = tmp.path().join("sys-path");
+    std::fs::create_dir_all(&managed_dir).expect("managed_dir");
+    std::fs::create_dir_all(resource_dir.join("tools")).expect("resource_tools");
+    std::fs::create_dir_all(exe_dir.join("tools")).expect("exe_tools");
+    std::fs::create_dir_all(&path_dir).expect("path_dir");
+
+    let qjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+
+    // Seed PATH only
+    let path_qjs = path_dir.join(qjs_name);
+    let path_ffm = path_dir.join(ffmpeg_name);
+    let path_ffp = path_dir.join(ffprobe_name);
+    std::fs::write(&path_qjs, &bins.quickjs_bytes).expect("write path qjs");
+    std::fs::write(&path_ffm, &bins.ffmpeg_bytes).expect("write path ffm");
+    std::fs::write(&path_ffp, &bins.ffprobe_bytes).expect("write path ffp");
+    let path_os = path_dir.as_os_str();
+
+    // Seed <exe_dir>/tools/<bin> -> beats PATH
+    let exe_qjs = exe_dir.join("tools").join(qjs_name);
+    let exe_ffm = exe_dir.join("tools").join(ffmpeg_name);
+    let exe_ffp = exe_dir.join("tools").join(ffprobe_name);
+    std::fs::write(&exe_qjs, &bins.quickjs_bytes).expect("write exe qjs");
+    std::fs::write(&exe_ffm, &bins.ffmpeg_bytes).expect("write exe ffm");
+    std::fs::write(&exe_ffp, &bins.ffprobe_bytes).expect("write exe ffp");
+
+    assert_eq!(
+        resolve_quickjs_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some((exe_qjs, MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some((exe_ffm, MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some(exe_ffp)
+    );
+
+    // Seed <resource_dir>/tools/<bin> -> beats <exe_dir>/tools/<bin>
+    let res_qjs = resource_dir.join("tools").join(qjs_name);
+    let res_ffm = resource_dir.join("tools").join(ffmpeg_name);
+    let res_ffp = resource_dir.join("tools").join(ffprobe_name);
+    std::fs::write(&res_qjs, &bins.quickjs_bytes).expect("write res qjs");
+    std::fs::write(&res_ffm, &bins.ffmpeg_bytes).expect("write res ffm");
+    std::fs::write(&res_ffp, &bins.ffprobe_bytes).expect("write res ffp");
+
+    assert_eq!(
+        resolve_quickjs_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some((res_qjs, MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some((res_ffm, MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_in_dirs(None, Some(&managed_dir), Some(&resource_dir), Some(&exe_dir), Some(path_os)),
+        Some(res_ffp)
     );
 }

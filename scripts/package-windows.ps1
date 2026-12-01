@@ -91,13 +91,25 @@ foreach ($tool in $ForbiddenBundledTools) {
     }
 }
 
-$BundledResourcesBin = Join-Path $Root "apps\desktop\src-tauri\resources\bin"
-if (Test-Path $BundledResourcesBin) {
-    foreach ($tool in $ForbiddenBundledTools) {
-        $forbiddenResource = Join-Path $BundledResourcesBin $tool
-        if (Test-Path $forbiddenResource) {
-            throw "Forbidden unbundled tool found in bundled resources ($forbiddenResource); remove it before packaging."
-        }
+$BundledResourcesTools = Join-Path $Root "apps\desktop\src-tauri\resources\tools"
+if (-not (Test-Path $BundledResourcesTools)) {
+    throw "Bundled media tools directory not found: $BundledResourcesTools"
+}
+foreach ($requiredTool in @("ffmpeg.exe", "ffprobe.exe", "qjs.exe")) {
+    $reqPath = Join-Path $BundledResourcesTools $requiredTool
+    if (-not (Test-Path $reqPath)) {
+        throw "Required bundled media tool missing: $reqPath"
+    }
+}
+$ForbiddenBundledArchives = Get-ChildItem -Path (Join-Path $Root "apps\desktop\src-tauri") -Recurse -File -Include "*.tar.xz", "*.tar.gz" -ErrorAction SilentlyContinue
+if ($ForbiddenBundledArchives) {
+    $badArchives = ($ForbiddenBundledArchives | ForEach-Object { $_.FullName }) -join ", "
+    throw "Forbidden source tarball(s) found inside src-tauri ($badArchives); remove before packaging."
+}
+foreach ($tool in $ForbiddenBundledTools) {
+    $forbiddenResource = Join-Path $BundledResourcesTools $tool
+    if (Test-Path $forbiddenResource) {
+        throw "Forbidden unbundled tool found in bundled resources ($forbiddenResource); remove it before packaging."
     }
 }
 
@@ -181,16 +193,17 @@ if (Test-Path $PortableDir) { Remove-Item $PortableDir -Recurse -Force }
 if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
 
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $PortableDir "tools") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "extension") -Force | Out-Null
 
 Copy-Item (Join-Path $ReleaseDir "zing-desktop.exe") (Join-Path $PortableDir "zing-desktop.exe") -Force
 foreach ($bin in $CompanionBins) {
     Copy-Item (Join-Path $StageBin $bin) (Join-Path $PortableDir "bin\$bin") -Force
 }
-if (Test-Path $BundledResourcesBin) {
-    Get-ChildItem -Path $BundledResourcesBin -Force | Where-Object { $_.Name -ne ".gitkeep" } | ForEach-Object {
-        Copy-Item $_.FullName (Join-Path $PortableDir "bin\$($_.Name)") -Recurse -Force
-    }
+Get-ChildItem -Path $BundledResourcesTools -File | Where-Object {
+    $_.Name -ne ".gitkeep" -and $_.Name -notlike "*.tar.*" -and ($ForbiddenBundledTools -notcontains $_.Name)
+} | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $PortableDir "tools\$($_.Name)") -Force
 }
 Copy-Item (Join-Path $StageExt "chrome") (Join-Path $PortableDir "extension\chrome") -Recurse -Force
 Copy-Item (Join-Path $StageExt "firefox") (Join-Path $PortableDir "extension\firefox") -Recurse -Force

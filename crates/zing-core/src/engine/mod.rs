@@ -73,6 +73,8 @@ pub struct EngineConfig {
     pub power_executor: Arc<dyn PowerActionExecutor>,
     /// Optional override for the managed media tools directory (defaults to `%LOCALAPPDATA%\Zing\bin`).
     pub managed_tools_dir: Option<PathBuf>,
+    /// Optional bundled app resources directory (e.g. Tauri `app.path().resource_dir()`).
+    pub resource_dir: Option<PathBuf>,
     /// Optional override for upstream managed tool endpoints (used in deterministic tests).
     pub tool_endpoints: Option<crate::media::ToolEndpoints>,
     /// Optional extra DER root CA certificates trusted by HTTP clients (used in tests/private CAs).
@@ -96,6 +98,7 @@ impl EngineConfig {
             trigger_post_action_on_all_failed: false,
             power_executor: WindowsPowerExecutor::arc(),
             managed_tools_dir: None,
+            resource_dir: None,
             tool_endpoints: None,
             extra_ca_der: Vec::new(),
         }
@@ -349,18 +352,19 @@ impl DownloadEngine {
             .clone()
             .unwrap_or_else(crate::media::default_managed_tools_dir);
         let tool_endpoints = cfg.tool_endpoints.clone().unwrap_or_default();
-        let tools_manager = Arc::new(crate::media::ToolsManager::new(
-            managed_tools_dir.clone(),
-            tool_endpoints,
-        ));
+        let tools_manager = Arc::new(
+            crate::media::ToolsManager::new(managed_tools_dir.clone(), tool_endpoints)
+                .with_resource_dir(cfg.resource_dir.clone()),
+        );
         let initial_ytdlp_bin = crate::media::resolve_ytdlp_binary_in(
             runtime_settings.ytdlp_path.as_deref(),
             Some(&managed_tools_dir),
         )
         .map(|(p, _)| p);
-        let initial_quickjs_bin = crate::media::resolve_quickjs_binary_in(
+        let initial_quickjs_bin = crate::media::resolve_quickjs_binary_with_resources(
             runtime_settings.quickjs_path.as_deref(),
             Some(&managed_tools_dir),
+            cfg.resource_dir.as_deref(),
         )
         .map(|(p, _)| p);
 
@@ -449,11 +453,12 @@ impl DownloadEngine {
         Ok(Self { inner })
     }
 
-    /// Returns whether `ffmpeg` is currently resolved via custom path, managed dir, or `PATH`.
+    /// Returns whether `ffmpeg` is currently resolved via custom path, managed dir, bundled tools, or `PATH`.
     pub fn ffmpeg_available(&self) -> bool {
-        crate::media::resolve_ffmpeg_binary_in(
+        crate::media::resolve_ffmpeg_binary_with_resources(
             self.inner.ffmpeg_path().as_deref(),
             Some(self.inner.tools_manager.managed_dir()),
+            self.inner.tools_manager.resource_dir(),
         )
         .is_some()
     }
@@ -508,9 +513,10 @@ impl DownloadEngine {
 
     /// Asynchronously verifies `(quickjs_available, quickjs_version)` inside a Job Object with timeout.
     pub async fn quickjs_status_async(&self) -> (bool, Option<String>) {
-        let Some((bin_path, _)) = crate::media::resolve_quickjs_binary_in(
+        let Some((bin_path, _)) = crate::media::resolve_quickjs_binary_with_resources(
             self.inner.quickjs_path().as_deref(),
             Some(self.inner.tools_manager.managed_dir()),
+            self.inner.tools_manager.resource_dir(),
         ) else {
             if let Ok(mut g) = self.inner.quickjs_status.lock() {
                 *g = YtDlpStatusCache::default();
@@ -663,6 +669,7 @@ impl DownloadEngine {
                 ephemeral_session,
                 quickjs_cfg.as_deref(),
                 Some(managed_dir),
+                self.inner.tools_manager.resource_dir(),
             )
             .await;
         }
@@ -722,6 +729,7 @@ impl DownloadEngine {
             false,
             quickjs_cfg.as_deref(),
             Some(managed_dir),
+            self.inner.tools_manager.resource_dir(),
         )
         .await
     }
@@ -3342,6 +3350,7 @@ impl EngineInner {
             ytdlp_path: self.ytdlp_path(),
             quickjs_path: self.quickjs_path(),
             managed_tools_dir: Some(self.tools_manager.managed_dir().to_path_buf()),
+            resource_dir: self.tools_manager.resource_dir().map(Path::to_path_buf),
             active_ytdlp_global: self.active_ytdlp_global.clone(),
             active_ytdlp_queue,
             pending_sync_commits: self.pending_sync_commits.clone(),

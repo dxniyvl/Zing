@@ -5,10 +5,10 @@ Bundled stripped LGPL **FFmpeg 9.1** and **QuickJS-NG (`qjs.exe`)**, smaller on-
 ## What's New in v1.1.0
 
 ### Bundled Stripped LGPL FFmpeg & QuickJS-NG Runtime
-- **Ready out of the box**: Both Windows installers (NSIS `.exe` / WiX `.msi`) and the Portable `.zip` now bundle Zing's stripped LGPL **FFmpeg 9.1** (`bin\ffmpeg\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`) and **QuickJS-NG** (`bin\qjs.exe`) staged from `apps\desktop\src-tauri\resources\bin\`.
+- **Ready out of the box**: Both Windows installers (NSIS `.exe` / WiX `.msi`) and the Portable `.zip` bundle Zing's stripped LGPL **FFmpeg 9.1** (`tools\ffmpeg.exe`, `tools\ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`) and **QuickJS-NG** (`tools\qjs.exe`) staged from `apps\desktop\src-tauri\resources\tools\`.
 - **On-demand `yt-dlp` (~23 MB)**: First launch only prompts to download **`yt-dlp.exe`** (~23 MB, SHA-256 verified against `SHA2-256SUMS`), instead of pulling Deno + full upstream FFmpeg builds (~100 MB).
-- **`Bundled` tool source & cleanup**: `tools.status` resolves tools in `custom > managed > bundled > path` order (`yt-dlp` stays `custom > managed > path`), legacy `AppSettings.deno_path` deserializes cleanly, and installing or updating QuickJS removes any leftover `%LOCALAPPDATA%\Zing\bin\deno.exe`.
-- **Reproducible media tool builds & source compliance**: `.github/workflows/build-media-tools-v1.1.yml` produces `zing-ffmpeg-win64-lgpl.zip`, `qjs.exe`, `MEDIA_TOOLS_SHA256SUMS.txt`, and publishes matching FFmpeg/LAME source tarballs and build info on `https://github.com/dxniyvl/Zing/releases`.
+- **`Bundled` tool source & cleanup**: `tools.status` resolves tools in `custom > managed > bundled > path` order (checking `<resource_dir>\tools\` and `<exe_dir>\tools\`), while `yt-dlp` stays `custom > managed > path`; legacy `AppSettings.deno_path` deserializes cleanly, and installing or updating QuickJS removes any leftover `%LOCALAPPDATA%\Zing\bin\deno.exe`.
+- **Reproducible media tool builds & source compliance**: `.github/workflows/build-media-tools-v1.1.yml` produces `zing-ffmpeg-win64-lgpl.zip`, `qjs.exe`, `MEDIA_TOOLS_SHA256SUMS.txt`, and publishes matching FFmpeg/LAME source tarballs on `https://github.com/dxniyvl/Zing/releases`.
 
 ---
 
@@ -16,9 +16,9 @@ Bundled stripped LGPL **FFmpeg 9.1** and **QuickJS-NG (`qjs.exe`)**, smaller on-
 
 | File | Recommended For | Notes |
 | :--- | :--- | :--- |
-| **`Zing_1.1.0_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `bin\` FFmpeg + QuickJS-NG. |
-| **`Zing_1.1.0_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `bin\` FFmpeg + QuickJS-NG. |
-| **`Zing-v1.1.0-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `bin\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
+| **`Zing_1.1.0_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing_1.1.0_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing-v1.1.0-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `tools\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
 | **`Zing-Extension-v1.1.0-chrome.zip`** | Chrome / Edge / Brave | Standalone unpacked MV3 extension archive (also included inside all desktop packages under `extension\`). |
 | **`Zing-Extension-v1.1.0-firefox.xpi`** | Firefox 140+ | Standalone Firefox WebExtension package (also included inside all desktop packages under `extension\`). |
 | **`zing-ffmpeg-win64-lgpl.zip`** / **`qjs.exe`** / **`MEDIA_TOOLS_SHA256SUMS.txt`** | Standalone / managed media tools | Prebuilt stripped LGPL FFmpeg 9.1 + QuickJS-NG binaries, checksums, and matching FFmpeg/LAME source tarballs for LGPL v2.1 compliance. |

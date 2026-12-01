@@ -17,8 +17,8 @@ apps/desktop/src-tauri/WixTools/
 apps/desktop/src-tauri/nsis/*
 !apps/desktop/src-tauri/nsis/hooks.nsh
 apps/desktop/src-tauri/bundle-stage/
-apps/desktop/src-tauri/resources/bin/*
-!apps/desktop/src-tauri/resources/bin/.gitkeep
+apps/desktop/src-tauri/resources/tools/*.exe
+apps/desktop/src-tauri/resources/tools/*.dll
 apps/extension/signed/
 
 # Compiled binaries, installers, packages, debug symbols

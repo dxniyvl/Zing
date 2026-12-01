@@ -24,7 +24,7 @@
     "active": true,
     "targets": ["nsis", "msi"],
     "resources": {
-      "resources/bin/": "bin/"
+      "resources/tools/": "tools/"
     },
     "publisher": "dxniyvl",
     "category": "Utility",

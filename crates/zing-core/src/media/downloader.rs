@@ -23,7 +23,9 @@ use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
 use crate::media::aes128::{Aes128CbcDecryptWriter, decrypt_aes_128_cbc_pkcs7};
 use crate::media::dash::{parse_mpd, parse_mpd_metadata_only};
-use crate::media::ffmpeg::{MuxRequest, mux_media_streams, resolve_ffmpeg_binary, run_ffmpeg_concat};
+use crate::media::ffmpeg::{
+    MuxRequest, mux_media_streams, resolve_ffmpeg_binary_with_resources, run_ffmpeg_concat,
+};
 use crate::media::hls::{
     HlsKeyInfo, HlsSegment, effective_segment_iv, is_master_playlist, parse_master_playlist,
     parse_media_playlist,
@@ -2023,6 +2025,8 @@ pub async fn run_hls_dash_download(
     part_path: &Path,
     media_selection: Option<&MediaSelection>,
     ffmpeg_configured_path: Option<&str>,
+    managed_tools_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     client: &Client,
     proxy: Option<&ProxyConfig>,
     headers: &HashMap<String, String>,
@@ -2039,12 +2043,15 @@ pub async fn run_hls_dash_download(
     max_retries: u32,
     retry_base_ms: u64,
 ) -> Result<(), CoreError> {
-    let ffmpeg_bin = resolve_ffmpeg_binary(ffmpeg_configured_path).ok_or_else(|| {
-        CoreError::FfmpegMissing(
-            "ffmpeg.exe not found on PATH or in Settings; required to mux HLS/DASH streams"
-                .to_string(),
-        )
-    })?;
+    let ffmpeg_bin =
+        resolve_ffmpeg_binary_with_resources(ffmpeg_configured_path, managed_tools_dir, resource_dir)
+            .map(|(p, _)| p)
+            .ok_or_else(|| {
+                CoreError::FfmpegMissing(
+                    "ffmpeg.exe not found on PATH, in bundled tools, or in Settings; required to mux HLS/DASH streams"
+                        .to_string(),
+                )
+            })?;
 
     let manifest_origin = parse_http_url(&summary.url)?;
     let (final_url, manifest_body) = fetch_text(

@@ -113,14 +113,14 @@ Grab the latest build from the **[GitHub Releases page][release-url]**. Every de
 
 Zing ships ready for HLS/DASH remuxing and YouTube JavaScript challenge solving out of the box, while keeping `yt-dlp` updated independently on demand:
 
-- **Bundled in Installer & Portable ZIP (`<install_dir>\bin\`):**
-  - Stripped LGPL **FFmpeg 9.1** (`bin\ffmpeg\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`) for lossless HLS/DASH muxing, audio extraction, MP3 splitting, subtitle embedding, and probing
-  - **QuickJS-NG** (`bin\qjs.exe`) passed via `--js-runtimes quickjs:<path>` for fast, lightweight YouTube challenge solving
+- **Bundled in Installer & Portable ZIP (`<install_dir>\tools\`):**
+  - Stripped LGPL **FFmpeg 9.1** (`tools\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`) for lossless HLS/DASH muxing, audio extraction, MP3 splitting, subtitle embedding, and probing
+  - **QuickJS-NG** (`tools\qjs.exe`) passed via `--js-runtimes quickjs:<path>` for fast, lightweight YouTube challenge solving
 - **Downloaded on Demand (`%LOCALAPPDATA%\Zing\bin\`):**
   - On first launch, if `yt-dlp.exe` (~23 MB) is not yet installed, Zing shows a compact banner with **Install Missing** and **Later**. One click locks the official release tag, verifies `SHA2-256SUMS`, smoke-tests, and installs `yt-dlp.exe` atomically.
 - **Updates & Overrides:** Open **Settings -> General -> Media Tools** to inspect versions and sources (`Custom`, `Managed`, `Bundled`, `System PATH`), update tools via `MEDIA_TOOLS_SHA256SUMS.txt` / `SHA2-256SUMS`, or set custom paths.
 - **Lookup Order:**
-  - `ffmpeg` / `ffprobe` / `qjs.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> `<install_dir>\bin\` (Bundled) -> System `PATH`
+  - `ffmpeg` / `ffprobe` / `qjs.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> `<install_dir>\tools\` (Bundled) -> System `PATH`
   - `yt-dlp.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> System `PATH` (e.g., `winget install yt-dlp.yt-dlp`)
 
 ---
@@ -279,13 +279,12 @@ cargo test
 pnpm test
 pnpm build
 
-# (Optional for installers/portable ZIPs) Stage prebuilt QuickJS-NG & stripped LGPL FFmpeg:
-#   apps\desktop\src-tauri\resources\bin\qjs.exe
-#   apps\desktop\src-tauri\resources\bin\ffmpeg\{ffmpeg.exe,ffprobe.exe,*.dll,COPYING.LGPLv2.1}
+# Stage prebuilt QuickJS-NG & stripped LGPL FFmpeg binaries in:
+#   apps\desktop\src-tauri\resources\tools\{qjs.exe,ffmpeg.exe,ffprobe.exe,*.dll,COPYING.LGPLv2.1,COPYING,NOTICE.txt}
 # Obtain matching verified builds from GitHub Releases or run `.github/workflows/build-media-tools-v1.1.yml`.
 
 # Package NSIS (.exe), WiX (.msi), Portable (.zip), and browser extensions
-# (`resources/bin/` is bundled into `bin/` in both installers and the Portable ZIP)
+# (`resources/tools/` is bundled into `tools/` in both installers and the Portable ZIP)
 pnpm package:windows
 
 # Or package Portable (.zip) only

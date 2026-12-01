@@ -26,7 +26,7 @@ use zing_ipc::{
 
 use crate::error::CoreError;
 use crate::media::ffmpeg::{
-    resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, verify_ffmpeg_version,
+    resolve_ffmpeg_binary_with_resources, spawn_in_kill_on_close_job, verify_ffmpeg_version,
     verify_ffprobe_binary, wait_with_bounded_output,
 };
 use crate::media::ytdlp::{resolve_ytdlp_binary_in, verify_ytdlp_binary};
@@ -270,14 +270,46 @@ pub fn validate_configured_quickjs_path(raw: &str) -> Result<Option<PathBuf>, Co
     Ok(Some(candidate))
 }
 
+fn bundled_quickjs_candidates(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    exe_name: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(res) = resource_dir {
+        out.push(res.join("tools").join(exe_name));
+        out.push(res.join("bin").join(exe_name));
+    }
+    if let Some(dir) = exe_dir {
+        out.push(dir.join("tools").join(exe_name));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(parent) = dir.parent()
+        {
+            out.push(parent.join("tools").join(exe_name));
+        }
+        out.push(dir.join("bin").join(exe_name));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        {
+            out.push(dir.join(exe_name));
+        }
+    }
+    out
+}
+
 /// Resolves `quickjs` (`qjs.exe`) binary path and source in strict priority:
 /// 1. Explicit user-configured path (`AppSettings.quickjs_path`)
 /// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\qjs.exe`)
-/// 3. Bundled installation directory (`<exe_dir>\bin\qjs.exe`)
-/// 4. System `PATH` (`qjs.exe`)
-pub fn resolve_quickjs_binary_with_dirs(
+/// 3. Bundled app resources (`<resource_dir>\tools\qjs.exe`)
+/// 4. Portable folder next to executable (`<exe_dir>\tools\qjs.exe`, with legacy `bin\` fallback)
+/// 5. System `PATH` (`qjs.exe`)
+pub fn resolve_quickjs_binary_in_dirs(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     exe_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, MediaToolSource)> {
@@ -297,19 +329,9 @@ pub fn resolve_quickjs_binary_with_dirs(
     }
 
     let exe_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
-    if let Some(dir) = exe_dir {
-        let primary = dir.join("bin").join(exe_name);
-        if primary.is_file() && validate_quickjs_executable(&primary).is_ok() {
-            return Some((primary, MediaToolSource::Bundled));
-        }
-        if dir
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-        {
-            let sibling = dir.join(exe_name);
-            if sibling.is_file() && validate_quickjs_executable(&sibling).is_ok() {
-                return Some((sibling, MediaToolSource::Bundled));
-            }
+    for candidate in bundled_quickjs_candidates(resource_dir, exe_dir, exe_name) {
+        if candidate.is_file() && validate_quickjs_executable(&candidate).is_ok() {
+            return Some((candidate, MediaToolSource::Bundled));
         }
     }
 
@@ -326,28 +348,60 @@ pub fn resolve_quickjs_binary_with_dirs(
 }
 
 /// Resolves `quickjs` (`qjs.exe`) binary path and source using an explicit `exe_dir` and `PATH`.
+pub fn resolve_quickjs_binary_with_dirs(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    resolve_quickjs_binary_in_dirs(configured_path, managed_dir, None, exe_dir, path_env)
+}
+
+/// Resolves `quickjs` (`qjs.exe`) binary path and source using an explicit `exe_dir` and `PATH`.
 pub fn resolve_quickjs_binary_with_exe_dir(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<(PathBuf, MediaToolSource)> {
     let path_env = std::env::var_os("PATH");
-    resolve_quickjs_binary_with_dirs(configured_path, managed_dir, exe_dir, path_env.as_deref())
+    resolve_quickjs_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        None,
+        exe_dir,
+        path_env.as_deref(),
+    )
+}
+
+/// Resolves `quickjs` (`qjs.exe`) binary path and source using `resource_dir`, `current_exe`, and `PATH`.
+pub fn resolve_quickjs_binary_with_resources(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    resolve_quickjs_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        resource_dir,
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+    )
 }
 
 /// Resolves `quickjs` (`qjs.exe`) binary path and source in strict priority:
 /// 1. Explicit user-configured path (`AppSettings.quickjs_path`)
 /// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\qjs.exe`)
-/// 3. Bundled installation directory (`<exe_dir>\bin\qjs.exe`)
+/// 3. Bundled installation directory (`tools\qjs.exe` or legacy `bin\qjs.exe`)
 /// 4. System `PATH` (`qjs.exe`)
 pub fn resolve_quickjs_binary_in(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Option<(PathBuf, MediaToolSource)> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_quickjs_binary_with_exe_dir(configured_path, managed_dir, exe_dir.as_deref())
+    resolve_quickjs_binary_with_resources(configured_path, managed_dir, None)
 }
 
 /// Resolves `quickjs` binary path: configured -> managed -> bundled -> `PATH`.
@@ -1574,6 +1628,7 @@ fn normalize_version_token(raw: &str) -> String {
 /// Serialized manager for installing, updating, verifying, and querying managed media tools.
 pub struct ToolsManager {
     managed_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
     endpoints: ToolEndpoints,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     installing: Arc<AtomicBool>,
@@ -1585,12 +1640,22 @@ impl ToolsManager {
     pub fn new(managed_dir: PathBuf, endpoints: ToolEndpoints) -> Self {
         Self {
             managed_dir,
+            resource_dir: None,
             endpoints,
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             installing: Arc::new(AtomicBool::new(false)),
             active_cancel: Arc::new(Mutex::new(None)),
             upstream_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_resource_dir(mut self, resource_dir: Option<PathBuf>) -> Self {
+        self.resource_dir = resource_dir;
+        self
+    }
+
+    pub fn resource_dir(&self) -> Option<&Path> {
+        self.resource_dir.as_deref()
     }
 
     pub fn managed_dir(&self) -> &Path {
@@ -1691,8 +1756,16 @@ impl ToolsManager {
         let manifest = load_managed_manifest(&self.managed_dir);
 
         let ytdlp_resolved = resolve_ytdlp_binary_in(ytdlp_cfg, Some(&self.managed_dir));
-        let ffmpeg_resolved = resolve_ffmpeg_binary_in(ffmpeg_cfg, Some(&self.managed_dir));
-        let quickjs_resolved = resolve_quickjs_binary_in(quickjs_cfg, Some(&self.managed_dir));
+        let ffmpeg_resolved = resolve_ffmpeg_binary_with_resources(
+            ffmpeg_cfg,
+            Some(&self.managed_dir),
+            self.resource_dir.as_deref(),
+        );
+        let quickjs_resolved = resolve_quickjs_binary_with_resources(
+            quickjs_cfg,
+            Some(&self.managed_dir),
+            self.resource_dir.as_deref(),
+        );
 
         let http_client = if check_updates {
             proxy

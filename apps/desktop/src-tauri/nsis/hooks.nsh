@@ -5,11 +5,11 @@
 ;   on clean uninstall (preserving user data during in-place upgrades).
 
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe'
+  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe'
+  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

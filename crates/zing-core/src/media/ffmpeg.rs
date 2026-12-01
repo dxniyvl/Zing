@@ -247,17 +247,38 @@ pub async fn verify_ffmpeg_binary(bin: &Path) -> Result<(), CoreError> {
     verify_ffmpeg_version(bin).await.map(|_| ())
 }
 
-fn resolve_bundled_ffmpeg_tool(exe_dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    let mut dirs = vec![
-        exe_dir.join("bin").join("ffmpeg"),
-        exe_dir.join("bin").join("ffmpeg").join("bin"),
-    ];
-    if exe_dir
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-    {
-        dirs.push(exe_dir.join("ffmpeg"));
-        dirs.push(exe_dir.join("ffmpeg").join("bin"));
+fn resolve_bundled_ffmpeg_tool(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    binary_name: &str,
+) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(res) = resource_dir {
+        dirs.push(res.join("tools"));
+        dirs.push(res.join("tools").join("ffmpeg"));
+        dirs.push(res.join("bin").join("ffmpeg"));
+        dirs.push(res.join("bin").join("ffmpeg").join("bin"));
+    }
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("tools"));
+        dirs.push(dir.join("tools").join("ffmpeg"));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(parent) = dir.parent()
+        {
+            dirs.push(parent.join("tools"));
+            dirs.push(parent.join("tools").join("ffmpeg"));
+        }
+        dirs.push(dir.join("bin").join("ffmpeg"));
+        dirs.push(dir.join("bin").join("ffmpeg").join("bin"));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        {
+            dirs.push(dir.join("ffmpeg"));
+            dirs.push(dir.join("ffmpeg").join("bin"));
+        }
     }
     let expected = if binary_name.starts_with("ffprobe") {
         "ffprobe"
@@ -276,11 +297,13 @@ fn resolve_bundled_ffmpeg_tool(exe_dir: &Path, binary_name: &str) -> Option<Path
 /// Resolves `ffmpeg` binary path and source in strict priority:
 /// 1. Explicit user-configured path (`AppSettings.ffmpeg_path`)
 /// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\ffmpeg\ffmpeg.exe`)
-/// 3. Bundled installation directory (`<exe_dir>\bin\ffmpeg\ffmpeg.exe` or `<exe_dir>\bin\ffmpeg\bin\ffmpeg.exe`)
-/// 4. System `PATH`
-pub fn resolve_ffmpeg_binary_with_dirs(
+/// 3. Bundled app resources (`<resource_dir>\tools\ffmpeg.exe`)
+/// 4. Portable folder next to executable (`<exe_dir>\tools\ffmpeg.exe`, with legacy `bin\ffmpeg\` fallback)
+/// 5. System `PATH`
+pub fn resolve_ffmpeg_binary_in_dirs(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     exe_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, MediaToolSource)> {
@@ -304,9 +327,7 @@ pub fn resolve_ffmpeg_binary_with_dirs(
         return Some((managed, MediaToolSource::Managed));
     }
 
-    if let Some(dir) = exe_dir
-        && let Some(bundled) = resolve_bundled_ffmpeg_tool(dir, exe_name)
-    {
+    if let Some(bundled) = resolve_bundled_ffmpeg_tool(resource_dir, exe_dir, exe_name) {
         return Some((bundled, MediaToolSource::Bundled));
     }
 
@@ -323,28 +344,56 @@ pub fn resolve_ffmpeg_binary_with_dirs(
 }
 
 /// Resolves `ffmpeg` binary path and source using an explicit `exe_dir` and `PATH`.
+pub fn resolve_ffmpeg_binary_with_dirs(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    resolve_ffmpeg_binary_in_dirs(configured_path, managed_dir, None, exe_dir, path_env)
+}
+
+/// Resolves `ffmpeg` binary path and source using an explicit `exe_dir` and `PATH`.
 pub fn resolve_ffmpeg_binary_with_exe_dir(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<(PathBuf, MediaToolSource)> {
     let path_env = std::env::var_os("PATH");
-    resolve_ffmpeg_binary_with_dirs(configured_path, managed_dir, exe_dir, path_env.as_deref())
+    resolve_ffmpeg_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        None,
+        exe_dir,
+        path_env.as_deref(),
+    )
 }
 
-/// Resolves `ffmpeg` binary path and source in strict priority:
-/// 1. Explicit user-configured path (`AppSettings.ffmpeg_path`)
-/// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\ffmpeg\ffmpeg.exe`)
-/// 3. Bundled installation directory (`<exe_dir>\bin\ffmpeg\ffmpeg.exe` or `<exe_dir>\bin\ffmpeg\bin\ffmpeg.exe`)
-/// 4. System `PATH`
-pub fn resolve_ffmpeg_binary_in(
+/// Resolves `ffmpeg` binary path and source using `resource_dir`, `current_exe`, and `PATH`.
+pub fn resolve_ffmpeg_binary_with_resources(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Option<(PathBuf, MediaToolSource)> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_ffmpeg_binary_with_exe_dir(configured_path, managed_dir, exe_dir.as_deref())
+    let path_env = std::env::var_os("PATH");
+    resolve_ffmpeg_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        resource_dir,
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+/// Resolves `ffmpeg` binary path and source using default `current_exe` and `PATH`.
+pub fn resolve_ffmpeg_binary_in(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    resolve_ffmpeg_binary_with_resources(configured_path, managed_dir, None)
 }
 
 /// Resolves `ffmpeg` binary path: configured -> managed -> bundled -> `PATH`.
@@ -353,9 +402,10 @@ pub fn resolve_ffmpeg_binary(configured_path: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Resolves `ffprobe` binary path: sibling of configured `ffmpeg` -> managed -> bundled -> `PATH`.
-pub fn resolve_ffprobe_binary_with_dirs(
+pub fn resolve_ffprobe_binary_in_dirs(
     configured_ffmpeg_path: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     exe_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -385,9 +435,7 @@ pub fn resolve_ffprobe_binary_with_dirs(
         return Some(managed);
     }
 
-    if let Some(dir) = exe_dir
-        && let Some(bundled) = resolve_bundled_ffmpeg_tool(dir, probe_name)
-    {
+    if let Some(bundled) = resolve_bundled_ffmpeg_tool(resource_dir, exe_dir, probe_name) {
         return Some(bundled);
     }
 
@@ -404,16 +452,46 @@ pub fn resolve_ffprobe_binary_with_dirs(
 }
 
 /// Resolves `ffprobe` binary path using an explicit `exe_dir` and `PATH`.
+pub fn resolve_ffprobe_binary_with_dirs(
+    configured_ffmpeg_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    resolve_ffprobe_binary_in_dirs(configured_ffmpeg_path, managed_dir, None, exe_dir, path_env)
+}
+
+/// Resolves `ffprobe` binary path using an explicit `exe_dir` and `PATH`.
 pub fn resolve_ffprobe_binary_with_exe_dir(
     configured_ffmpeg_path: Option<&str>,
     managed_dir: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH");
-    resolve_ffprobe_binary_with_dirs(
+    resolve_ffprobe_binary_in_dirs(
         configured_ffmpeg_path,
         managed_dir,
+        None,
         exe_dir,
+        path_env.as_deref(),
+    )
+}
+
+/// Resolves `ffprobe` binary path using `resource_dir`, `current_exe`, and `PATH`.
+pub fn resolve_ffprobe_binary_with_resources(
+    configured_ffmpeg_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    resolve_ffprobe_binary_in_dirs(
+        configured_ffmpeg_path,
+        managed_dir,
+        resource_dir,
+        exe_dir.as_deref(),
         path_env.as_deref(),
     )
 }
@@ -423,10 +501,7 @@ pub fn resolve_ffprobe_binary_in(
     configured_ffmpeg_path: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_ffprobe_binary_with_exe_dir(configured_ffmpeg_path, managed_dir, exe_dir.as_deref())
+    resolve_ffprobe_binary_with_resources(configured_ffmpeg_path, managed_dir, None)
 }
 
 /// Resolves `ffprobe` binary path: sibling of configured `ffmpeg` -> managed -> bundled -> `PATH`.

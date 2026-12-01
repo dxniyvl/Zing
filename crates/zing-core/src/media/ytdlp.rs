@@ -28,10 +28,11 @@ use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
 use crate::media::downloader::compute_stream_key;
 use crate::media::ffmpeg::{
-    JobObjectGuard, resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, wait_with_bounded_output,
+    JobObjectGuard, resolve_ffmpeg_binary_with_resources, spawn_in_kill_on_close_job,
+    wait_with_bounded_output,
 };
 use crate::media::tools_manager::{
-    default_managed_tools_dir, managed_ytdlp_path, resolve_quickjs_binary_in,
+    default_managed_tools_dir, managed_ytdlp_path, resolve_quickjs_binary_with_resources,
 };
 use crate::net::proxy::{percent_encode_userinfo, validate_proxy_host};
 use crate::storage::db::StateDb;
@@ -979,16 +980,17 @@ fn has_executable_on_path_or_bin(stem: &str) -> bool {
     false
 }
 
-/// Computes the `--js-runtimes` argument for `yt-dlp`.
-///
-/// Whenever QuickJS-NG (`qjs.exe`) is resolved (custom, managed `%LOCALAPPDATA%\Zing\bin\qjs.exe`,
-/// or `PATH`), passes explicit `quickjs:<path>` (mandatory because `yt-dlp` does not enable QuickJS
-/// by default). If QuickJS is missing, falls back to `deno` (if present on `PATH`/bin) -> `node` -> `bun`.
-pub fn detect_ytdlp_js_runtime_arg_for(
+/// Computes the `--js-runtimes` argument for `yt-dlp`, checking custom, managed, bundled
+/// (`<resource_dir>\tools\qjs.exe`, `<exe_dir>\tools\qjs.exe`), and `PATH`.
+/// If QuickJS is missing, falls back to `deno` (if present on `PATH`/bin) -> `node` -> `bun`.
+pub fn detect_ytdlp_js_runtime_arg_with_resources(
     quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Option<String> {
-    if let Some((qjs_bin, _)) = resolve_quickjs_binary_in(quickjs_path_cfg, managed_dir) {
+    if let Some((qjs_bin, _)) =
+        resolve_quickjs_binary_with_resources(quickjs_path_cfg, managed_dir, resource_dir)
+    {
         return Some(format!("quickjs:{}", qjs_bin.display()));
     }
     if has_executable_on_path_or_bin("deno") {
@@ -1003,9 +1005,17 @@ pub fn detect_ytdlp_js_runtime_arg_for(
     None
 }
 
-/// Detects the default `--js-runtimes` argument using default managed dir and `PATH`.
+/// Computes the `--js-runtimes` argument for `yt-dlp` without an explicit `resource_dir`.
+pub fn detect_ytdlp_js_runtime_arg_for(
+    quickjs_path_cfg: Option<&str>,
+    managed_dir: Option<&Path>,
+) -> Option<String> {
+    detect_ytdlp_js_runtime_arg_with_resources(quickjs_path_cfg, managed_dir, None)
+}
+
+/// Detects the default `--js-runtimes` argument using default managed dir, exe dir, and `PATH`.
 pub fn detect_ytdlp_js_runtime_arg() -> Option<String> {
-    detect_ytdlp_js_runtime_arg_for(None, None)
+    detect_ytdlp_js_runtime_arg_with_resources(None, None, None)
 }
 
 fn apply_common_ytdlp_args(
@@ -1016,6 +1026,7 @@ fn apply_common_ytdlp_args(
     ephemeral_session: bool,
     quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Result<(), CoreError> {
     // Force UTF-8 and unbuffered stdout/stderr on Windows so non-ASCII paths never emit OEM/ANSI
     // bytes and piped progress lines flush immediately.
@@ -1027,7 +1038,9 @@ fn apply_common_ytdlp_args(
         cmd.arg("--no-cache-dir");
     }
 
-    if let Some(js_rt) = detect_ytdlp_js_runtime_arg_for(quickjs_path_cfg, managed_dir) {
+    if let Some(js_rt) =
+        detect_ytdlp_js_runtime_arg_with_resources(quickjs_path_cfg, managed_dir, resource_dir)
+    {
         cmd.arg("--js-runtimes").arg(js_rt);
     }
 
@@ -1113,6 +1126,7 @@ pub async fn extract_ytdlp_manifest(
     ephemeral_session: bool,
     quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Result<MediaManifestSummary, CoreError> {
     validate_ytdlp_executable(ytdlp_bin)?;
     let parsed_url = validate_http_target_url(raw_url)?;
@@ -1136,6 +1150,7 @@ pub async fn extract_ytdlp_manifest(
         ephemeral_session,
         quickjs_path_cfg,
         managed_dir,
+        resource_dir,
     )?;
     // Mandatory `--` separator prevents argument injection from hostile URLs.
     cmd.arg("--").arg(parsed_url.as_str());
@@ -1814,6 +1829,7 @@ pub async fn extract_ytdlp_playlist(
     ephemeral_session: bool,
     quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
 ) -> Result<MediaPlaylistSummary, CoreError> {
     validate_ytdlp_executable(ytdlp_bin)?;
     let parsed_url = validate_http_target_url(raw_url)?;
@@ -1839,6 +1855,7 @@ pub async fn extract_ytdlp_playlist(
         ephemeral_session,
         quickjs_path_cfg,
         managed_dir,
+        resource_dir,
     )?;
     cmd.arg("--").arg(parsed_url.as_str());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2127,6 +2144,7 @@ pub async fn run_ytdlp_download(
     ffmpeg_path_cfg: Option<&str>,
     quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     proxy: Option<&ProxyConfig>,
     headers: &HashMap<String, String>,
     cookies: &[CookieSpec],
@@ -2215,7 +2233,8 @@ pub async fn run_ytdlp_download(
     let needs_ffmpeg = is_audio_only || !validated_sub_langs.is_empty() || !is_audio_only;
     let resolved_ffmpeg = check_ytdlp_ffmpeg_requirement(
         needs_ffmpeg,
-        resolve_ffmpeg_binary_in(ffmpeg_path_cfg, managed_dir).map(|(p, _)| p),
+        resolve_ffmpeg_binary_with_resources(ffmpeg_path_cfg, managed_dir, resource_dir)
+            .map(|(p, _)| p),
     )?;
 
     let mut final_output_path: Option<PathBuf>;
@@ -2314,6 +2333,7 @@ pub async fn run_ytdlp_download(
             ephemeral_session,
             quickjs_path_cfg,
             managed_dir,
+            resource_dir,
         )?;
 
         let _info_json_guard = match cached_info_json.as_deref() {
@@ -2962,6 +2982,58 @@ mod tests {
             detect_ytdlp_js_runtime_arg_for(None, Some(tmp.path())),
             Some(format!("quickjs:{}", qjs_path.display()))
         );
+
+        // Verify `<resource_dir>/tools/qjs.exe` and `<resource_dir>/tools/ffmpeg.exe` resolution + argv injection
+        let res_root = tmp.path().join("res");
+        let tools_dir = res_root.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("create tools_dir");
+        let res_qjs = tools_dir.join(qjs_name);
+        let ffm_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let res_ffm = tools_dir.join(ffm_name);
+        std::fs::write(&res_qjs, b"stub qjs").expect("write res qjs");
+        std::fs::write(&res_ffm, b"stub ffmpeg").expect("write res ffmpeg");
+
+        let empty_managed = tmp.path().join("empty-managed");
+        std::fs::create_dir_all(&empty_managed).expect("empty_managed");
+        assert_eq!(
+            detect_ytdlp_js_runtime_arg_with_resources(
+                None,
+                Some(&empty_managed),
+                Some(&res_root)
+            ),
+            Some(format!("quickjs:{}", res_qjs.display()))
+        );
+        let resolved_ffm =
+            resolve_ffmpeg_binary_with_resources(None, Some(&empty_managed), Some(&res_root))
+                .map(|(p, _)| p);
+        assert_eq!(resolved_ffm.as_deref(), Some(res_ffm.as_path()));
+        assert_eq!(
+            resolved_ffm.as_ref().and_then(|p| p.parent()),
+            Some(tools_dir.as_path())
+        );
+
+        let mut cmd = Command::new("yt-dlp");
+        apply_common_ytdlp_args(
+            &mut cmd,
+            &HashMap::new(),
+            None,
+            None,
+            false,
+            None,
+            Some(&empty_managed),
+            Some(&res_root),
+        )
+        .expect("apply_common_ytdlp_args");
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let js_idx = argv
+            .iter()
+            .position(|a| a == "--js-runtimes")
+            .expect("--js-runtimes must be present");
+        assert_eq!(argv[js_idx + 1], format!("quickjs:{}", res_qjs.display()));
     }
 
     #[test]
