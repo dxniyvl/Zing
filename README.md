@@ -35,6 +35,7 @@
 
 ## Features
 
+- **Tiny ~60–70 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (while retaining lossless muxing, MP3/M4A extraction, and subtitle embedding) and paired it with **QuickJS-NG** — keeping the entire installed package including `yt-dlp` and the video grabber around **60–70 MB** on disk.
 - **Faster file downloads:** Splits downloads into up to 32 parallel connections so large files finish faster.
 - **Pause and resume anytime:** Pick up right where you left off after a pause, restart, or expired link.
 - **Download YouTube and web videos:** Save 4K videos, playlists, subtitles, or MP3/M4A audio straight from your browser.
@@ -114,10 +115,10 @@ Grab the latest build from the **[GitHub Releases page][release-url]**. Every de
 Zing ships ready for HLS/DASH remuxing and YouTube JavaScript challenge solving out of the box, while keeping `yt-dlp` updated independently on demand:
 
 - **Bundled in Installer & Portable ZIP (`<install_dir>\tools\`):**
-  - Stripped LGPL **FFmpeg 9.1** (`tools\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`) for lossless HLS/DASH muxing, audio extraction, MP3 splitting, subtitle embedding, and probing
-  - **QuickJS-NG** (`tools\qjs.exe`) passed via `--js-runtimes quickjs:<path>` for fast, lightweight YouTube challenge solving
+  - Stripped LGPL **FFmpeg 9.1** (~4.8 MB on disk, trimmed down from ~200 MB upstream builds: `tools\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`) for lossless HLS/DASH muxing, audio extraction, MP3 splitting, subtitle embedding, and probing
+  - **QuickJS-NG** (`tools\qjs.exe`, ~1.8 MB) passed via `--js-runtimes quickjs:<path>` for fast, lightweight YouTube challenge solving
 - **Downloaded on Demand (`%LOCALAPPDATA%\Zing\bin\`):**
-  - On first launch, if `yt-dlp.exe` (~23 MB) is not yet installed, Zing shows a compact banner with **Install Missing** and **Later**. One click locks the official release tag, verifies `SHA2-256SUMS`, smoke-tests, and installs `yt-dlp.exe` atomically.
+  - On first launch, if `yt-dlp.exe` (~23 MB) is not yet installed, Zing shows a compact banner with **Install Missing** and **Later**. One click locks the official release tag, verifies `SHA2-256SUMS`, smoke-tests, and installs `yt-dlp.exe` atomically — keeping the entire setup including `yt-dlp` and stripped FFmpeg around **60–70 MB** total on disk.
 - **Updates & Overrides:** Open **Settings -> General -> Media Tools** to inspect versions and sources (`Custom`, `Managed`, `Bundled`, `System PATH`), update tools via `MEDIA_TOOLS_SHA256SUMS.txt` / `SHA2-256SUMS`, or set custom paths.
 - **Lookup Order:**
   - `ffmpeg` / `ffprobe` / `qjs.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> `<install_dir>\tools\` (Bundled) -> System `PATH`
