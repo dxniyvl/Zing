@@ -131,7 +131,19 @@ jobs:
           grep -Eq '^#define CONFIG_FFPROBE 1$' config.h
           grep -Eq '^#define CONFIG_LIBMP3LAME 1$' config.h
 
-          # Verify all critical components in ffbuild/config_components.h (or config.h)
+          # Verify all critical components in config_components.h / config.h
+          CONFIG_FILES=()
+          for cfg in config_components.h ffbuild/config_components.h config.h ffbuild/config.h; do
+            if [ -f "${cfg}" ]; then
+              CONFIG_FILES+=("${cfg}")
+            fi
+          done
+          if [ "${#CONFIG_FILES[@]}" -eq 0 ]; then
+            echo "::error::No FFmpeg config headers found after configure"
+            ls -la . ffbuild/ || true
+            exit 1
+          fi
+          echo "Verifying FFmpeg components against: ${CONFIG_FILES[*]}"
           REQUIRED_COMPONENTS=(
             CONFIG_FILE_PROTOCOL
             CONFIG_PIPE_PROTOCOL
@@ -202,7 +214,7 @@ jobs:
 
           missing=0
           for sym in "${REQUIRED_COMPONENTS[@]}"; do
-            if ! grep -Eq "^#define ${sym} 1$" ffbuild/config_components.h config.h; then
+            if ! grep -Eq "^#define ${sym} 1$" "${CONFIG_FILES[@]}"; then
               echo "::error::Missing or disabled FFmpeg component: ${sym}"
               missing=1
             fi
