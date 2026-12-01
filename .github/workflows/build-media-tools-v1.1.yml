@@ -116,22 +116,22 @@ jobs:
             "--enable-muxer=mp4,matroska,webm,ipod,mp3,adts,ogg,opus,flac,wav,mpegts,srt,webvtt,ass"
             "--enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,opus,vorbis,mpegaudio,flac,ac3"
             "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata"
-            "--enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,mov_text,text"
-            "--enable-encoder=aac,libmp3lame,mov_text,subrip,srt,webvtt,ass,text"
-            "--enable-filter=abuffer,abuffersink,aformat,aresample,anull"
+            "--enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,movtext,text"
+            "--enable-encoder=aac,libmp3lame,movtext,subrip,srt,webvtt,ass,text"
+            "--enable-filter=aformat,aresample,anull"
           )
 
           printf '%s\n' "${CONFIGURE_FLAGS[@]}" > "${PKG_DIR}/CONFIGURE_FLAGS.txt"
           ./configure "${CONFIGURE_FLAGS[@]}"
 
-          # Verify strict LGPL license and required CLI/library macros in ffbuild/config.h
-          grep -Eq '^#define CONFIG_GPL 0$' ffbuild/config.h
-          grep -Eq '^#define CONFIG_NONFREE 0$' ffbuild/config.h
-          grep -Eq '^#define CONFIG_FFMPEG 1$' ffbuild/config.h
-          grep -Eq '^#define CONFIG_FFPROBE 1$' ffbuild/config.h
-          grep -Eq '^#define CONFIG_LIBMP3LAME 1$' ffbuild/config.h
+          # Verify strict LGPL license and required CLI/library macros in config.h
+          grep -Eq '^#define CONFIG_GPL 0$' config.h
+          grep -Eq '^#define CONFIG_NONFREE 0$' config.h
+          grep -Eq '^#define CONFIG_FFMPEG 1$' config.h
+          grep -Eq '^#define CONFIG_FFPROBE 1$' config.h
+          grep -Eq '^#define CONFIG_LIBMP3LAME 1$' config.h
 
-          # Verify all critical components in ffbuild/config_components.h
+          # Verify all critical components in ffbuild/config_components.h (or config.h)
           REQUIRED_COMPONENTS=(
             CONFIG_FILE_PROTOCOL
             CONFIG_PIPE_PROTOCOL
@@ -188,15 +188,13 @@ jobs:
             CONFIG_SUBRIP_DECODER
             CONFIG_WEBVTT_DECODER
             CONFIG_ASS_DECODER
-            CONFIG_MOV_TEXT_DECODER
+            CONFIG_MOVTEXT_DECODER
             CONFIG_AAC_ENCODER
             CONFIG_LIBMP3LAME_ENCODER
-            CONFIG_MOV_TEXT_ENCODER
+            CONFIG_MOVTEXT_ENCODER
             CONFIG_SUBRIP_ENCODER
             CONFIG_WEBVTT_ENCODER
             CONFIG_ASS_ENCODER
-            CONFIG_ABUFFER_FILTER
-            CONFIG_ABUFFERSINK_FILTER
             CONFIG_AFORMAT_FILTER
             CONFIG_ARESAMPLE_FILTER
             CONFIG_ANULL_FILTER
@@ -204,7 +202,7 @@ jobs:
 
           missing=0
           for sym in "${REQUIRED_COMPONENTS[@]}"; do
-            if ! grep -Eq "^#define ${sym} 1$" ffbuild/config_components.h; then
+            if ! grep -Eq "^#define ${sym} 1$" ffbuild/config_components.h config.h; then
               echo "::error::Missing or disabled FFmpeg component: ${sym}"
               missing=1
             fi
