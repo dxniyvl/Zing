@@ -31,7 +31,7 @@ use crate::media::ffmpeg::{
     JobObjectGuard, resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, wait_with_bounded_output,
 };
 use crate::media::tools_manager::{
-    default_managed_tools_dir, managed_ytdlp_path, resolve_deno_binary_in,
+    default_managed_tools_dir, managed_ytdlp_path, resolve_quickjs_binary_in,
 };
 use crate::net::proxy::{percent_encode_userinfo, validate_proxy_host};
 use crate::storage::db::StateDb;
@@ -981,24 +981,24 @@ fn has_executable_on_path_or_bin(stem: &str) -> bool {
 
 /// Computes the `--js-runtimes` argument for `yt-dlp`.
 ///
-/// Whenever Deno is resolved (custom, managed `%LOCALAPPDATA%\Zing\bin\deno.exe`, or `PATH`),
-/// passes explicit `deno:<path>` so `yt-dlp` never falls back to a broken or missing PATH binary.
-/// Otherwise falls back to `node` -> `bun` -> `quickjs`.
+/// Whenever QuickJS-NG (`qjs.exe`) is resolved (custom, managed `%LOCALAPPDATA%\Zing\bin\qjs.exe`,
+/// or `PATH`), passes explicit `quickjs:<path>` (mandatory because `yt-dlp` does not enable QuickJS
+/// by default). If QuickJS is missing, falls back to `deno` (if present on `PATH`/bin) -> `node` -> `bun`.
 pub fn detect_ytdlp_js_runtime_arg_for(
-    deno_path_cfg: Option<&str>,
+    quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Option<String> {
-    if let Some((deno_bin, _)) = resolve_deno_binary_in(deno_path_cfg, managed_dir) {
-        return Some(format!("deno:{}", deno_bin.display()));
+    if let Some((qjs_bin, _)) = resolve_quickjs_binary_in(quickjs_path_cfg, managed_dir) {
+        return Some(format!("quickjs:{}", qjs_bin.display()));
+    }
+    if has_executable_on_path_or_bin("deno") {
+        return Some("deno".to_string());
     }
     if has_executable_on_path_or_bin("node") {
         return Some("node".to_string());
     }
     if has_executable_on_path_or_bin("bun") {
         return Some("bun".to_string());
-    }
-    if has_executable_on_path_or_bin("qjs") || has_executable_on_path_or_bin("quickjs") {
-        return Some("quickjs".to_string());
     }
     None
 }
@@ -1014,7 +1014,7 @@ fn apply_common_ytdlp_args(
     proxy: Option<&ProxyConfig>,
     cookie_file: Option<&TempCookieFile>,
     ephemeral_session: bool,
-    deno_path_cfg: Option<&str>,
+    quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Result<(), CoreError> {
     // Force UTF-8 and unbuffered stdout/stderr on Windows so non-ASCII paths never emit OEM/ANSI
@@ -1027,7 +1027,7 @@ fn apply_common_ytdlp_args(
         cmd.arg("--no-cache-dir");
     }
 
-    if let Some(js_rt) = detect_ytdlp_js_runtime_arg_for(deno_path_cfg, managed_dir) {
+    if let Some(js_rt) = detect_ytdlp_js_runtime_arg_for(quickjs_path_cfg, managed_dir) {
         cmd.arg("--js-runtimes").arg(js_rt);
     }
 
@@ -1111,7 +1111,7 @@ pub async fn extract_ytdlp_manifest(
     cookies: &[CookieSpec],
     scratch_parent: &Path,
     ephemeral_session: bool,
-    deno_path_cfg: Option<&str>,
+    quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Result<MediaManifestSummary, CoreError> {
     validate_ytdlp_executable(ytdlp_bin)?;
@@ -1134,7 +1134,7 @@ pub async fn extract_ytdlp_manifest(
         proxy,
         _cookie_guard.as_ref(),
         ephemeral_session,
-        deno_path_cfg,
+        quickjs_path_cfg,
         managed_dir,
     )?;
     // Mandatory `--` separator prevents argument injection from hostile URLs.
@@ -1176,7 +1176,7 @@ pub async fn extract_ytdlp_manifest(
             });
         }
         let js_hint = if stderr_indicates_js_runtime_issue(&stderr_str) {
-            " (Hint: install Deno or Node.js + yt-dlp-ejs for YouTube JS challenge solving)"
+            " (Hint: install QuickJS or Deno/Node.js + yt-dlp-ejs for YouTube JS challenge solving)"
         } else {
             ""
         };
@@ -1206,7 +1206,7 @@ pub async fn extract_ytdlp_manifest(
         && stderr_indicates_js_runtime_issue(&stderr_str)
     {
         return Err(CoreError::Media(
-            "yt-dlp returned no downloadable formats because no supported JavaScript runtime was found (install Deno or Node.js + yt-dlp-ejs)".to_string(),
+            "yt-dlp returned no downloadable formats because no supported JavaScript runtime was found (install QuickJS or Deno/Node.js + yt-dlp-ejs)".to_string(),
         ));
     }
     Ok(summary)
@@ -1812,7 +1812,7 @@ pub async fn extract_ytdlp_playlist(
     cookies: &[CookieSpec],
     scratch_parent: &Path,
     ephemeral_session: bool,
-    deno_path_cfg: Option<&str>,
+    quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
 ) -> Result<MediaPlaylistSummary, CoreError> {
     validate_ytdlp_executable(ytdlp_bin)?;
@@ -1837,7 +1837,7 @@ pub async fn extract_ytdlp_playlist(
         proxy,
         _cookie_guard.as_ref(),
         ephemeral_session,
-        deno_path_cfg,
+        quickjs_path_cfg,
         managed_dir,
     )?;
     cmd.arg("--").arg(parsed_url.as_str());
@@ -2125,7 +2125,7 @@ pub async fn run_ytdlp_download(
     media_selection: Option<&MediaSelection>,
     ytdlp_path_cfg: Option<&str>,
     ffmpeg_path_cfg: Option<&str>,
-    deno_path_cfg: Option<&str>,
+    quickjs_path_cfg: Option<&str>,
     managed_dir: Option<&Path>,
     proxy: Option<&ProxyConfig>,
     headers: &HashMap<String, String>,
@@ -2312,7 +2312,7 @@ pub async fn run_ytdlp_download(
             proxy,
             _cookie_guard.as_ref(),
             ephemeral_session,
-            deno_path_cfg,
+            quickjs_path_cfg,
             managed_dir,
         )?;
 
@@ -2948,6 +2948,20 @@ mod tests {
         assert!(!is_ytdlp_extractor_url("https://soundcloud.com/discover/sets"));
         assert!(is_ytdlp_playlist_url("https://www.youtube.com/@ZingDev/streams"));
         assert!(is_ytdlp_playlist_url("https://www.youtube.com/@ZingDev/playlists"));
+
+        // Verify `--js-runtimes quickjs:<path>` emission when a custom/managed qjs.exe exists
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let qjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+        let qjs_path = tmp.path().join(qjs_name);
+        std::fs::write(&qjs_path, b"stub").expect("write stub qjs");
+        assert_eq!(
+            detect_ytdlp_js_runtime_arg_for(qjs_path.to_str(), Some(tmp.path())),
+            Some(format!("quickjs:{}", qjs_path.display()))
+        );
+        assert_eq!(
+            detect_ytdlp_js_runtime_arg_for(None, Some(tmp.path())),
+            Some(format!("quickjs:{}", qjs_path.display()))
+        );
     }
 
     #[test]

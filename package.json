@@ -1,8 +1,8 @@
 {
   "name": "zing-monorepo",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "dxniyvl",
-  "repository": "https://github.com/dxniyvl/zing",
+  "repository": "https://github.com/dxniyvl/Zing",
   "private": true,
   "packageManager": "pnpm@12.23.0",
   "engines": {

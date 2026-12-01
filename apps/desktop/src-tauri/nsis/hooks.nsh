@@ -29,6 +29,7 @@
       RMDir /r "$LOCALAPPDATA\Zing\logs"
       RMDir /r "$LOCALAPPDATA\Zing\tmp"
       Delete "$LOCALAPPDATA\Zing\bin\yt-dlp.exe"
+      Delete "$LOCALAPPDATA\Zing\bin\qjs.exe"
       Delete "$LOCALAPPDATA\Zing\bin\deno.exe"
       Delete "$LOCALAPPDATA\Zing\bin\manifest.json"
       RMDir /r "$LOCALAPPDATA\Zing\bin\ffmpeg"

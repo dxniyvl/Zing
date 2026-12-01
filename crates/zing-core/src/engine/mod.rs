@@ -179,7 +179,7 @@ struct RuntimeSettings {
     default_proxy: Option<ProxyConfig>,
     ffmpeg_path: Option<String>,
     ytdlp_path: Option<String>,
-    deno_path: Option<String>,
+    quickjs_path: Option<String>,
     ytdlp_enabled: bool,
 }
 
@@ -187,7 +187,7 @@ struct EngineInner {
     cfg: EngineConfig,
     runtime_settings: Mutex<RuntimeSettings>,
     ytdlp_status: Mutex<YtDlpStatusCache>,
-    deno_status: Mutex<YtDlpStatusCache>,
+    quickjs_status: Mutex<YtDlpStatusCache>,
     tools_manager: Arc<crate::media::ToolsManager>,
     client: Client,
     bulk_client: Client,
@@ -330,7 +330,7 @@ impl DownloadEngine {
                     .or_else(|| saved.default_proxy.clone()),
                 ffmpeg_path: saved.ffmpeg_path.clone(),
                 ytdlp_path: saved.ytdlp_path.clone(),
-                deno_path: saved.deno_path.clone(),
+                quickjs_path: saved.quickjs_path.clone(),
                 ytdlp_enabled: saved.ytdlp_enabled,
             },
             None => RuntimeSettings {
@@ -340,7 +340,7 @@ impl DownloadEngine {
                 default_proxy: cfg.default_proxy.clone(),
                 ffmpeg_path: None,
                 ytdlp_path: None,
-                deno_path: None,
+                quickjs_path: None,
                 ytdlp_enabled: true,
             },
         };
@@ -358,8 +358,8 @@ impl DownloadEngine {
             Some(&managed_tools_dir),
         )
         .map(|(p, _)| p);
-        let initial_deno_bin = crate::media::resolve_deno_binary_in(
-            runtime_settings.deno_path.as_deref(),
+        let initial_quickjs_bin = crate::media::resolve_quickjs_binary_in(
+            runtime_settings.quickjs_path.as_deref(),
             Some(&managed_tools_dir),
         )
         .map(|(p, _)| p);
@@ -368,7 +368,7 @@ impl DownloadEngine {
             cfg,
             runtime_settings: Mutex::new(runtime_settings),
             ytdlp_status: Mutex::new(YtDlpStatusCache::default()),
-            deno_status: Mutex::new(YtDlpStatusCache::default()),
+            quickjs_status: Mutex::new(YtDlpStatusCache::default()),
             tools_manager,
             client,
             bulk_client,
@@ -402,7 +402,7 @@ impl DownloadEngine {
             shutdown,
         });
 
-        // Probe `yt-dlp --version` and `deno --version` asynchronously inside Windows Job Objects
+        // Probe `yt-dlp --version` and `qjs --version` asynchronously inside Windows Job Objects
         // with timeout instead of blocking GUI / engine startup synchronously.
         if let Some(bin_path) = initial_ytdlp_bin {
             let probe_inner = inner.clone();
@@ -422,14 +422,14 @@ impl DownloadEngine {
                 }
             });
         }
-        if let Some(bin_path) = initial_deno_bin {
+        if let Some(bin_path) = initial_quickjs_bin {
             let probe_inner = inner.clone();
             tokio::spawn(async move {
-                let (avail, ver) = match crate::media::verify_deno_binary(&bin_path).await {
+                let (avail, ver) = match crate::media::verify_quickjs_binary(&bin_path).await {
                     Ok(v) => (true, Some(v)),
                     Err(_) => (false, None),
                 };
-                if let Ok(mut g) = probe_inner.deno_status.lock()
+                if let Ok(mut g) = probe_inner.quickjs_status.lock()
                     && g.probed_path.is_none()
                 {
                     *g = YtDlpStatusCache {
@@ -506,27 +506,27 @@ impl DownloadEngine {
         (avail, ver)
     }
 
-    /// Asynchronously verifies `(deno_available, deno_version)` inside a Job Object with timeout.
-    pub async fn deno_status_async(&self) -> (bool, Option<String>) {
-        let Some((bin_path, _)) = crate::media::resolve_deno_binary_in(
-            self.inner.deno_path().as_deref(),
+    /// Asynchronously verifies `(quickjs_available, quickjs_version)` inside a Job Object with timeout.
+    pub async fn quickjs_status_async(&self) -> (bool, Option<String>) {
+        let Some((bin_path, _)) = crate::media::resolve_quickjs_binary_in(
+            self.inner.quickjs_path().as_deref(),
             Some(self.inner.tools_manager.managed_dir()),
         ) else {
-            if let Ok(mut g) = self.inner.deno_status.lock() {
+            if let Ok(mut g) = self.inner.quickjs_status.lock() {
                 *g = YtDlpStatusCache::default();
             }
             return (false, None);
         };
-        if let Ok(g) = self.inner.deno_status.lock()
+        if let Ok(g) = self.inner.quickjs_status.lock()
             && g.probed_path.as_deref() == Some(bin_path.as_path())
         {
             return (g.available, g.version.clone());
         }
-        let (avail, ver) = match crate::media::verify_deno_binary(&bin_path).await {
+        let (avail, ver) = match crate::media::verify_quickjs_binary(&bin_path).await {
             Ok(v) => (true, Some(v)),
             Err(_) => (false, None),
         };
-        if let Ok(mut g) = self.inner.deno_status.lock() {
+        if let Ok(mut g) = self.inner.quickjs_status.lock() {
             *g = YtDlpStatusCache {
                 probed_path: Some(bin_path),
                 available: avail,
@@ -537,7 +537,7 @@ impl DownloadEngine {
     }
 
     /// Returns resolved status, source (`custom | managed | path | missing`), path, version,
-    /// and optional upstream up-to-date status for `yt-dlp`, `ffmpeg`, and `deno` (`tools.status`).
+    /// and optional upstream up-to-date status for `yt-dlp`, `ffmpeg`, and `quickjs` (`tools.status`).
     pub async fn tools_status_async(&self, check_updates: bool) -> zing_ipc::MediaToolsStatus {
         let proxy = self.inner.default_proxy();
         self.inner
@@ -545,7 +545,7 @@ impl DownloadEngine {
             .status(
                 self.inner.ytdlp_path().as_deref(),
                 self.inner.ffmpeg_path().as_deref(),
-                self.inner.deno_path().as_deref(),
+                self.inner.quickjs_path().as_deref(),
                 check_updates,
                 &self.inner.client,
                 proxy.as_ref(),
@@ -578,7 +578,7 @@ impl DownloadEngine {
         if let Ok(mut g) = self.inner.ytdlp_status.lock() {
             *g = YtDlpStatusCache::default();
         }
-        if let Ok(mut g) = self.inner.deno_status.lock() {
+        if let Ok(mut g) = self.inner.quickjs_status.lock() {
             *g = YtDlpStatusCache::default();
         }
         Ok(self.tools_status_async(false).await)
@@ -651,7 +651,7 @@ impl DownloadEngine {
                 )
             })?;
             let cookie_dir = crate::media::private_cookie_temp_dir();
-            let deno_cfg = self.inner.deno_path();
+            let quickjs_cfg = self.inner.quickjs_path();
             return crate::media::extract_ytdlp_manifest(
                 &ytdlp_bin,
                 manifest_url,
@@ -661,7 +661,7 @@ impl DownloadEngine {
                 cookies,
                 &cookie_dir,
                 ephemeral_session,
-                deno_cfg.as_deref(),
+                quickjs_cfg.as_deref(),
                 Some(managed_dir),
             )
             .await;
@@ -711,7 +711,7 @@ impl DownloadEngine {
         })?;
         let eff_proxy = proxy.cloned().or_else(|| self.inner.default_proxy());
         let cookie_dir = crate::media::private_cookie_temp_dir();
-        let deno_cfg = self.inner.deno_path();
+        let quickjs_cfg = self.inner.quickjs_path();
         crate::media::extract_ytdlp_playlist(
             &ytdlp_bin,
             playlist_url,
@@ -720,7 +720,7 @@ impl DownloadEngine {
             cookies,
             &cookie_dir,
             false,
-            deno_cfg.as_deref(),
+            quickjs_cfg.as_deref(),
             Some(managed_dir),
         )
         .await
@@ -1999,19 +1999,19 @@ impl DownloadEngine {
             }
         }
 
-        let mut verified_deno: Option<(PathBuf, String)> = None;
-        if let Some(ref raw_deno) = updated.deno_path {
-            if let Some(candidate) = crate::media::validate_configured_deno_path(raw_deno)? {
+        let mut verified_quickjs: Option<(PathBuf, String)> = None;
+        if let Some(ref raw_quickjs) = updated.quickjs_path {
+            if let Some(candidate) = crate::media::validate_configured_quickjs_path(raw_quickjs)? {
                 if !candidate.is_file() {
                     return Err(CoreError::InvalidUrl(format!(
-                        "configured deno binary does not exist at {}",
+                        "configured quickjs binary does not exist at {}",
                         candidate.display()
                     )));
                 }
-                let ver = crate::media::verify_deno_binary(&candidate).await?;
-                verified_deno = Some((candidate, ver));
+                let ver = crate::media::verify_quickjs_binary(&candidate).await?;
+                verified_quickjs = Some((candidate, ver));
             } else {
-                updated.deno_path = None;
+                updated.quickjs_path = None;
             }
         }
 
@@ -2031,7 +2031,7 @@ impl DownloadEngine {
             rt.default_proxy = updated.default_proxy.clone();
             rt.ffmpeg_path = updated.ffmpeg_path.clone();
             rt.ytdlp_path = updated.ytdlp_path.clone();
-            rt.deno_path = updated.deno_path.clone();
+            rt.quickjs_path = updated.quickjs_path.clone();
             rt.ytdlp_enabled = updated.ytdlp_enabled;
         }
         if let Ok(mut cache) = self.inner.ytdlp_status.lock() {
@@ -2044,8 +2044,8 @@ impl DownloadEngine {
                 None => YtDlpStatusCache::default(),
             };
         }
-        if let Ok(mut cache) = self.inner.deno_status.lock() {
-            *cache = match verified_deno {
+        if let Ok(mut cache) = self.inner.quickjs_status.lock() {
+            *cache = match verified_quickjs {
                 Some((path, ver)) => YtDlpStatusCache {
                     probed_path: Some(path),
                     available: true,
@@ -2702,11 +2702,11 @@ impl EngineInner {
             .and_then(|r| r.ytdlp_path.clone())
     }
 
-    fn deno_path(&self) -> Option<String> {
+    fn quickjs_path(&self) -> Option<String> {
         self.runtime_settings
             .lock()
             .ok()
-            .and_then(|r| r.deno_path.clone())
+            .and_then(|r| r.quickjs_path.clone())
     }
 
     fn has_active_media_task(&self) -> bool {
@@ -2750,7 +2750,7 @@ impl EngineInner {
             .or_else(|| self.cfg.default_proxy.clone());
         let ffmpeg_path = rt.as_ref().and_then(|r| r.ffmpeg_path.clone());
         let ytdlp_path = rt.as_ref().and_then(|r| r.ytdlp_path.clone());
-        let deno_path = rt.as_ref().and_then(|r| r.deno_path.clone());
+        let quickjs_path = rt.as_ref().and_then(|r| r.quickjs_path.clone());
         let ytdlp_enabled = rt.as_ref().map(|r| r.ytdlp_enabled).unwrap_or(true);
         drop(rt);
         let antivirus = self
@@ -2768,7 +2768,7 @@ impl EngineInner {
             antivirus,
             ffmpeg_path,
             ytdlp_path,
-            deno_path,
+            quickjs_path,
             ytdlp_enabled,
             ..AppSettings::default()
         }
@@ -3340,7 +3340,7 @@ impl EngineInner {
             antivirus,
             ffmpeg_path: self.ffmpeg_path(),
             ytdlp_path: self.ytdlp_path(),
-            deno_path: self.deno_path(),
+            quickjs_path: self.quickjs_path(),
             managed_tools_dir: Some(self.tools_manager.managed_dir().to_path_buf()),
             active_ytdlp_global: self.active_ytdlp_global.clone(),
             active_ytdlp_queue,

@@ -17,22 +17,28 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zing_core::ipc_server::dispatch_rpc;
 use zing_core::media::{
-    ToolAssetSource, ToolEndpoints, detect_ytdlp_js_runtime_arg_for, is_valid_sha256_hex,
-    load_managed_manifest, managed_deno_path, managed_ffmpeg_dir, managed_ffmpeg_path,
-    managed_ffprobe_path, managed_ytdlp_path, parse_sha256_checksum, resolve_deno_binary_in,
-    resolve_ffmpeg_binary_in, resolve_ytdlp_binary_in,
+    DEFAULT_MAX_EXTRACT_BYTES, ManagedToolsManifest, ToolAssetSource, ToolEndpoints,
+    ZipExtractTarget, detect_ytdlp_js_runtime_arg_for, extract_zip_filtered, is_valid_sha256_hex,
+    load_managed_manifest, managed_ffmpeg_dir, managed_ffmpeg_path, managed_ffprobe_path,
+    managed_quickjs_path, managed_ytdlp_path, parse_sha256_checksum, resolve_ffmpeg_binary_in,
+    resolve_ffmpeg_binary_with_dirs, resolve_ffprobe_binary_with_dirs, resolve_quickjs_binary_in,
+    resolve_quickjs_binary_with_dirs, resolve_ytdlp_binary_in, validate_configured_quickjs_path,
+    verify_quickjs_binary,
 };
 use zing_core::{DownloadEngine, EngineConfig};
-use zing_ipc::{MediaToolKind, MediaToolSource, MediaToolsStatus, ServerEvent, ToolInstallStage};
+use zing_ipc::{
+    AppSettings, MediaToolKind, MediaToolSource, MediaToolsStatus, ServerEvent, ToolInstallStage,
+};
 
 struct MockToolBinaries {
     _dir: TempDir,
     ytdlp_bytes: Vec<u8>,
-    deno_bytes: Vec<u8>,
+    quickjs_bytes: Vec<u8>,
     ffmpeg_bytes: Vec<u8>,
     ffprobe_bytes: Vec<u8>,
     custom_ytdlp_path: PathBuf,
-    custom_deno_path: PathBuf,
+    custom_quickjs_path: PathBuf,
+    old_quickjs_path: PathBuf,
     custom_ffmpeg_path: PathBuf,
 }
 
@@ -66,31 +72,33 @@ fn mock_tool_binaries() -> &'static MockToolBinaries {
     MOCK_BINS.get_or_init(|| {
         let dir = TempDir::new().expect("mock bins dir");
         let ytdlp_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-        let deno_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+        let quickjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+        let old_quickjs_name = if cfg!(windows) {
+            "qjs-old.exe"
+        } else {
+            "qjs-old"
+        };
         let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
 
         let ytdlp = compile_stub_exe(dir.path(), ytdlp_name, "2026.11.30");
-        let deno = compile_stub_exe(
-            dir.path(),
-            deno_name,
-            "deno 2.9.9 (stable, release, x86_64-pc-windows-msvc)",
-        );
+        let quickjs = compile_stub_exe(dir.path(), quickjs_name, "0.18.0");
         let ffmpeg = compile_stub_exe(
             dir.path(),
             ffmpeg_name,
-            "ffmpeg version 7.1-lgpl-shared Copyright (c) 2000-2026 the FFmpeg developers",
+            "ffmpeg version 9.1-lgpl-shared Copyright (c) 2000-2026 the FFmpeg developers",
         );
         let ffprobe = compile_stub_exe(
             dir.path(),
             ffprobe_name,
-            "ffprobe version 7.1-lgpl-shared Copyright (c) 2000-2026 the FFmpeg developers",
+            "ffprobe version 9.1-lgpl-shared Copyright (c) 2000-2026 the FFmpeg developers",
         );
 
         let custom_dir = dir.path().join("custom");
         std::fs::create_dir_all(&custom_dir).expect("custom dir");
         let custom_ytdlp = compile_stub_exe(&custom_dir, ytdlp_name, "2099.01.01");
-        let custom_deno = compile_stub_exe(&custom_dir, deno_name, "deno 9.9.9 (custom)");
+        let custom_quickjs = compile_stub_exe(&custom_dir, quickjs_name, "0.99.0");
+        let old_quickjs = compile_stub_exe(&custom_dir, old_quickjs_name, "0.11.0");
         let custom_ffmpeg = compile_stub_exe(
             &custom_dir,
             ffmpeg_name,
@@ -99,11 +107,12 @@ fn mock_tool_binaries() -> &'static MockToolBinaries {
 
         MockToolBinaries {
             ytdlp_bytes: std::fs::read(&ytdlp).expect("read mock ytdlp"),
-            deno_bytes: std::fs::read(&deno).expect("read mock deno"),
+            quickjs_bytes: std::fs::read(&quickjs).expect("read mock quickjs"),
             ffmpeg_bytes: std::fs::read(&ffmpeg).expect("read mock ffmpeg"),
             ffprobe_bytes: std::fs::read(&ffprobe).expect("read mock ffprobe"),
             custom_ytdlp_path: custom_ytdlp,
-            custom_deno_path: custom_deno,
+            custom_quickjs_path: custom_quickjs,
+            old_quickjs_path: old_quickjs,
             custom_ffmpeg_path: custom_ffmpeg,
             _dir: dir,
         }
@@ -320,27 +329,25 @@ fn endpoints_for_mock(base: &str) -> ToolEndpoints {
             asset_filename: "yt-dlp.exe".to_string(),
             checksum_filename: "SHA2-256SUMS".to_string(),
         },
-        deno: ToolAssetSource {
-            latest_release_url: Some(format!("{base}/denoland/deno/releases/latest")),
-            asset_url: format!(
-                "{base}/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
-            ),
+        quickjs: ToolAssetSource {
+            latest_release_url: None,
+            asset_url: format!("{base}/dxniyvl/Zing/releases/latest/download/qjs.exe"),
             checksum_url: format!(
-                "{base}/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum"
+                "{base}/dxniyvl/Zing/releases/latest/download/MEDIA_TOOLS_SHA256SUMS.txt"
             ),
-            asset_filename: "deno-x86_64-pc-windows-msvc.zip".to_string(),
-            checksum_filename: "deno-x86_64-pc-windows-msvc.zip.sha256sum".to_string(),
+            asset_filename: "qjs.exe".to_string(),
+            checksum_filename: "MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
         },
         ffmpeg: ToolAssetSource {
             latest_release_url: None,
             asset_url: format!(
-                "{base}/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip"
+                "{base}/dxniyvl/Zing/releases/latest/download/zing-ffmpeg-win64-lgpl.zip"
             ),
             checksum_url: format!(
-                "{base}/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/checksums.sha256"
+                "{base}/dxniyvl/Zing/releases/latest/download/MEDIA_TOOLS_SHA256SUMS.txt"
             ),
-            asset_filename: "ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
-            checksum_filename: "checksums.sha256".to_string(),
+            asset_filename: "zing-ffmpeg-win64-lgpl.zip".to_string(),
+            checksum_filename: "MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
         },
         ..ToolEndpoints::default()
     }
@@ -367,89 +374,98 @@ fn make_engine(tmp: &TempDir, managed_dir: PathBuf, endpoints: ToolEndpoints) ->
 }
 
 #[test]
-fn parses_gnu_and_powershell_checksums_strictly_rejecting_algorithm() {
-    let digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+fn parses_media_tools_checksums_strictly_matching_exact_filenames() {
+    let qjs_digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let ffmpeg_digest = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1";
+    let decoys = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    // MEDIA_TOOLS_SHA256SUMS.txt format with decoy prefix/suffix filenames
+    let media_tools_sums = format!(
+        "{decoys}  not-qjs.exe\n\
+         {decoys}  qjs.exe.bak\n\
+         {qjs_digest}  qjs.exe\n\
+         {decoys}  zing-ffmpeg-win64-lgpl.zip.sig\n\
+         {ffmpeg_digest}  zing-ffmpeg-win64-lgpl.zip\n"
+    );
+    assert_eq!(
+        parse_sha256_checksum(&media_tools_sums, Some("qjs.exe")).expect("exact qjs.exe match"),
+        qjs_digest
+    );
+    assert_eq!(
+        parse_sha256_checksum(&media_tools_sums, Some("zing-ffmpeg-win64-lgpl.zip"))
+            .expect("exact zing-ffmpeg-win64-lgpl.zip match"),
+        ffmpeg_digest
+    );
 
     // GNU SHA2-256SUMS format (with multiple entries & binary `*` marker)
     let gnu = format!(
-        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  yt-dlp\n\
-         {digest} *yt-dlp.exe\n\
+        "{decoys}  yt-dlp\n\
+         {qjs_digest} *yt-dlp.exe\n\
          1111111111111111111111111111111111111111111111111111111111111111  yt-dlp.tar.gz\n"
     );
     assert_eq!(
         parse_sha256_checksum(&gnu, Some("yt-dlp.exe")).expect("parse gnu checksum"),
-        digest
+        qjs_digest
     );
 
-    // Windows PowerShell `Get-FileHash | Format-List` format (real deno release format)
+    // Windows PowerShell `Get-FileHash | Format-List` & tabular formats
     let ps_list = format!(
-        "\r\nAlgorithm : SHA256\r\nHash      : {}\r\nPath      : C:\\a\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n",
-        digest.to_ascii_uppercase()
+        "\r\nAlgorithm : SHA256\r\nHash      : {}\r\nPath      : C:\\a\\qjs\\qjs.exe\r\n",
+        qjs_digest.to_ascii_uppercase()
     );
     assert_eq!(
-        parse_sha256_checksum(&ps_list, Some("deno-x86_64-pc-windows-msvc.zip"))
-            .expect("parse ps list checksum"),
-        digest
+        parse_sha256_checksum(&ps_list, Some("qjs.exe")).expect("parse ps list checksum"),
+        qjs_digest
     );
 
-    // Windows PowerShell tabular `Get-FileHash` format
     let ps_table = format!(
         "Algorithm       Hash                                                                   Path\n\
          ---------       ----                                                                   ----\n\
-         SHA256          {}       C:\\tmp\\deno-x86_64-pc-windows-msvc.zip\n",
-        digest.to_ascii_uppercase()
+         SHA256          {}       C:\\tmp\\qjs.exe\n",
+        qjs_digest.to_ascii_uppercase()
     );
     assert_eq!(
-        parse_sha256_checksum(&ps_table, Some("deno-x86_64-pc-windows-msvc.zip"))
-            .expect("parse ps table checksum"),
-        digest
+        parse_sha256_checksum(&ps_table, Some("qjs.exe")).expect("parse ps table checksum"),
+        qjs_digest
     );
 
     // Explicitly assert "Algorithm" is NEVER accepted as a hash under any format
     assert!(!is_valid_sha256_hex("Algorithm"));
-    let only_header = "Algorithm : SHA256\nPath : deno-x86_64-pc-windows-msvc.zip\n";
-    assert!(parse_sha256_checksum(only_header, Some("deno-x86_64-pc-windows-msvc.zip")).is_err());
-    let bad_hash = "Algorithm : SHA256\nHash : Algorithm\nPath : deno-x86_64-pc-windows-msvc.zip\n";
-    assert!(parse_sha256_checksum(bad_hash, Some("deno-x86_64-pc-windows-msvc.zip")).is_err());
-    let gnu_bad = "Algorithm  deno-x86_64-pc-windows-msvc.zip\n";
-    assert!(parse_sha256_checksum(gnu_bad, Some("deno-x86_64-pc-windows-msvc.zip")).is_err());
+    let only_header = "Algorithm : SHA256\nPath : qjs.exe\n";
+    assert!(parse_sha256_checksum(only_header, Some("qjs.exe")).is_err());
+    let bad_hash = "Algorithm : SHA256\nHash : Algorithm\nPath : qjs.exe\n";
+    assert!(parse_sha256_checksum(bad_hash, Some("qjs.exe")).is_err());
+    let gnu_bad = "Algorithm  qjs.exe\n";
+    assert!(parse_sha256_checksum(gnu_bad, Some("qjs.exe")).is_err());
 }
 
 #[tokio::test]
-async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
+async fn atomic_install_checksums_manifest_cleanup_and_resolution_priority() {
     let bins = mock_tool_binaries();
-    let deno_zip = build_zip_bytes(&[
-        (if cfg!(windows) { "deno.exe" } else { "deno" }, &bins.deno_bytes),
-    ]);
     let ffmpeg_zip = build_zip_bytes(&[
         (
             if cfg!(windows) {
-                "ffmpeg-master-latest-win64-lgpl-shared/bin/ffmpeg.exe"
+                "bin/ffmpeg.exe"
             } else {
-                "ffmpeg-master-latest-win64-lgpl-shared/bin/ffmpeg"
+                "bin/ffmpeg"
             },
             &bins.ffmpeg_bytes,
         ),
         (
             if cfg!(windows) {
-                "ffmpeg-master-latest-win64-lgpl-shared/bin/ffprobe.exe"
+                "bin/ffprobe.exe"
             } else {
-                "ffmpeg-master-latest-win64-lgpl-shared/bin/ffprobe"
+                "bin/ffprobe"
             },
             &bins.ffprobe_bytes,
         ),
-        (
-            "ffmpeg-master-latest-win64-lgpl-shared/bin/avutil-60.dll",
-            b"MOCK_LGPL_DLL_PAYLOAD",
-        ),
-        (
-            "ffmpeg-master-latest-win64-lgpl-shared/doc/README.txt",
-            b"must not be extracted",
-        ),
+        ("bin/avutil-60.dll", b"MOCK_LGPL_DLL_PAYLOAD"),
+        ("COPYING.LGPLv2.1", b"GNU LESSER GENERAL PUBLIC LICENSE v2.1"),
+        ("doc/README.txt", b"must not be extracted"),
     ]);
 
     let ytdlp_sha = sha256_hex(&bins.ytdlp_bytes);
-    let deno_sha = sha256_hex(&deno_zip);
+    let quickjs_sha = sha256_hex(&bins.quickjs_bytes);
     let ffmpeg_sha = sha256_hex(&ffmpeg_zip);
 
     let mut routes = HashMap::new();
@@ -475,44 +491,30 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
         },
     );
 
-    // 302 tag locking + PowerShell Get-FileHash checksum for deno
-    routes.insert(
-        "/denoland/deno/releases/latest".to_string(),
-        MockRoute::Redirect("/denoland/deno/releases/tag/v2.9.9".to_string()),
+    // Zing-hosted MEDIA_TOOLS_SHA256SUMS.txt + qjs.exe + zing-ffmpeg-win64-lgpl.zip
+    let media_sums = format!(
+        "0000000000000000000000000000000000000000000000000000000000000000  not-qjs.exe\n\
+         {quickjs_sha}  qjs.exe\n\
+         {ffmpeg_sha}  zing-ffmpeg-win64-lgpl.zip\n"
     );
     routes.insert(
-        "/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip.sha256sum"
-            .to_string(),
+        "/dxniyvl/Zing/releases/latest/download/MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
         MockRoute::Bytes {
-            body: format!(
-                "\r\nAlgorithm : SHA256\r\nHash      : {}\r\nPath      : C:\\a\\deno\\deno-x86_64-pc-windows-msvc.zip\r\n",
-                deno_sha.to_ascii_uppercase()
-            )
-            .into_bytes(),
+            body: media_sums.into_bytes(),
             chunk_delay_ms: 0,
             chunk_size: 4096,
         },
     );
     routes.insert(
-        "/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip".to_string(),
+        "/dxniyvl/Zing/releases/latest/download/qjs.exe".to_string(),
         MockRoute::Bytes {
-            body: deno_zip,
-            chunk_delay_ms: 0,
-            chunk_size: 4096,
-        },
-    );
-
-    // FFmpeg LGPL shared rolling latest tag
-    routes.insert(
-        "/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/checksums.sha256".to_string(),
-        MockRoute::Bytes {
-            body: format!("{ffmpeg_sha}  ffmpeg-master-latest-win64-lgpl-shared.zip\n").into_bytes(),
+            body: bins.quickjs_bytes.clone(),
             chunk_delay_ms: 0,
             chunk_size: 4096,
         },
     );
     routes.insert(
-        "/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
+        "/dxniyvl/Zing/releases/latest/download/zing-ffmpeg-win64-lgpl.zip".to_string(),
         MockRoute::Bytes {
             body: ffmpeg_zip,
             chunk_delay_ms: 0,
@@ -523,6 +525,27 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     let server = spawn_mock_server(routes).await;
     let tmp = TempDir::new().expect("tmp");
     let managed_dir = tmp.path().join("managed-bin");
+    std::fs::create_dir_all(&managed_dir).expect("managed_dir");
+
+    // Seed stale 1.0.1 deno.exe + legacy manifest.json with `"deno"` entry
+    let stale_deno = managed_dir.join(if cfg!(windows) { "deno.exe" } else { "deno" });
+    std::fs::write(&stale_deno, b"legacy deno").expect("write stale deno");
+    let legacy_manifest = r#"{
+        "tools": {
+            "deno": {
+                "version": "2.9.8",
+                "release_tag": "v2.9.8",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "installed_at_ms": 1700000000000
+            }
+        }
+    }"#;
+    std::fs::write(managed_dir.join("manifest.json"), legacy_manifest).expect("write legacy manifest");
+    assert!(
+        serde_json::from_str::<ManagedToolsManifest>(legacy_manifest).is_ok(),
+        "legacy manifest.json must deserialize cleanly"
+    );
+
     let engine = make_engine(&tmp, managed_dir.clone(), endpoints_for_mock(&server.base_url));
     let mut rx = engine.subscribe_events();
     let shutdown = CancellationToken::new();
@@ -531,7 +554,7 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     let res = dispatch_rpc(
         &engine,
         "tools.install",
-        json!({ "tools": ["ytdlp", "deno", "ffmpeg"] }),
+        json!({ "tools": ["ytdlp", "quickjs", "ffmpeg"] }),
         Instant::now(),
         &shutdown,
     )
@@ -539,32 +562,34 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     .expect("tools.install succeeds");
     let status: MediaToolsStatus = serde_json::from_value(res).expect("parse MediaToolsStatus");
 
-    // Verify installed paths, filtered extraction (DLL kept, README skipped), and zero staging dirs
+    // Verify installed paths, LGPL COPYING preserved, README skipped, stale deno.exe cleaned, zero staging dirs
     assert!(managed_ytdlp_path(&managed_dir).is_file());
-    assert!(managed_deno_path(&managed_dir).is_file());
+    assert!(managed_quickjs_path(&managed_dir).is_file());
+    assert!(!stale_deno.exists(), "stale deno.exe must be deleted after quickjs install");
     assert!(managed_ffmpeg_path(&managed_dir).is_file());
     assert!(managed_ffprobe_path(&managed_dir).is_file());
     assert!(managed_ffmpeg_dir(&managed_dir).join("avutil-60.dll").is_file());
+    assert!(managed_ffmpeg_dir(&managed_dir).join("COPYING.LGPLv2.1").is_file());
     assert!(!managed_ffmpeg_dir(&managed_dir).join("README.txt").exists());
     assert!(!has_staging_dirs(&managed_dir));
 
-    // Verify manifest.json persisted release tags, versions, and SHA-256 digests
+    // Verify manifest.json persisted records and pruned legacy `"deno"`
     let manifest = load_managed_manifest(&managed_dir);
+    assert!(!manifest.tools.contains_key("deno"));
     assert_eq!(manifest.tools["ytdlp"].release_tag.as_deref(), Some("2026.11.30"));
     assert_eq!(manifest.tools["ytdlp"].version, "2026.11.30");
-    assert_eq!(manifest.tools["deno"].release_tag.as_deref(), Some("v2.9.9"));
-    assert_eq!(manifest.tools["deno"].version, "2.9.9");
-    assert_eq!(manifest.tools["ffmpeg"].version, "7.1-lgpl-shared");
+    assert_eq!(manifest.tools["quickjs"].version, "0.18.0");
+    assert_eq!(manifest.tools["ffmpeg"].version, "9.1-lgpl-shared");
 
     // Verify `tools.status` reports `managed` source and `up_to_date == Some(true)` for all three
     assert_eq!(status.ytdlp.source, MediaToolSource::Managed);
-    assert_eq!(status.deno.source, MediaToolSource::Managed);
+    assert_eq!(status.quickjs.source, MediaToolSource::Managed);
     assert_eq!(status.ffmpeg.source, MediaToolSource::Managed);
     assert_eq!(status.ytdlp.version.as_deref(), Some("2026.11.30"));
-    assert_eq!(status.deno.version.as_deref(), Some("2.9.9"));
-    assert_eq!(status.ffmpeg.version.as_deref(), Some("7.1-lgpl-shared"));
+    assert_eq!(status.quickjs.version.as_deref(), Some("0.18.0"));
+    assert_eq!(status.ffmpeg.version.as_deref(), Some("9.1-lgpl-shared"));
     assert_eq!(status.ytdlp.up_to_date, Some(true));
-    assert_eq!(status.deno.up_to_date, Some(true));
+    assert_eq!(status.quickjs.up_to_date, Some(true));
     assert_eq!(status.ffmpeg.up_to_date, Some(true));
 
     // Explicitly verify `tools.status({ check_updates: true })` confirms up-to-date state
@@ -581,28 +606,27 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     )
     .expect("parse checked MediaToolsStatus");
     assert_eq!(checked_status.ytdlp.up_to_date, Some(true));
-    assert_eq!(checked_status.deno.up_to_date, Some(true));
+    assert_eq!(checked_status.quickjs.up_to_date, Some(true));
     assert_eq!(checked_status.ffmpeg.up_to_date, Some(true));
     assert_eq!(checked_status.ytdlp.latest_version.as_deref(), Some("2026.11.30"));
-    assert_eq!(checked_status.deno.latest_version.as_deref(), Some("2.9.9"));
 
-    // Verify `--js-runtimes deno:<managed_path>` is emitted for yt-dlp
+    // Verify `--js-runtimes quickjs:<managed_path>` is emitted for yt-dlp
     let js_arg = detect_ytdlp_js_runtime_arg_for(None, Some(&managed_dir))
-        .expect("deno js runtime arg must be present");
+        .expect("quickjs runtime arg must be present");
     assert_eq!(
         js_arg,
-        format!("deno:{}", managed_deno_path(&managed_dir).display())
+        format!("quickjs:{}", managed_quickjs_path(&managed_dir).display())
     );
 
-    // Verify `system.ping` surfaces `deno_available` & `deno_version`
+    // Verify `system.ping` surfaces `quickjs_available` & `quickjs_version`
     let ping = dispatch_rpc(&engine, "system.ping", json!({}), Instant::now(), &shutdown)
         .await
         .expect("system.ping");
     assert_eq!(ping["ffmpeg_available"], json!(true));
     assert_eq!(ping["ytdlp_available"], json!(true));
     assert_eq!(ping["ytdlp_version"], json!("2026.11.30"));
-    assert_eq!(ping["deno_available"], json!(true));
-    assert_eq!(ping["deno_version"], json!("2.9.9"));
+    assert_eq!(ping["quickjs_available"], json!(true));
+    assert_eq!(ping["quickjs_version"], json!("0.18.0"));
 
     // Verify `evt.tools_install_progress` emitted completed events for all 3 tools
     let mut completed_tools = Vec::new();
@@ -618,8 +642,13 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     }
     assert_eq!(
         completed_tools,
-        vec![MediaToolKind::Ytdlp, MediaToolKind::Deno, MediaToolKind::Ffmpeg]
+        vec![MediaToolKind::Ytdlp, MediaToolKind::Quickjs, MediaToolKind::Ffmpeg]
     );
+
+    // Verify outdated QuickJS (< 0.12.0) and invalid custom stems/wrappers are rejected
+    assert!(verify_quickjs_binary(&bins.old_quickjs_path).await.is_err());
+    assert!(validate_configured_quickjs_path(r"C:\tools\evil.bat").is_err());
+    assert!(validate_configured_quickjs_path(r"C:\tools\deno.exe").is_err());
 
     // Verify resolution priority: `custom` beats `managed` beats `path`
     let _ = dispatch_rpc(
@@ -627,7 +656,7 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
         "settings.update",
         json!({
             "ytdlp_path": bins.custom_ytdlp_path.to_string_lossy(),
-            "deno_path": bins.custom_deno_path.to_string_lossy(),
+            "quickjs_path": bins.custom_quickjs_path.to_string_lossy(),
             "ffmpeg_path": bins.custom_ffmpeg_path.to_string_lossy(),
         }),
         Instant::now(),
@@ -644,8 +673,8 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
     .expect("parse tools.status");
     assert_eq!(custom_status.ytdlp.source, MediaToolSource::Custom);
     assert_eq!(custom_status.ytdlp.version.as_deref(), Some("2099.01.01"));
-    assert_eq!(custom_status.deno.source, MediaToolSource::Custom);
-    assert_eq!(custom_status.deno.version.as_deref(), Some("9.9.9"));
+    assert_eq!(custom_status.quickjs.source, MediaToolSource::Custom);
+    assert_eq!(custom_status.quickjs.version.as_deref(), Some("0.99.0"));
     assert_eq!(custom_status.ffmpeg.source, MediaToolSource::Custom);
     assert_eq!(custom_status.ffmpeg.version.as_deref(), Some("9.9-custom"));
 
@@ -662,15 +691,15 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
         Some((managed_ytdlp_path(&managed_dir), MediaToolSource::Managed))
     );
     assert_eq!(
-        resolve_deno_binary_in(
-            Some(bins.custom_deno_path.to_str().expect("utf8")),
+        resolve_quickjs_binary_in(
+            Some(bins.custom_quickjs_path.to_str().expect("utf8")),
             Some(&managed_dir)
         ),
-        Some((bins.custom_deno_path.clone(), MediaToolSource::Custom))
+        Some((bins.custom_quickjs_path.clone(), MediaToolSource::Custom))
     );
     assert_eq!(
-        resolve_deno_binary_in(None, Some(&managed_dir)),
-        Some((managed_deno_path(&managed_dir), MediaToolSource::Managed))
+        resolve_quickjs_binary_in(None, Some(&managed_dir)),
+        Some((managed_quickjs_path(&managed_dir), MediaToolSource::Managed))
     );
     assert_eq!(
         resolve_ffmpeg_binary_in(
@@ -683,6 +712,12 @@ async fn atomic_install_tag_locking_manifest_and_resolution_priority() {
         resolve_ffmpeg_binary_in(None, Some(&managed_dir)),
         Some((managed_ffmpeg_path(&managed_dir), MediaToolSource::Managed))
     );
+
+    // Verify legacy v1.0.1 SQLite settings row containing `"deno_path"` deserializes cleanly
+    let legacy_settings_json = r#"{"theme":"dark","deno_path":"C:\\old\\deno.exe","ytdlp_enabled":true}"#;
+    let migrated: AppSettings =
+        serde_json::from_str(legacy_settings_json).expect("legacy AppSettings deserializes");
+    assert_eq!(migrated.quickjs_path, None);
 }
 
 #[tokio::test]
@@ -733,13 +768,10 @@ async fn checksum_mismatch_aborts_and_cleans_staging() {
 }
 
 #[tokio::test]
-async fn zip_slip_archives_are_rejected_for_deno_and_ffmpeg() {
+async fn zip_slip_and_64mib_cap_are_rejected_for_ffmpeg() {
+    assert_eq!(DEFAULT_MAX_EXTRACT_BYTES, 64 * 1024 * 1024);
     let bins = mock_tool_binaries();
 
-    let evil_deno_zip = build_zip_bytes(&[
-        ("../../evil_deno.exe", b"PWNED"),
-        (if cfg!(windows) { "deno.exe" } else { "deno" }, &bins.deno_bytes),
-    ]);
     let evil_ffmpeg_zip = build_zip_bytes(&[
         ("ffmpeg-master/bin/../../evil_ffmpeg.dll", b"PWNED"),
         (
@@ -760,44 +792,19 @@ async fn zip_slip_archives_are_rejected_for_deno_and_ffmpeg() {
         ),
     ]);
 
-    let deno_sha = sha256_hex(&evil_deno_zip);
     let ffmpeg_sha = sha256_hex(&evil_ffmpeg_zip);
 
     let mut routes = HashMap::new();
     routes.insert(
-        "/denoland/deno/releases/latest".to_string(),
-        MockRoute::Redirect("/denoland/deno/releases/tag/v2.9.9".to_string()),
-    );
-    routes.insert(
-        "/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip.sha256sum"
-            .to_string(),
+        "/dxniyvl/Zing/releases/latest/download/MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
         MockRoute::Bytes {
-            body: format!(
-                "Algorithm : SHA256\nHash : {deno_sha}\nPath : deno-x86_64-pc-windows-msvc.zip\n"
-            )
-            .into_bytes(),
+            body: format!("{ffmpeg_sha}  zing-ffmpeg-win64-lgpl.zip\n").into_bytes(),
             chunk_delay_ms: 0,
             chunk_size: 4096,
         },
     );
     routes.insert(
-        "/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip".to_string(),
-        MockRoute::Bytes {
-            body: evil_deno_zip,
-            chunk_delay_ms: 0,
-            chunk_size: 4096,
-        },
-    );
-    routes.insert(
-        "/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/checksums.sha256".to_string(),
-        MockRoute::Bytes {
-            body: format!("{ffmpeg_sha}  ffmpeg-master-latest-win64-lgpl-shared.zip\n").into_bytes(),
-            chunk_delay_ms: 0,
-            chunk_size: 4096,
-        },
-    );
-    routes.insert(
-        "/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
+        "/dxniyvl/Zing/releases/latest/download/zing-ffmpeg-win64-lgpl.zip".to_string(),
         MockRoute::Bytes {
             body: evil_ffmpeg_zip,
             chunk_delay_ms: 0,
@@ -810,24 +817,6 @@ async fn zip_slip_archives_are_rejected_for_deno_and_ffmpeg() {
     let managed_dir = tmp.path().join("managed-bin");
     let engine = make_engine(&tmp, managed_dir.clone(), endpoints_for_mock(&server.base_url));
     let shutdown = CancellationToken::new();
-
-    let deno_err = dispatch_rpc(
-        &engine,
-        "tools.install",
-        json!({ "tools": ["deno"] }),
-        Instant::now(),
-        &shutdown,
-    )
-    .await
-    .expect_err("Zip-Slip in deno archive must be rejected");
-    assert!(
-        deno_err.message.to_ascii_lowercase().contains("zip-slip"),
-        "expected Zip-Slip error, got: {}",
-        deno_err.message
-    );
-    assert!(!managed_deno_path(&managed_dir).exists());
-    assert!(!tmp.path().join("evil_deno.exe").exists());
-    assert!(!has_staging_dirs(&managed_dir));
 
     let ffmpeg_err = dispatch_rpc(
         &engine,
@@ -846,6 +835,38 @@ async fn zip_slip_archives_are_rejected_for_deno_and_ffmpeg() {
     assert!(!managed_ffmpeg_path(&managed_dir).exists());
     assert!(!tmp.path().join("evil_ffmpeg.dll").exists());
     assert!(!has_staging_dirs(&managed_dir));
+
+    // Also verify tight extract byte cap enforcement
+    let cap_zip = build_zip_bytes(&[
+        (
+            if cfg!(windows) {
+                "bin/ffmpeg.exe"
+            } else {
+                "bin/ffmpeg"
+            },
+            &bins.ffmpeg_bytes,
+        ),
+        (
+            if cfg!(windows) {
+                "bin/ffprobe.exe"
+            } else {
+                "bin/ffprobe"
+            },
+            &bins.ffprobe_bytes,
+        ),
+    ]);
+    let cap_zip_path = tmp.path().join("cap.zip");
+    std::fs::write(&cap_zip_path, cap_zip).expect("write cap zip");
+    assert!(
+        extract_zip_filtered(
+            &cap_zip_path,
+            &tmp.path().join("cap-out"),
+            ZipExtractTarget::Ffmpeg,
+            1024
+        )
+        .is_err(),
+        "extract_zip_filtered must abort when uncompressed size exceeds cap"
+    );
 }
 
 #[tokio::test]
@@ -974,5 +995,147 @@ async fn serializes_concurrent_installs_and_cleans_up_on_cancel() {
     assert!(
         !has_staging_dirs(&cancel_managed),
         "staging dir must be cleaned up after cancellation"
+    );
+}
+
+#[test]
+fn resolver_priority_custom_managed_bundled_path() {
+    let bins = mock_tool_binaries();
+    let tmp = TempDir::new().expect("tmp");
+
+    let managed_dir = tmp.path().join("managed");
+    let exe_dir = tmp.path().join("app-root");
+    let path_dir = tmp.path().join("sys-path");
+    std::fs::create_dir_all(managed_ffmpeg_dir(&managed_dir)).expect("managed_ffmpeg_dir");
+    std::fs::create_dir_all(exe_dir.join("bin").join("ffmpeg")).expect("bundled_ffmpeg_dir");
+    std::fs::create_dir_all(&path_dir).expect("path_dir");
+
+    let qjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+
+    // 1. Seed PATH only
+    let path_qjs = path_dir.join(qjs_name);
+    let path_ffmpeg = path_dir.join(ffmpeg_name);
+    let path_ffprobe = path_dir.join(ffprobe_name);
+    std::fs::write(&path_qjs, &bins.quickjs_bytes).expect("write path qjs");
+    std::fs::write(&path_ffmpeg, &bins.ffmpeg_bytes).expect("write path ffmpeg");
+    std::fs::write(&path_ffprobe, &bins.ffprobe_bytes).expect("write path ffprobe");
+    let path_os = path_dir.as_os_str();
+
+    assert_eq!(
+        resolve_quickjs_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((path_qjs.clone(), MediaToolSource::Path))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((path_ffmpeg.clone(), MediaToolSource::Path))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some(path_ffprobe.clone())
+    );
+
+    // 2. Add Bundled (<exe_dir>/bin/qjs.exe, <exe_dir>/bin/ffmpeg/ffmpeg.exe) -> beats PATH
+    let bundled_qjs = exe_dir.join("bin").join(qjs_name);
+    let bundled_ffmpeg = exe_dir.join("bin").join("ffmpeg").join(ffmpeg_name);
+    let bundled_ffprobe = exe_dir.join("bin").join("ffmpeg").join(ffprobe_name);
+    std::fs::write(&bundled_qjs, &bins.quickjs_bytes).expect("write bundled qjs");
+    std::fs::write(&bundled_ffmpeg, &bins.ffmpeg_bytes).expect("write bundled ffmpeg");
+    std::fs::write(&bundled_ffprobe, &bins.ffprobe_bytes).expect("write bundled ffprobe");
+
+    assert_eq!(
+        resolve_quickjs_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((bundled_qjs.clone(), MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((bundled_ffmpeg.clone(), MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some(bundled_ffprobe.clone())
+    );
+
+    // Also verify fallback <exe_dir>/bin/ffmpeg/bin/ffmpeg.exe layout
+    let nested_exe_dir = tmp.path().join("app-root-nested");
+    let nested_ffmpeg_bin = nested_exe_dir.join("bin").join("ffmpeg").join("bin");
+    std::fs::create_dir_all(&nested_ffmpeg_bin).expect("nested_ffmpeg_bin");
+    let nested_ffmpeg = nested_ffmpeg_bin.join(ffmpeg_name);
+    let nested_ffprobe = nested_ffmpeg_bin.join(ffprobe_name);
+    std::fs::write(&nested_ffmpeg, &bins.ffmpeg_bytes).expect("write nested ffmpeg");
+    std::fs::write(&nested_ffprobe, &bins.ffprobe_bytes).expect("write nested ffprobe");
+    assert_eq!(
+        resolve_ffmpeg_binary_with_dirs(
+            None,
+            Some(&managed_dir),
+            Some(&nested_exe_dir),
+            Some(path_os)
+        ),
+        Some((nested_ffmpeg, MediaToolSource::Bundled))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_with_dirs(
+            None,
+            Some(&managed_dir),
+            Some(&nested_exe_dir),
+            Some(path_os)
+        ),
+        Some(nested_ffprobe)
+    );
+
+    // 3. Add Managed -> beats Bundled and PATH
+    let managed_qjs = managed_quickjs_path(&managed_dir);
+    let managed_ffm = managed_ffmpeg_path(&managed_dir);
+    let managed_ffp = managed_ffprobe_path(&managed_dir);
+    std::fs::write(&managed_qjs, &bins.quickjs_bytes).expect("write managed qjs");
+    std::fs::write(&managed_ffm, &bins.ffmpeg_bytes).expect("write managed ffmpeg");
+    std::fs::write(&managed_ffp, &bins.ffprobe_bytes).expect("write managed ffprobe");
+
+    assert_eq!(
+        resolve_quickjs_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((managed_qjs, MediaToolSource::Managed))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some((managed_ffm, MediaToolSource::Managed))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_with_dirs(None, Some(&managed_dir), Some(&exe_dir), Some(path_os)),
+        Some(managed_ffp)
+    );
+
+    // 4. Explicit Custom -> beats Managed, Bundled, and PATH
+    let custom_qjs = bins.custom_quickjs_path.clone();
+    let custom_ffm = bins.custom_ffmpeg_path.clone();
+    let custom_ffp = custom_ffm.parent().expect("parent").join(ffprobe_name);
+    std::fs::write(&custom_ffp, &bins.ffprobe_bytes).expect("write custom ffprobe");
+
+    assert_eq!(
+        resolve_quickjs_binary_with_dirs(
+            Some(custom_qjs.to_str().expect("utf8")),
+            Some(&managed_dir),
+            Some(&exe_dir),
+            Some(path_os)
+        ),
+        Some((custom_qjs, MediaToolSource::Custom))
+    );
+    assert_eq!(
+        resolve_ffmpeg_binary_with_dirs(
+            Some(custom_ffm.to_str().expect("utf8")),
+            Some(&managed_dir),
+            Some(&exe_dir),
+            Some(path_os)
+        ),
+        Some((custom_ffm.clone(), MediaToolSource::Custom))
+    );
+    assert_eq!(
+        resolve_ffprobe_binary_with_dirs(
+            Some(custom_ffm.to_str().expect("utf8")),
+            Some(&managed_dir),
+            Some(&exe_dir),
+            Some(path_os)
+        ),
+        Some(custom_ffp)
     );
 }

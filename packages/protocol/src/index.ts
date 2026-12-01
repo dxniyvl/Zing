@@ -290,7 +290,7 @@ export interface AppSettings {
   toolbar_items: string[];
   ffmpeg_path?: string | null;
   ytdlp_path?: string | null;
-  deno_path?: string | null;
+  quickjs_path?: string | null;
   ytdlp_enabled?: boolean;
 }
 
@@ -346,8 +346,8 @@ export type ServerEvent =
   | { topic: "evt.tools_install_progress"; payload: ToolsInstallProgressEvent }
   | { topic: "evt.progress_tick"; payload: ProgressTick };
 
-export type MediaToolKind = "ytdlp" | "ffmpeg" | "deno";
-export type MediaToolSource = "custom" | "managed" | "path" | "missing";
+export type MediaToolKind = "ytdlp" | "ffmpeg" | "quickjs";
+export type MediaToolSource = "custom" | "managed" | "bundled" | "path" | "missing";
 export type ToolInstallStage =
   | "resolving"
   | "downloading"
@@ -373,7 +373,7 @@ export interface MediaToolsStatus {
   installing: boolean;
   ytdlp: MediaToolStatusEntry;
   ffmpeg: MediaToolStatusEntry;
-  deno: MediaToolStatusEntry;
+  quickjs: MediaToolStatusEntry;
 }
 
 export interface ToolsInstallProgressEvent {
@@ -391,8 +391,8 @@ export interface SystemPingResult {
   ffmpeg_available: boolean;
   ytdlp_available: boolean;
   ytdlp_version?: string | null;
-  deno_available: boolean;
-  deno_version?: string | null;
+  quickjs_available: boolean;
+  quickjs_version?: string | null;
 }
 
 export interface AppearanceState {

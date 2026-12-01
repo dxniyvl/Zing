@@ -203,7 +203,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const browseExecutable = async (field: "ffmpeg_path" | "ytdlp_path" | "deno_path") => {
+  const browseExecutable = async (field: "ffmpeg_path" | "ytdlp_path" | "quickjs_path") => {
     if (!isTauriRuntime()) return;
     const picked = await openDialog({
       directory: false,
@@ -490,11 +490,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Managed Media Tools (yt-dlp, FFmpeg LGPL, Deno) */}
+                {/* Managed Media Tools (yt-dlp, FFmpeg LGPL, QuickJS-NG) */}
                 <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
                   {(() => {
                     const missingList = getMissingTools(effectiveToolsStatus);
-                    const allTools: MediaToolKind[] = ["ytdlp", "ffmpeg", "deno"];
+                    const allTools: MediaToolKind[] = ["ytdlp", "ffmpeg", "quickjs"];
                     const allUpToDate =
                       missingList.length === 0 &&
                       effectiveToolsStatus != null &&
@@ -506,6 +506,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       switch (src) {
                         case "managed":
                           return t("tools.sourceManaged");
+                        case "bundled":
+                          return t("tools.sourceBundled");
                         case "custom":
                           return t("tools.sourceCustom");
                         case "path":
@@ -661,13 +663,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 ? Boolean(systemPing?.ffmpeg_available)
                                 : toolKey === "ytdlp"
                                 ? Boolean(systemPing?.ytdlp_available)
-                                : Boolean(systemPing?.deno_available));
+                                : Boolean(systemPing?.quickjs_available));
                             const version =
                               entry?.version ??
                               (toolKey === "ytdlp"
                                 ? systemPing?.ytdlp_version
-                                : toolKey === "deno"
-                                ? systemPing?.deno_version
+                                : toolKey === "quickjs"
+                                ? systemPing?.quickjs_version
                                 : null);
                             const source: MediaToolSource =
                               entry?.source ?? (installed ? "path" : "missing");
@@ -680,7 +682,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-2">
                                     <span className="font-medium text-[var(--text-primary)]">
-                                      {TOOL_META[toolKey].label}
+                                      {toolKey === "quickjs"
+                                        ? "QuickJS (JS Runtime)"
+                                        : TOOL_META[toolKey].label}
                                     </span>
                                     <span
                                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
@@ -778,9 +782,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 placeholder: "ffmpeg.exe",
                               },
                               {
-                                field: "deno_path" as const,
-                                label: t("tools.denoPath"),
-                                placeholder: "deno.exe",
+                                field: "quickjs_path" as const,
+                                label: t("tools.quickjsPath"),
+                                placeholder: "qjs.exe",
                               },
                             ] as const
                           ).map(({ field, label, placeholder }) => (
@@ -812,6 +816,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </div>
                             </div>
                           ))}
+                        </div>
+
+                        <div className="border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--text-muted)]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const url = "https://github.com/dxniyvl/Zing/releases/latest";
+                              if (isTauriRuntime()) {
+                                api.openExternalUrl(url).catch(() => {});
+                              } else {
+                                window.open(url, "_blank", "noopener,noreferrer");
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-left transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            <span>This software uses FFmpeg (LGPL v2.1) and QuickJS-NG (MIT)</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                          </button>
                         </div>
                       </>
                     );
@@ -1143,7 +1165,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.0.1"}
+                        v{systemPing?.version ?? "1.1.0"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1156,7 +1178,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.0.1"}
+                      v{systemPing?.version ?? "1.1.0"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">
@@ -1182,10 +1204,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       type="button"
                       onClick={() => {
                         if (isTauriRuntime()) {
-                          api.openExternalUrl("https://github.com/dxniyvl/zing").catch(() => {});
+                          api.openExternalUrl("https://github.com/dxniyvl/Zing").catch(() => {});
                         } else {
                           window.open(
-                            "https://github.com/dxniyvl/zing",
+                            "https://github.com/dxniyvl/Zing",
                             "_blank",
                             "noopener,noreferrer"
                           );
@@ -1193,7 +1215,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                       className="font-telemetry inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                     >
-                      <span>github.com/dxniyvl/zing</span>
+                      <span>github.com/dxniyvl/Zing</span>
                       <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
                     </button>
                   </div>

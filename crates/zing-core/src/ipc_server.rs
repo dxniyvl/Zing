@@ -327,7 +327,7 @@ pub async fn dispatch_rpc(
     match method {
         "system.ping" => {
             let (ytdlp_available, ytdlp_version) = engine.ytdlp_status_async().await;
-            let (deno_available, deno_version) = engine.deno_status_async().await;
+            let (quickjs_available, quickjs_version) = engine.quickjs_status_async().await;
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": std::process::id(),
@@ -335,8 +335,8 @@ pub async fn dispatch_rpc(
                 "ffmpeg_available": engine.ffmpeg_available(),
                 "ytdlp_available": ytdlp_available,
                 "ytdlp_version": ytdlp_version,
-                "deno_available": deno_available,
-                "deno_version": deno_version,
+                "quickjs_available": quickjs_available,
+                "quickjs_version": quickjs_version,
             }))
         }
         "tools.status" => {
@@ -358,7 +358,7 @@ pub async fn dispatch_rpc(
             if req.tools.is_empty() {
                 return Err(RpcError::new(
                     ErrorCode::InvalidParams,
-                    "tools array must contain at least one tool ('ytdlp', 'ffmpeg', or 'deno')",
+                    "tools array must contain at least one tool ('ytdlp', 'ffmpeg', or 'quickjs')",
                     false,
                 ));
             }

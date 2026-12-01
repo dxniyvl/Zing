@@ -1,3 +1,62 @@
+# Zing v1.1.0
+
+Bundled stripped LGPL **FFmpeg 9.1** and **QuickJS-NG (`qjs.exe`)**, smaller on-demand media setup (`yt-dlp` only ~23 MB), and reliability updates for **Zing** (Windows 10/11 x64).
+
+## What's New in v1.1.0
+
+### Bundled Stripped LGPL FFmpeg & QuickJS-NG Runtime
+- **Ready out of the box**: Both Windows installers (NSIS `.exe` / WiX `.msi`) and the Portable `.zip` now bundle Zing's stripped LGPL **FFmpeg 9.1** (`bin\ffmpeg\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`) and **QuickJS-NG** (`bin\qjs.exe`) staged from `apps\desktop\src-tauri\resources\bin\`.
+- **On-demand `yt-dlp` (~23 MB)**: First launch only prompts to download **`yt-dlp.exe`** (~23 MB, SHA-256 verified against `SHA2-256SUMS`), instead of pulling Deno + full upstream FFmpeg builds (~100 MB).
+- **`Bundled` tool source & cleanup**: `tools.status` resolves tools in `custom > managed > bundled > path` order (`yt-dlp` stays `custom > managed > path`), legacy `AppSettings.deno_path` deserializes cleanly, and installing or updating QuickJS removes any leftover `%LOCALAPPDATA%\Zing\bin\deno.exe`.
+- **Reproducible media tool builds & source compliance**: `.github/workflows/build-media-tools-v1.1.yml` produces `zing-ffmpeg-win64-lgpl.zip`, `qjs.exe`, `MEDIA_TOOLS_SHA256SUMS.txt`, and publishes matching FFmpeg/LAME source tarballs and build info on `https://github.com/dxniyvl/Zing/releases`.
+
+---
+
+## Which File Should I Download?
+
+| File | Recommended For | Notes |
+| :--- | :--- | :--- |
+| **`Zing_1.1.0_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `bin\` FFmpeg + QuickJS-NG. |
+| **`Zing_1.1.0_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `bin\` FFmpeg + QuickJS-NG. |
+| **`Zing-v1.1.0-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `bin\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
+| **`Zing-Extension-v1.1.0-chrome.zip`** | Chrome / Edge / Brave | Standalone unpacked MV3 extension archive (also included inside all desktop packages under `extension\`). |
+| **`Zing-Extension-v1.1.0-firefox.xpi`** | Firefox 140+ | Standalone Firefox WebExtension package (also included inside all desktop packages under `extension\`). |
+| **`zing-ffmpeg-win64-lgpl.zip`** / **`qjs.exe`** / **`MEDIA_TOOLS_SHA256SUMS.txt`** | Standalone / managed media tools | Prebuilt stripped LGPL FFmpeg 9.1 + QuickJS-NG binaries, checksums, and matching FFmpeg/LAME source tarballs for LGPL v2.1 compliance. |
+| **`SHA256SUMS.txt`** | Checksum verification | SHA-256 hashes for the installer, portable, and extension release assets. |
+
+---
+
+## Windows SmartScreen & SHA-256 Verification
+
+Zing is an unsigned open-source indie build, so Windows SmartScreen may warn on first launch. To verify your file before running it:
+
+```powershell
+Get-FileHash .\Zing_1.1.0_x64-setup.exe -Algorithm SHA256
+```
+
+Match the output against `SHA256SUMS.txt`. If SmartScreen appears, click **More info** -> **Run anyway**.
+
+---
+
+## Browser Extension & Media Tools Setup
+
+- **Browser Extension**: Load the Chrome/Edge/Brave or Firefox extension, then open Zing -> **Settings** -> **General** -> **Browser Integration (Native Messaging)** and click **Install**. Full step-by-step instructions are in the [README Browser Extension Setup section](../README.md#browser-extension--native-messaging).
+- **YouTube / HLS / DASH Support**: Stripped LGPL **FFmpeg 9.1** and **QuickJS-NG** (`qjs.exe`) come bundled. On first launch, click **Install Missing** on the top banner (or open **Settings -> General -> Media Tools**) to download SHA-256-verified **`yt-dlp.exe`** (~23 MB).
+
+---
+
+## License & Third-Party Attribution
+
+- **Zing**: [MIT License](../LICENSE)
+- **FFmpeg 9.1 (stripped shared build + LGPL `libmp3lame`)**: Licensed under **GNU LGPL v2.1+** — matching source tarballs, `COPYING.LGPLv2.1`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published alongside this release at [github.com/dxniyvl/Zing/releases](https://github.com/dxniyvl/Zing/releases).
+- **QuickJS-NG (`qjs.exe`)**: Licensed under the **MIT License** ([github.com/quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs)).
+- **yt-dlp** (downloaded on demand): Released into the public domain (**The Unlicense**).
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.0.1</summary>
+
 # Zing v1.0.1
 
 Auto-update support, major memory and resource optimizations, security hardening, and reliability fixes for **Zing** (Windows 10/11 x64).
@@ -66,3 +125,5 @@ Match the output against `SHA256SUMS.txt`. If SmartScreen appears, click **More 
 
 - **Browser Extension**: Load the Chrome/Edge/Brave or Firefox extension, then open Zing -> **Settings** -> **General** -> **Browser Integration (Native Messaging)** and click **Install**. Full step-by-step instructions (including troubleshooting Extension ID mismatches) are in the [README Browser Extension Setup section](../README.md#browser-extension--native-messaging).
 - **YouTube / HLS / DASH Support**: On first launch, click **Install Missing** on the top banner (or open **Settings -> General -> Media Tools**) to download SHA-256-verified `yt-dlp`, LGPL `ffmpeg`, and `deno` automatically.
+
+</details>
