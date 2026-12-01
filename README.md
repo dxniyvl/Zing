@@ -14,7 +14,7 @@
 [Features](#features) &nbsp;&middot;&nbsp;
 [Compare](#how-zing-compares) &nbsp;&middot;&nbsp;
 [UI &amp; Themes](#interface--themes) &nbsp;&middot;&nbsp;
-[Media Tools](#first-run-media-tools-yt-dlp-ffmpeg-deno) &nbsp;&middot;&nbsp;
+[Media Tools](#media-tools-bundled-ffmpeg--quickjs-ng--on-demand-yt-dlp) &nbsp;&middot;&nbsp;
 [Browser Extension](#browser-extension--native-messaging) &nbsp;&middot;&nbsp;
 [Quick Guide](#how-to-use) &nbsp;&middot;&nbsp;
 [Build from Source](#building-from-source)
@@ -23,11 +23,11 @@
 
 ### Download
 
-<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.1_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing_1.0.1_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/zing/releases/latest/download/Zing-v1.0.1-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
+<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.1.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.1.0_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing-v1.1.0-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
 
 <br />
 
-<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Browser extensions and <code>SHA256SUMS.txt</code> are on the <a href="https://github.com/dxniyvl/zing/releases/latest">Latest Release</a> page.</sub>
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; Browser extensions and <code>SHA256SUMS.txt</code> are on the <a href="https://github.com/dxniyvl/Zing/releases/latest">Latest Release</a> page.</sub>
 
 </div>
 
@@ -95,47 +95,50 @@ Grab the latest build from the **[GitHub Releases page][release-url]**. Every de
 
 | Package | File | Best For | Notes |
 | :--- | :--- | :--- | :--- |
-| **NSIS Setup** *(Recommended)* | `Zing_1.0.1_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller. |
-| **MSI Installer** | `Zing_1.0.1_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
-| **Portable ZIP** | `Zing-v1.0.1-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, and logs stay in `.\data\`. |
+| **NSIS Setup** *(Recommended)* | `Zing_1.1.0_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller. |
+| **MSI Installer** | `Zing_1.1.0_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
+| **Portable ZIP** | `Zing-v1.1.0-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, and logs stay in `.\data\`. |
 
 > [!NOTE]
 > **Windows SmartScreen & Checksum Verification**
 > Zing is an unsigned open-source indie release, so Windows SmartScreen may show a "Windows protected your PC" prompt on first launch. Verify your file against `SHA256SUMS.txt` from the release page in PowerShell:
 > ```powershell
-> Get-FileHash .\Zing_1.0.1_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Zing_1.1.0_x64-setup.exe -Algorithm SHA256
 > ```
 > After confirming the hash matches, click **More info** -> **Run anyway**.
 
 ---
 
-## First-Run Media Tools (`yt-dlp`, `ffmpeg`, `deno`)
+## Media Tools (Bundled FFmpeg & QuickJS-NG + On-Demand `yt-dlp`)
 
-To keep downloads small and clean, Zing does not bundle `yt-dlp.exe`, `ffmpeg.exe`, or `deno.exe`. Instead, it downloads official Windows x64 upstream binaries on demand with SHA-256 verification into `%LOCALAPPDATA%\Zing\bin\`:
+Zing ships ready for HLS/DASH remuxing and YouTube JavaScript challenge solving out of the box, while keeping `yt-dlp` updated independently on demand:
 
-- **First Launch:** If any tool is missing, Zing shows a compact banner at the top with **Install Missing** and **Later** buttons. One click downloads, verifies SHA-256 checksums, smoke-tests, and installs:
-  - `yt-dlp.exe` (YouTube and 1,000+ sites)
-  - `ffmpeg\ffmpeg.exe` + `ffprobe.exe` + LGPL `*.dll` (lossless HLS/DASH muxing and audio extraction)
-  - `deno.exe` (JavaScript runtime passed via `--js-runtimes` for YouTube challenge solving)
-- **Updates & Overrides:** Open **Settings -> General -> Media Tools** to view versions/sources (`Managed`, `Custom`, `System PATH`), click **Update All**, or set manual paths under **Custom Paths (Optional Overrides)**.
-- **Lookup Order:** Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` -> System `PATH` (e.g., `winget install yt-dlp.yt-dlp Gyan.FFmpeg.Shared DenoLand.Deno`).
+- **Bundled in Installer & Portable ZIP (`<install_dir>\tools\`):**
+  - Stripped LGPL **FFmpeg 9.1** (`tools\ffmpeg.exe`, `ffprobe.exe`, LGPL `*.dll`, `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`) for lossless HLS/DASH muxing, audio extraction, MP3 splitting, subtitle embedding, and probing
+  - **QuickJS-NG** (`tools\qjs.exe`) passed via `--js-runtimes quickjs:<path>` for fast, lightweight YouTube challenge solving
+- **Downloaded on Demand (`%LOCALAPPDATA%\Zing\bin\`):**
+  - On first launch, if `yt-dlp.exe` (~23 MB) is not yet installed, Zing shows a compact banner with **Install Missing** and **Later**. One click locks the official release tag, verifies `SHA2-256SUMS`, smoke-tests, and installs `yt-dlp.exe` atomically.
+- **Updates & Overrides:** Open **Settings -> General -> Media Tools** to inspect versions and sources (`Custom`, `Managed`, `Bundled`, `System PATH`), update tools via `MEDIA_TOOLS_SHA256SUMS.txt` / `SHA2-256SUMS`, or set custom paths.
+- **Lookup Order:**
+  - `ffmpeg` / `ffprobe` / `qjs.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> `<install_dir>\tools\` (Bundled) -> System `PATH`
+  - `yt-dlp.exe`: Custom Path Override -> `%LOCALAPPDATA%\Zing\bin\` (Managed) -> System `PATH` (e.g., `winget install yt-dlp.yt-dlp`)
 
 ---
 
 ## Browser Extension & Native Messaging
 
-Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.0.1-chrome.zip`, `Zing-Extension-v1.0.1-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
+Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.1.0-chrome.zip`, `Zing-Extension-v1.1.0-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
 
 ### 1. Load the Extension
 
 - **Chrome / Edge / Brave (Manifest V3):**
-  1. Extract `Zing-Extension-v1.0.1-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
+  1. Extract `Zing-Extension-v1.1.0-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
   2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
   3. Click **Load unpacked** and select the folder containing `manifest.json`.
   4. The manifest embeds a fixed public key, so Chromium browsers automatically assign the canonical ID `flenmfgcogbmkpkofogapodpcohdbjhf`.
 
 - **Firefox (140+):**
-  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.0.1-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
+  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.1.0-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
   - **Unsigned testing (temporary):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `extension\firefox\manifest.json`.
 
 ### 2. Connect Native Messaging in Zing
@@ -143,7 +146,7 @@ Extension packages are included both on the [Releases page][release-url] (`Zing-
 1. Open Zing and click **Settings** in the toolbar.
 2. Go to **General -> Browser Integration (Native Messaging)** and click **Install**.
 3. Zing writes the manifests and per-user `HKCU` registry entries (`com.zing.nmh`) for Chrome, Edge, Brave, and Firefox and shows green checkmarks for each browser.
-4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.0.1` (or `Connected · N active`), synced to your desktop theme and accent color.
+4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.1.0` (or `Connected · N active`), synced to your desktop theme and accent color.
 
 <details>
   <summary>Troubleshooting: Extension shows "Desktop offline (install host)"</summary>
@@ -276,7 +279,12 @@ cargo test
 pnpm test
 pnpm build
 
+# Stage prebuilt QuickJS-NG & stripped LGPL FFmpeg binaries in:
+#   apps\desktop\src-tauri\resources\tools\{qjs.exe,ffmpeg.exe,ffprobe.exe,*.dll,COPYING.LGPLv2.1,COPYING,NOTICE.txt}
+# Obtain matching verified builds from GitHub Releases or run `.github/workflows/build-media-tools-v1.1.yml`.
+
 # Package NSIS (.exe), WiX (.msi), Portable (.zip), and browser extensions
+# (`resources/tools/` is bundled into `tools/` in both installers and the Portable ZIP)
 pnpm package:windows
 
 # Or package Portable (.zip) only
@@ -291,13 +299,13 @@ Deep-dive docs: [Architecture](docs/ARCHITECTURE.md) &middot; [IPC Protocol](doc
 
 Licensed under the [MIT License](LICENSE).
 
-Optional media tools downloaded on demand by the user into `%LOCALAPPDATA%\Zing\bin\` are not bundled in Zing releases and remain under their upstream licenses:
-- **yt-dlp** (The Unlicense): [github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)
-- **FFmpeg LGPL shared** (GNU LGPL v2.1+): [github.com/FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) / [ffmpeg.org](https://ffmpeg.org)
-- **Deno** (MIT License): [github.com/denoland/deno](https://github.com/denoland/deno)
+Zing bundles or downloads the following third-party components under their respective licenses:
+- **FFmpeg 9.1 (stripped shared build)** (GNU LGPL v2.1+): Built strictly without `--enable-gpl` / `--enable-nonfree` (with LGPL `libmp3lame` for MP3 extraction). Matching FFmpeg and LAME source tarballs, build manifests, `COPYING.LGPLv2.1`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published on the [Zing Releases page][release-url] ([ffmpeg.org](https://ffmpeg.org)).
+- **QuickJS-NG (`qjs.exe`)** (MIT License): [github.com/quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs)
+- **yt-dlp** (The Unlicense, downloaded on demand by the user into `%LOCALAPPDATA%\Zing\bin\`): [github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)
 
-[release-badge]: https://img.shields.io/github/v/release/dxniyvl/zing?style=for-the-badge&color=6366F1&labelColor=18181B
-[release-url]: https://github.com/dxniyvl/zing/releases/latest
+[release-badge]: https://img.shields.io/github/v/release/dxniyvl/Zing?style=for-the-badge&color=6366F1&labelColor=18181B
+[release-url]: https://github.com/dxniyvl/Zing/releases/latest
 [platform-badge]: https://img.shields.io/badge/Windows%2010%2F11-x64-0078D4?style=for-the-badge&labelColor=18181B
 [license-badge]: https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge&labelColor=18181B
 [license-url]: LICENSE

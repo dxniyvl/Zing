@@ -74,9 +74,9 @@ New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
 New-Item -ItemType Directory -Path $StageExt -Force | Out-Null
 
 $CompanionBins = @("zing.exe", "idmctl.exe", "zing-nmh.exe", "idm-native-host.exe")
-# Explicitly keep releases lightweight: never bundle third-party media tools (`yt-dlp`, `ffmpeg`, `deno`),
-# which Zing fetches on demand with SHA-256 verification into %LOCALAPPDATA%\Zing\bin\.
-$ForbiddenBundledTools = @("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe")
+# Explicitly keep `yt-dlp.exe` unbundled (fetched on demand with SHA-256 verification into
+# %LOCALAPPDATA%\Zing\bin\) and purge any stale legacy `deno.exe`.
+$ForbiddenBundledTools = @("yt-dlp.exe", "deno.exe")
 foreach ($bin in $CompanionBins) {
     $src = Join-Path $ReleaseDir $bin
     if (-not (Test-Path $src)) {
@@ -88,6 +88,28 @@ foreach ($tool in $ForbiddenBundledTools) {
     $stagedTool = Join-Path $StageBin $tool
     if (Test-Path $stagedTool) {
         Remove-Item $stagedTool -Force
+    }
+}
+
+$BundledResourcesTools = Join-Path $Root "apps\desktop\src-tauri\resources\tools"
+if (-not (Test-Path $BundledResourcesTools)) {
+    throw "Bundled media tools directory not found: $BundledResourcesTools"
+}
+foreach ($requiredTool in @("ffmpeg.exe", "ffprobe.exe", "qjs.exe")) {
+    $reqPath = Join-Path $BundledResourcesTools $requiredTool
+    if (-not (Test-Path $reqPath)) {
+        throw "Required bundled media tool missing: $reqPath"
+    }
+}
+$ForbiddenBundledArchives = Get-ChildItem -Path (Join-Path $Root "apps\desktop\src-tauri") -Recurse -File -Include "*.tar.xz", "*.tar.gz" -ErrorAction SilentlyContinue
+if ($ForbiddenBundledArchives) {
+    $badArchives = ($ForbiddenBundledArchives | ForEach-Object { $_.FullName }) -join ", "
+    throw "Forbidden source tarball(s) found inside src-tauri ($badArchives); remove before packaging."
+}
+foreach ($tool in $ForbiddenBundledTools) {
+    $forbiddenResource = Join-Path $BundledResourcesTools $tool
+    if (Test-Path $forbiddenResource) {
+        throw "Forbidden unbundled tool found in bundled resources ($forbiddenResource); remove it before packaging."
     }
 }
 
@@ -135,7 +157,7 @@ $FirefoxXpiStage = Join-Path $StageExt "zing-extension-firefox.xpi"
 $SignedFirefoxXpi = Join-Path $Root "apps\extension\signed\zing-extension-firefox.xpi"
 New-ForwardSlashZip -SourceDir (Join-Path $StageExt "chrome") -DestinationPath $ChromeZipStage
 if (Test-Path $SignedFirefoxXpi) {
-    # Validate embedded manifest.json version inside signed XPI so a stale v1.0.0 XPI can never ship in v1.0.1+.
+    # Validate embedded manifest.json version inside signed XPI so a stale v1.0.x XPI can never ship in v1.1.0+.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $xpiZip = [System.IO.Compression.ZipFile]::OpenRead($SignedFirefoxXpi)
     try {
@@ -171,11 +193,17 @@ if (Test-Path $PortableDir) { Remove-Item $PortableDir -Recurse -Force }
 if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
 
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $PortableDir "tools") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "extension") -Force | Out-Null
 
 Copy-Item (Join-Path $ReleaseDir "zing-desktop.exe") (Join-Path $PortableDir "zing-desktop.exe") -Force
 foreach ($bin in $CompanionBins) {
     Copy-Item (Join-Path $StageBin $bin) (Join-Path $PortableDir "bin\$bin") -Force
+}
+Get-ChildItem -Path $BundledResourcesTools -File | Where-Object {
+    $_.Name -ne ".gitkeep" -and $_.Name -notlike "*.tar.*" -and ($ForbiddenBundledTools -notcontains $_.Name)
+} | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $PortableDir "tools\$($_.Name)") -Force
 }
 Copy-Item (Join-Path $StageExt "chrome") (Join-Path $PortableDir "extension\chrome") -Recurse -Force
 Copy-Item (Join-Path $StageExt "firefox") (Join-Path $PortableDir "extension\firefox") -Recurse -Force

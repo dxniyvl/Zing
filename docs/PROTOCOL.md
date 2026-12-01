@@ -161,9 +161,9 @@ In Tauri v2, UI commands invoke `rpc_call(method, params)` directly (avoiding Na
 
 | Method | Params | Result | Notes |
 | :--- | :--- | :--- | :--- |
-| `system.ping` | `{}` | `{ version, pid, uptime_ms, ffmpeg_available, ytdlp_available, ytdlp_version, deno_available, deno_version }` | Health + handshake check for CLI, UI Settings, and NMH. |
-| `tools.status` | `{}` | `MediaToolsStatus` | Returns resolved installation status, source (`"custom" \| "managed" \| "path" \| "missing"`), path, version, and managed manifest timestamps for `ytdlp`, `ffmpeg`, and `deno`. |
-| `tools.install` | `{ tools: ("ytdlp" \| "ffmpeg" \| "deno")[] }` | `MediaToolsStatus` | Serialized behind an async mutex; locks `releases/latest` `302` tags, downloads & SHA-256-verifies official Windows x64 assets in staging, smoke-tests binaries, atomically swaps into `%LOCALAPPDATA%\Zing\bin\`, and streams `evt.tools_install_progress`. |
+| `system.ping` | `{}` | `{ version, pid, uptime_ms, ffmpeg_available, ytdlp_available, ytdlp_version, quickjs_available, quickjs_version }` | Health + handshake check for CLI, UI Settings, and NMH. |
+| `tools.status` | `{}` | `MediaToolsStatus` | Returns resolved installation status, source (`"custom" \| "managed" \| "bundled" \| "path" \| "missing"`), path, version, and managed manifest timestamps for `ytdlp`, `ffmpeg`, and `quickjs`. |
+| `tools.install` | `{ tools: ("ytdlp" \| "ffmpeg" \| "quickjs")[] }` | `MediaToolsStatus` | Serialized behind an async mutex; downloads & SHA-256-verifies `yt-dlp.exe` (official `SHA2-256SUMS` with `302` tag lock) and stripped LGPL `ffmpeg` / `qjs.exe` (`MEDIA_TOOLS_SHA256SUMS.txt`) in staging, smoke-tests binaries, atomically swaps into `%LOCALAPPDATA%\Zing\bin\`, and streams `evt.tools_install_progress`. |
 | `tools.cancel` | `{}` | `{ cancelled: boolean }` | Cancels an in-flight managed media tools install and cleans up staging directories. |
 | `system.focus_ui` | `{ window?: "main" \| "basket" }` | `{ ok: true }` | Emits `evt.focus_ui` to restore/foreground hidden tray window on duplicate launch (default `"main"`). |
 | `system.shutdown` | `{ graceful_timeout_ms?: number }` | `{ ok: true }` | Checkpoints SQLite WAL, pauses active transfers cleanly, exits. |
@@ -500,4 +500,4 @@ Unlike lossy-coalesced `evt.progress_tick`, discrete state mutations are deliver
 - `evt.media_detected` (`{ tab_id, summary: MediaManifestSummary }`)
 - `evt.grabber_updated` (`{ project: GrabberProject }`)
 - `evt.sync_updated` (`{ item: SyncTrackedUrl }`)
-- `evt.tools_install_progress` (`{ tool: "ytdlp" | "ffmpeg" | "deno", stage: "resolving" | "downloading" | "verifying" | "extracting" | "completed" | "error", downloaded_bytes: number, total_bytes: number | null, error?: string | null }`)
+- `evt.tools_install_progress` (`{ tool: "ytdlp" | "ffmpeg" | "quickjs", stage: "resolving" | "downloading" | "verifying" | "extracting" | "completed" | "error", downloaded_bytes: number, total_bytes: number | null, error?: string | null }`)

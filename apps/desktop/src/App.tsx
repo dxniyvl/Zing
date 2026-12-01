@@ -105,7 +105,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   toolbar_items: [...DEFAULT_TOOLBAR_ORDER],
   ffmpeg_path: null,
   ytdlp_path: null,
-  deno_path: null,
+  quickjs_path: null,
   ytdlp_enabled: true,
 };
 
@@ -1395,7 +1395,7 @@ export const App: React.FC = () => {
                 if (
                   patch.ffmpeg_path !== undefined ||
                   patch.ytdlp_path !== undefined ||
-                  patch.deno_path !== undefined ||
+                  patch.quickjs_path !== undefined ||
                   patch.ytdlp_enabled !== undefined
                 ) {
                   await handleRefreshToolsStatus();

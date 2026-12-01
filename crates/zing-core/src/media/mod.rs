@@ -13,23 +13,29 @@ pub use downloader::{
 };
 pub use ffmpeg::{
     FfprobeSummary, parse_ffmpeg_version_banner, probe_with_ffprobe, resolve_ffmpeg_binary,
-    resolve_ffmpeg_binary_in, resolve_ffprobe_binary, resolve_ffprobe_binary_in,
-    validate_configured_ffmpeg_path, validate_ffmpeg_executable, verify_ffmpeg_binary,
-    verify_ffmpeg_version, verify_ffprobe_binary,
+    resolve_ffmpeg_binary_in, resolve_ffmpeg_binary_in_dirs, resolve_ffmpeg_binary_with_dirs,
+    resolve_ffmpeg_binary_with_exe_dir, resolve_ffmpeg_binary_with_resources,
+    resolve_ffprobe_binary, resolve_ffprobe_binary_in, resolve_ffprobe_binary_in_dirs,
+    resolve_ffprobe_binary_with_dirs, resolve_ffprobe_binary_with_exe_dir,
+    resolve_ffprobe_binary_with_resources, validate_configured_ffmpeg_path,
+    validate_ffmpeg_executable, verify_ffmpeg_binary, verify_ffmpeg_version, verify_ffprobe_binary,
 };
 pub use tools_manager::{
     DEFAULT_MAX_EXTRACT_BYTES, ManagedToolRecord, ManagedToolsManifest, ToolAssetSource,
     ToolEndpoints, ToolsManager, ZipExtractTarget, default_managed_tools_dir,
-    extract_zip_filtered, is_valid_sha256_hex, load_managed_manifest, managed_deno_path,
-    managed_ffmpeg_dir, managed_ffmpeg_path, managed_ffprobe_path, managed_ytdlp_path,
-    parse_deno_version_output, parse_sha256_checksum, resolve_deno_binary, resolve_deno_binary_in,
-    validate_configured_deno_path, validate_deno_executable, verify_deno_binary,
+    extract_zip_filtered, is_valid_sha256_hex, load_managed_manifest, managed_ffmpeg_dir,
+    managed_ffmpeg_path, managed_ffprobe_path, managed_quickjs_path, managed_ytdlp_path,
+    parse_quickjs_version_output, parse_sha256_checksum, resolve_quickjs_binary,
+    resolve_quickjs_binary_in, resolve_quickjs_binary_in_dirs, resolve_quickjs_binary_with_dirs,
+    resolve_quickjs_binary_with_exe_dir, resolve_quickjs_binary_with_resources,
+    validate_configured_quickjs_path, validate_quickjs_executable, verify_quickjs_binary,
 };
 pub use ytdlp::{
     TempCookieFile, YtDlpRateBudget, detect_ytdlp_js_runtime_arg, detect_ytdlp_js_runtime_arg_for,
-    extract_ytdlp_manifest, extract_ytdlp_playlist, format_ytdlp_home_path_arg,
-    is_ytdlp_extractor_url, is_ytdlp_playlist_url, parse_ytdlp_manifest_json,
-    parse_ytdlp_playlist_json, parse_ytdlp_stdout_line, private_cookie_temp_dir,
-    probe_ytdlp_version_sync, resolve_ytdlp_binary, resolve_ytdlp_binary_in, run_ytdlp_download,
-    validate_configured_ytdlp_path, validate_ytdlp_executable, verify_ytdlp_binary,
+    detect_ytdlp_js_runtime_arg_with_resources, extract_ytdlp_manifest, extract_ytdlp_playlist,
+    format_ytdlp_home_path_arg, is_ytdlp_extractor_url, is_ytdlp_playlist_url,
+    parse_ytdlp_manifest_json, parse_ytdlp_playlist_json, parse_ytdlp_stdout_line,
+    private_cookie_temp_dir, probe_ytdlp_version_sync, resolve_ytdlp_binary,
+    resolve_ytdlp_binary_in, run_ytdlp_download, validate_configured_ytdlp_path,
+    validate_ytdlp_executable, verify_ytdlp_binary,
 };

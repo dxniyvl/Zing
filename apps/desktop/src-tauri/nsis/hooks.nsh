@@ -5,11 +5,11 @@
 ;   on clean uninstall (preserving user data during in-place upgrades).
 
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe'
+  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe'
+  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -29,6 +29,7 @@
       RMDir /r "$LOCALAPPDATA\Zing\logs"
       RMDir /r "$LOCALAPPDATA\Zing\tmp"
       Delete "$LOCALAPPDATA\Zing\bin\yt-dlp.exe"
+      Delete "$LOCALAPPDATA\Zing\bin\qjs.exe"
       Delete "$LOCALAPPDATA\Zing\bin\deno.exe"
       Delete "$LOCALAPPDATA\Zing\bin\manifest.json"
       RMDir /r "$LOCALAPPDATA\Zing\bin\ffmpeg"

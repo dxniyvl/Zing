@@ -20,9 +20,9 @@ export function buildExtensionManifest(target) {
     manifest_version: 3,
     name: "Zing Download Manager",
     short_name: "Zing",
-    version: "1.0.1",
+    version: "1.1.0",
     author: "dxniyvl",
-    homepage_url: "https://github.com/dxniyvl/zing",
+    homepage_url: "https://github.com/dxniyvl/Zing",
     description:
       "Capture browser downloads, hand off session cookies/headers, and recover expired links seamlessly with Zing.",
     icons: {

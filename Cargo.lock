@@ -6333,7 +6333,7 @@ dependencies = [
 
 [[package]]
 name = "zing-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6353,7 +6353,7 @@ dependencies = [
 
 [[package]]
 name = "zing-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6390,7 +6390,7 @@ dependencies = [
 
 [[package]]
 name = "zing-desktop"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -6424,7 +6424,7 @@ dependencies = [
 
 [[package]]
 name = "zing-ipc"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6438,7 +6438,7 @@ dependencies = [
 
 [[package]]
 name = "zing-nmh"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "hex",

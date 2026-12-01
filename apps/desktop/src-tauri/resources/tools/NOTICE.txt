@@ -1,0 +1,22 @@
+Zing Bundled Media Tools — Third-Party Licenses & Notices
+============================================================
+
+1. FFmpeg 9.1 (GNU Lesser General Public License v2.1 or later)
+   - Files: ffmpeg.exe, ffprobe.exe, avcodec-63.dll, avdevice-63.dll,
+     avfilter-12.dll, avformat-63.dll, avutil-61.dll, swresample-7.dll,
+     swscale-10.dll
+   - License text: COPYING.LGPLv2.1
+   - Built strictly without GPL or non-free components
+     (--disable-gpl --disable-nonfree --enable-shared).
+
+2. LAME 3.100 (GNU Lesser General Public License v2.0 or later)
+   - Statically linked into libmp3lame inside FFmpeg 9.1 for MP3 encoding.
+   - License text: COPYING
+
+   Corresponding FFmpeg 9.1 and LAME 3.100 source tarballs and build
+   metadata are published alongside each Zing release at:
+   https://github.com/dxniyvl/Zing/releases
+
+3. QuickJS-NG 0.18.0 (MIT License)
+   - File: qjs.exe
+   - Upstream: https://github.com/quickjs-ng/quickjs

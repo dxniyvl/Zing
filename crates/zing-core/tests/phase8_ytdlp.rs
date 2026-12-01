@@ -1098,8 +1098,8 @@ async fn p1_hardening_incognito_redaction_bounded_json_js_hint_utf8_and_live_rat
         .expect_err("js_runtime_warn should fail with hint");
     let js_msg = js_err.to_string();
     assert!(
-        js_msg.contains("Deno") || js_msg.contains("Node.js"),
-        "JS runtime failure should include actionable Deno/Node hint, got: {js_msg}"
+        js_msg.contains("QuickJS") || js_msg.contains("Deno") || js_msg.contains("Node.js"),
+        "JS runtime failure should include actionable QuickJS/Deno/Node hint, got: {js_msg}"
     );
 
     // P1-4: Oversized JSON stdout is bounded & rejected for both manifest and playlist probes

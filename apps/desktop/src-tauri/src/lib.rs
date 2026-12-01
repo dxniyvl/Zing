@@ -492,6 +492,10 @@ pub fn run() {
     let shutdown_for_setup = shutdown.clone();
     builder = builder
         .setup(move |app| {
+            let mut cfg = cfg.clone();
+            if let Ok(res_dir) = app.path().resource_dir() {
+                cfg.resource_dir = Some(res_dir);
+            }
             let engine_res = {
                 // Enter Tauri's Tokio runtime strictly while constructing `DownloadEngine` (which
                 // spawns telemetry & scheduler tasks), then drop the guard before `block_on` below.

@@ -26,7 +26,7 @@ use zing_ipc::{
 
 use crate::error::CoreError;
 use crate::media::ffmpeg::{
-    resolve_ffmpeg_binary_in, spawn_in_kill_on_close_job, verify_ffmpeg_version,
+    resolve_ffmpeg_binary_with_resources, spawn_in_kill_on_close_job, verify_ffmpeg_version,
     verify_ffprobe_binary, wait_with_bounded_output,
 };
 use crate::media::ytdlp::{resolve_ytdlp_binary_in, verify_ytdlp_binary};
@@ -35,10 +35,13 @@ use crate::net::proxy::{
 };
 use crate::storage::file::to_windows_extended_path;
 
+/// Release download base for Zing-hosted media tool binaries (`qjs.exe` and stripped LGPL FFmpeg).
+const MEDIA_TOOLS_RELEASE_BASE: &str =
+    "https://github.com/dxniyvl/Zing/releases/latest/download";
 /// Maximum checksum document size (2 MiB).
 const MAX_CHECKSUM_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum total uncompressed size extracted from a single tool archive (512 MiB).
-pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum total uncompressed size extracted from a single tool archive (64 MiB).
+pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum asset download size (512 MiB).
 const MAX_ASSET_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum ZIP central directory entries permitted in a tool archive.
@@ -71,10 +74,21 @@ pub fn managed_ytdlp_path(managed_dir: &Path) -> PathBuf {
     managed_dir.join(exe)
 }
 
-/// Managed `deno` binary path inside `managed_dir`.
-pub fn managed_deno_path(managed_dir: &Path) -> PathBuf {
-    let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
+/// Managed `quickjs` (`qjs.exe`) binary path inside `managed_dir`.
+pub fn managed_quickjs_path(managed_dir: &Path) -> PathBuf {
+    let exe = if cfg!(windows) { "qjs.exe" } else { "qjs" };
     managed_dir.join(exe)
+}
+
+/// Best-effort cleanup of stale legacy `deno.exe` / `deno` inside `managed_dir`.
+fn cleanup_stale_managed_deno(managed_dir: &Path) {
+    for name in ["deno.exe", "deno"] {
+        let legacy = managed_dir.join(name);
+        let eff = to_windows_extended_path(&legacy);
+        if eff.is_file() {
+            let _ = std::fs::remove_file(&eff);
+        }
+    }
 }
 
 /// Managed `ffmpeg` directory inside `managed_dir` (`<managed_dir>/ffmpeg`).
@@ -102,13 +116,13 @@ pub fn managed_ffprobe_path(managed_dir: &Path) -> PathBuf {
     managed_ffmpeg_dir(managed_dir).join(exe)
 }
 
-/// Validates lexical properties of a `deno` executable path (native `.exe` on Windows,
-/// rejects shell/script wrappers & interpreters, enforces `deno*` filename stem).
-fn validate_deno_path_syntax(exe: &Path) -> Result<(), CoreError> {
+/// Validates lexical properties of a `quickjs` executable path (native `.exe` on Windows,
+/// rejects shell/script wrappers & interpreters, enforces `qjs` or `quickjs` filename stem).
+fn validate_quickjs_path_syntax(exe: &Path) -> Result<(), CoreError> {
     let raw = exe.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(CoreError::InvalidUrl(
-            "deno executable path is empty or invalid".to_string(),
+            "quickjs executable path is empty or invalid".to_string(),
         ));
     }
 
@@ -134,26 +148,26 @@ fn validate_deno_path_syntax(exe: &Path) -> Result<(), CoreError> {
                 | "pyw"
         ) {
             return Err(CoreError::InvalidUrl(format!(
-                "refusing to invoke script wrapper '.{ext_lower}' as deno"
+                "refusing to invoke script wrapper '.{ext_lower}' as quickjs"
             )));
         }
         #[cfg(windows)]
         if ext_lower != "exe" {
             return Err(CoreError::InvalidUrl(format!(
-                "deno path must be a native .exe binary on Windows, got '.{ext_lower}'"
+                "quickjs path must be a native .exe binary on Windows, got '.{ext_lower}'"
             )));
         }
     } else {
         #[cfg(windows)]
         return Err(CoreError::InvalidUrl(
-            "deno path must be a native .exe binary on Windows".to_string(),
+            "quickjs path must be a native .exe binary on Windows".to_string(),
         ));
     }
 
     let fname = exe
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| CoreError::InvalidUrl("invalid deno filename".to_string()))?;
+        .ok_or_else(|| CoreError::InvalidUrl("invalid quickjs filename".to_string()))?;
     let fname_lower = fname.to_ascii_lowercase();
     if matches!(
         fname_lower.as_str(),
@@ -179,7 +193,7 @@ fn validate_deno_path_syntax(exe: &Path) -> Result<(), CoreError> {
             | "python3.exe"
     ) {
         return Err(CoreError::InvalidUrl(format!(
-            "refusing to invoke shell/script interpreter '{fname}' as deno"
+            "refusing to invoke shell/script interpreter '{fname}' as quickjs"
         )));
     }
 
@@ -188,90 +202,143 @@ fn validate_deno_path_syntax(exe: &Path) -> Result<(), CoreError> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let stem_ok = stem == "deno" || stem.starts_with("deno-") || stem.starts_with("deno_");
+    let stem_ok = stem == "qjs"
+        || stem.starts_with("qjs-")
+        || stem.starts_with("qjs_")
+        || stem == "quickjs"
+        || stem.starts_with("quickjs-")
+        || stem.starts_with("quickjs_");
     if !stem_ok {
         return Err(CoreError::InvalidUrl(format!(
-            "refusing to invoke '{fname}': executable name must start with 'deno'"
+            "refusing to invoke '{fname}': executable name must start with 'qjs' or 'quickjs'"
         )));
     }
 
     Ok(())
 }
 
-/// Validates that a `deno` executable path is a native binary (never a shell script wrapper,
+/// Validates that a `quickjs` executable path is a native binary (never a shell script wrapper,
 /// shell interpreter, or symlink/reparse point resolving to a disallowed target).
-pub fn validate_deno_executable(exe: &Path) -> Result<(), CoreError> {
-    validate_deno_path_syntax(exe)?;
+pub fn validate_quickjs_executable(exe: &Path) -> Result<(), CoreError> {
+    validate_quickjs_path_syntax(exe)?;
     if std::fs::symlink_metadata(exe).is_ok() {
         let canonical = std::fs::canonicalize(exe).map_err(|e| {
             CoreError::InvalidUrl(format!(
-                "failed to resolve deno executable '{}': {e}",
+                "failed to resolve quickjs executable '{}': {e}",
                 exe.display()
             ))
         })?;
-        validate_deno_path_syntax(&canonical)?;
+        validate_quickjs_path_syntax(&canonical)?;
     }
     Ok(())
 }
 
-/// Validates a user-configured `AppSettings.deno_path` (absolute directory containing `deno.exe`
-/// or absolute path to a `deno*.exe` native binary).
-pub fn validate_configured_deno_path(raw: &str) -> Result<Option<PathBuf>, CoreError> {
+/// Validates a user-configured `AppSettings.quickjs_path` (absolute directory containing `qjs.exe`
+/// or `quickjs.exe`, or absolute path to a `qjs*.exe` / `quickjs*.exe` native binary).
+pub fn validate_configured_quickjs_path(raw: &str) -> Result<Option<PathBuf>, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     if trimmed.contains('\0') {
         return Err(CoreError::InvalidUrl(
-            "deno_path contains invalid NUL byte".to_string(),
+            "quickjs_path contains invalid NUL byte".to_string(),
         ));
     }
     let p = PathBuf::from(trimmed);
     if !p.is_absolute() {
         return Err(CoreError::InvalidUrl(
-            "deno_path must be an absolute path".to_string(),
+            "quickjs_path must be an absolute path".to_string(),
         ));
     }
-    let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
-    let candidate = if p.is_dir() { p.join(exe_name) } else { p };
-    validate_deno_executable(&candidate)?;
+    let candidate = if p.is_dir() {
+        let primary = p.join(if cfg!(windows) { "qjs.exe" } else { "qjs" });
+        let fallback = p.join(if cfg!(windows) {
+            "quickjs.exe"
+        } else {
+            "quickjs"
+        });
+        if primary.is_file() || !fallback.is_file() {
+            primary
+        } else {
+            fallback
+        }
+    } else {
+        p
+    };
+    validate_quickjs_executable(&candidate)?;
     Ok(Some(candidate))
 }
 
-/// Resolves `deno` binary path and source in strict priority:
-/// 1. Explicit user-configured path (`AppSettings.deno_path`)
-/// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\deno.exe`)
-/// 3. System `PATH`
-pub fn resolve_deno_binary_in(
+fn bundled_quickjs_candidates(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    exe_name: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(res) = resource_dir {
+        out.push(res.join("tools").join(exe_name));
+        out.push(res.join("bin").join(exe_name));
+    }
+    if let Some(dir) = exe_dir {
+        out.push(dir.join("tools").join(exe_name));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(parent) = dir.parent()
+        {
+            out.push(parent.join("tools").join(exe_name));
+        }
+        out.push(dir.join("bin").join(exe_name));
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        {
+            out.push(dir.join(exe_name));
+        }
+    }
+    out
+}
+
+/// Resolves `quickjs` (`qjs.exe`) binary path and source in strict priority:
+/// 1. Explicit user-configured path (`AppSettings.quickjs_path`)
+/// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\qjs.exe`)
+/// 3. Bundled app resources (`<resource_dir>\tools\qjs.exe`)
+/// 4. Portable folder next to executable (`<exe_dir>\tools\qjs.exe`, with legacy `bin\` fallback)
+/// 5. System `PATH` (`qjs.exe`)
+pub fn resolve_quickjs_binary_in_dirs(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, MediaToolSource)> {
-    let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
-    if let Some(cfg) = configured_path {
-        let trimmed = cfg.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_absolute() {
-                let candidate = if p.is_dir() { p.join(exe_name) } else { p };
-                if candidate.is_file() && validate_deno_executable(&candidate).is_ok() {
-                    return Some((candidate, MediaToolSource::Custom));
-                }
-            }
-        }
+    if let Some(cfg) = configured_path
+        && let Ok(Some(candidate)) = validate_configured_quickjs_path(cfg)
+        && candidate.is_file()
+    {
+        return Some((candidate, MediaToolSource::Custom));
     }
 
     let managed_root = managed_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_managed_tools_dir);
-    let managed = managed_deno_path(&managed_root);
-    if managed.is_file() && validate_deno_executable(&managed).is_ok() {
+    let managed = managed_quickjs_path(&managed_root);
+    if managed.is_file() && validate_quickjs_executable(&managed).is_ok() {
         return Some((managed, MediaToolSource::Managed));
     }
 
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
+    let exe_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    for candidate in bundled_quickjs_candidates(resource_dir, exe_dir, exe_name) {
+        if candidate.is_file() && validate_quickjs_executable(&candidate).is_ok() {
+            return Some((candidate, MediaToolSource::Bundled));
+        }
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() && validate_deno_executable(&candidate).is_ok() {
+            if candidate.is_file() && validate_quickjs_executable(&candidate).is_ok() {
                 return Some((candidate, MediaToolSource::Path));
             }
         }
@@ -280,32 +347,133 @@ pub fn resolve_deno_binary_in(
     None
 }
 
-/// Resolves `deno` binary path: configured path -> managed `%LOCALAPPDATA%\Zing\bin\deno.exe` -> `PATH`.
-pub fn resolve_deno_binary(configured_path: Option<&str>) -> Option<PathBuf> {
-    resolve_deno_binary_in(configured_path, None).map(|(p, _)| p)
+/// Resolves `quickjs` (`qjs.exe`) binary path and source using an explicit `exe_dir` and `PATH`.
+pub fn resolve_quickjs_binary_with_dirs(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    resolve_quickjs_binary_in_dirs(configured_path, managed_dir, None, exe_dir, path_env)
 }
 
-/// Parses a version string from `deno --version` output (e.g. `deno 2.9.8 (release, ...)` -> `2.9.8`).
-pub fn parse_deno_version_output(stdout: &str) -> Option<String> {
-    let first = stdout.lines().next()?.trim();
+/// Resolves `quickjs` (`qjs.exe`) binary path and source using an explicit `exe_dir` and `PATH`.
+pub fn resolve_quickjs_binary_with_exe_dir(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    let path_env = std::env::var_os("PATH");
+    resolve_quickjs_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        None,
+        exe_dir,
+        path_env.as_deref(),
+    )
+}
+
+/// Resolves `quickjs` (`qjs.exe`) binary path and source using `resource_dir`, `current_exe`, and `PATH`.
+pub fn resolve_quickjs_binary_with_resources(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    resolve_quickjs_binary_in_dirs(
+        configured_path,
+        managed_dir,
+        resource_dir,
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+/// Resolves `quickjs` (`qjs.exe`) binary path and source in strict priority:
+/// 1. Explicit user-configured path (`AppSettings.quickjs_path`)
+/// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\qjs.exe`)
+/// 3. Bundled installation directory (`tools\qjs.exe` or legacy `bin\qjs.exe`)
+/// 4. System `PATH` (`qjs.exe`)
+pub fn resolve_quickjs_binary_in(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    resolve_quickjs_binary_with_resources(configured_path, managed_dir, None)
+}
+
+/// Resolves `quickjs` binary path: configured -> managed -> bundled -> `PATH`.
+pub fn resolve_quickjs_binary(configured_path: Option<&str>) -> Option<PathBuf> {
+    resolve_quickjs_binary_in(configured_path, None).map(|(p, _)| p)
+}
+
+/// Parses a version string from `qjs --version` output
+/// (e.g. `0.18.0`, `v0.18.0`, `quickjs-ng 0.18.0`, `QuickJS-NG version 0.18.0`).
+pub fn parse_quickjs_version_output(stdout: &str) -> Option<String> {
+    let first = stdout.lines().find(|l| !l.trim().is_empty())?.trim();
     if first.is_empty() || first.len() > 128 {
         return None;
     }
-    let lower = first.to_ascii_lowercase();
-    let rest = lower.strip_prefix("deno ")?;
-    let idx = first.len() - rest.len();
-    let ver = first[idx..].split_whitespace().next().unwrap_or("").trim();
-    if ver.is_empty() || ver.len() > 64 {
+    let mut rest = first;
+    for prefix in ["quickjs-ng", "quickjs"] {
+        if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let after = rest[prefix.len()..].trim_start();
+            if after.is_empty() || after.starts_with(char::is_whitespace) || rest.len() > prefix.len() {
+                rest = after;
+                if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("version") {
+                    rest = rest[7..].trim_start();
+                }
+                break;
+            }
+        }
+    }
+    let token = rest.split_whitespace().next().unwrap_or("").trim();
+    let cleaned = token
+        .strip_prefix(['v', 'V'])
+        .filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(token);
+    if cleaned.is_empty() || cleaned.len() > 64 {
         None
     } else {
-        Some(ver.to_string())
+        Some(cleaned.to_string())
     }
 }
 
-/// Verifies that an existing `deno` binary responds cleanly to `--version` inside a Windows
-/// Job Object with `CREATE_NO_WINDOW | CREATE_SUSPENDED`.
-pub async fn verify_deno_binary(bin: &Path) -> Result<String, CoreError> {
-    validate_deno_executable(bin)?;
+fn parse_quickjs_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let stripped = version.trim().trim_start_matches(['v', 'V']);
+    let core = stripped.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !is_digits(major_s) || !is_digits(minor_s) {
+        return None;
+    }
+    let major = major_s.parse::<u64>().ok()?;
+    let minor = minor_s.parse::<u64>().ok()?;
+    let patch = match patch_s {
+        Some(p) => {
+            if !is_digits(p) {
+                return None;
+            }
+            p.parse::<u64>().ok()?
+        }
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+/// Verifies that an existing `qjs` binary responds cleanly to `--version` inside a Windows
+/// Job Object with `CREATE_NO_WINDOW | CREATE_SUSPENDED` and enforces QuickJS-NG >= 0.12.0
+/// whenever semver parses.
+pub async fn verify_quickjs_binary(bin: &Path) -> Result<String, CoreError> {
+    validate_quickjs_executable(bin)?;
     let mut cmd = Command::new(bin);
     cmd.arg("--version")
         .current_dir(std::env::temp_dir())
@@ -313,7 +481,7 @@ pub async fn verify_deno_binary(bin: &Path) -> Result<String, CoreError> {
         .stderr(Stdio::null());
 
     let (child, job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
-        CoreError::InvalidUrl(format!("failed to execute deno at {}: {e}", bin.display()))
+        CoreError::InvalidUrl(format!("failed to execute quickjs at {}: {e}", bin.display()))
     })?;
     let (status, stdout_bytes, _) = wait_with_bounded_output(
         child,
@@ -321,23 +489,31 @@ pub async fn verify_deno_binary(bin: &Path) -> Result<String, CoreError> {
         64 * 1024,
         0,
         Duration::from_secs(8),
-        "deno --version",
+        "qjs --version",
     )
     .await
     .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
 
     if !status.success() {
         return Err(CoreError::InvalidUrl(format!(
-            "deno binary exited with status {}",
+            "quickjs binary exited with status {}",
             status.code().unwrap_or(-1)
         )));
     }
     let stdout = String::from_utf8_lossy(&stdout_bytes);
-    parse_deno_version_output(&stdout).ok_or_else(|| {
+    let version = parse_quickjs_version_output(&stdout).ok_or_else(|| {
         CoreError::InvalidUrl(
-            "binary returned invalid deno --version output (expected 'deno <version>')".to_string(),
+            "binary returned empty or invalid qjs --version output".to_string(),
         )
-    })
+    })?;
+    if let Some((major, minor, _)) = parse_quickjs_semver(&version)
+        && (major, minor) < (0, 12)
+    {
+        return Err(CoreError::InvalidUrl(format!(
+            "quickjs version '{version}' is below minimum required 0.12.0"
+        )));
+    }
+    Ok(version)
 }
 
 /// Upstream source descriptor for one managed media tool.
@@ -360,7 +536,7 @@ pub struct ToolAssetSource {
 #[derive(Debug, Clone)]
 pub struct ToolEndpoints {
     pub ytdlp: ToolAssetSource,
-    pub deno: ToolAssetSource,
+    pub quickjs: ToolAssetSource,
     pub ffmpeg: ToolAssetSource,
     pub max_extract_bytes: u64,
 }
@@ -380,21 +556,19 @@ impl Default for ToolEndpoints {
                 asset_filename: "yt-dlp.exe".to_string(),
                 checksum_filename: "SHA2-256SUMS".to_string(),
             },
-            deno: ToolAssetSource {
-                latest_release_url: Some(
-                    "https://github.com/denoland/deno/releases/latest".to_string(),
-                ),
-                asset_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip".to_string(),
-                checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum".to_string(),
-                asset_filename: "deno-x86_64-pc-windows-msvc.zip".to_string(),
-                checksum_filename: "deno-x86_64-pc-windows-msvc.zip.sha256sum".to_string(),
+            quickjs: ToolAssetSource {
+                latest_release_url: None,
+                asset_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/qjs.exe"),
+                checksum_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/MEDIA_TOOLS_SHA256SUMS.txt"),
+                asset_filename: "qjs.exe".to_string(),
+                checksum_filename: "MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
             },
             ffmpeg: ToolAssetSource {
                 latest_release_url: None,
-                asset_url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
-                checksum_url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/checksums.sha256".to_string(),
-                asset_filename: "ffmpeg-master-latest-win64-lgpl-shared.zip".to_string(),
-                checksum_filename: "checksums.sha256".to_string(),
+                asset_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/zing-ffmpeg-win64-lgpl.zip"),
+                checksum_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/MEDIA_TOOLS_SHA256SUMS.txt"),
+                asset_filename: "zing-ffmpeg-win64-lgpl.zip".to_string(),
+                checksum_filename: "MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
             },
             max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
         }
@@ -405,7 +579,7 @@ impl ToolEndpoints {
     pub fn source_for(&self, tool: MediaToolKind) -> &ToolAssetSource {
         match tool {
             MediaToolKind::Ytdlp => &self.ytdlp,
-            MediaToolKind::Deno => &self.deno,
+            MediaToolKind::Quickjs => &self.quickjs,
             MediaToolKind::Ffmpeg => &self.ffmpeg,
         }
     }
@@ -432,7 +606,7 @@ fn tool_manifest_key(tool: MediaToolKind) -> &'static str {
     match tool {
         MediaToolKind::Ytdlp => "ytdlp",
         MediaToolKind::Ffmpeg => "ffmpeg",
-        MediaToolKind::Deno => "deno",
+        MediaToolKind::Quickjs => "quickjs",
     }
 }
 
@@ -609,7 +783,6 @@ pub fn parse_sha256_checksum(
 /// Extraction target filter for managed tool ZIP archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZipExtractTarget {
-    Deno,
     Ffmpeg,
 }
 
@@ -651,15 +824,10 @@ fn match_zip_extract_filename(normalized_path: &str, target: ZipExtractTarget) -
     let lower = file_name.to_ascii_lowercase();
 
     match target {
-        ZipExtractTarget::Deno => {
-            let want = if cfg!(windows) { "deno.exe" } else { "deno" };
-            if lower == want {
-                Some(file_name.to_string())
-            } else {
-                None
-            }
-        }
         ZipExtractTarget::Ffmpeg => {
+            if lower == "copying.lgplv2.1" {
+                return Some("COPYING.LGPLv2.1".to_string());
+            }
             let parent_is_bin = segments
                 .len()
                 .checked_sub(2)
@@ -972,14 +1140,6 @@ pub fn extract_zip_filtered(
 
     // Confirm required binaries are present after extraction.
     match target {
-        ZipExtractTarget::Deno => {
-            let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
-            if !to_windows_extended_path(&dest_dir.join(exe)).is_file() {
-                return Err(CoreError::Media(
-                    "Deno archive did not contain deno executable".to_string(),
-                ));
-            }
-        }
         ZipExtractTarget::Ffmpeg => {
             let ffmpeg_exe = if cfg!(windows) {
                 "ffmpeg.exe"
@@ -1325,7 +1485,32 @@ async fn download_and_hash_asset(
     Ok((downloaded, total_bytes.or(Some(downloaded)), actual_hex))
 }
 
-/// Atomically swaps a single staged binary into `target_path` with rollback on rename error.
+#[cfg(windows)]
+fn move_file_ex_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `src_w` and `dst_w` are valid NUL-terminated UTF-16 file paths.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Atomically swaps a single staged binary into `target_path` (using `MoveFileExW` on Windows
+/// with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, or rename+rollback on Unix).
 fn atomic_swap_file(staged_file: &Path, target_path: &Path) -> Result<(), CoreError> {
     let parent = target_path.parent().ok_or_else(|| {
         CoreError::Internal("invalid target binary path without parent directory".to_string())
@@ -1334,40 +1519,55 @@ fn atomic_swap_file(staged_file: &Path, target_path: &Path) -> Result<(), CoreEr
 
     let eff_staged = to_windows_extended_path(staged_file);
     let eff_target = to_windows_extended_path(target_path);
-    let backup = parent.join(format!(
-        ".{}.bak-{}",
-        target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("tool"),
-        Uuid::now_v7()
-    ));
-    let eff_backup = to_windows_extended_path(&backup);
 
-    let had_old = eff_target.exists();
-    if had_old {
-        std::fs::rename(&eff_target, &eff_backup).map_err(|e| {
+    #[cfg(windows)]
+    {
+        move_file_ex_replace(&eff_staged, &eff_target).map_err(|e| {
             CoreError::Media(format!(
                 "cannot replace '{}' (file may be in use by an active download): {e}",
                 target_path.display()
             ))
         })?;
+        Ok(())
     }
 
-    if let Err(err) = std::fs::rename(&eff_staged, &eff_target) {
+    #[cfg(not(windows))]
+    {
+        let backup = parent.join(format!(
+            ".{}.bak-{}",
+            target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tool"),
+            Uuid::now_v7()
+        ));
+        let eff_backup = to_windows_extended_path(&backup);
+
+        let had_old = eff_target.exists();
         if had_old {
-            let _ = std::fs::rename(&eff_backup, &eff_target);
+            std::fs::rename(&eff_target, &eff_backup).map_err(|e| {
+                CoreError::Media(format!(
+                    "cannot replace '{}' (file may be in use by an active download): {e}",
+                    target_path.display()
+                ))
+            })?;
         }
-        return Err(CoreError::Media(format!(
-            "failed to install '{}': {err}",
-            target_path.display()
-        )));
-    }
 
-    if had_old {
-        let _ = std::fs::remove_file(&eff_backup);
+        if let Err(err) = std::fs::rename(&eff_staged, &eff_target) {
+            if had_old {
+                let _ = std::fs::rename(&eff_backup, &eff_target);
+            }
+            return Err(CoreError::Media(format!(
+                "failed to install '{}': {err}",
+                target_path.display()
+            )));
+        }
+
+        if had_old {
+            let _ = std::fs::remove_file(&eff_backup);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Atomically swaps a staged directory (`<staging>/ffmpeg`) into `target_dir` (`<managed>/ffmpeg`)
@@ -1428,6 +1628,7 @@ fn normalize_version_token(raw: &str) -> String {
 /// Serialized manager for installing, updating, verifying, and querying managed media tools.
 pub struct ToolsManager {
     managed_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
     endpoints: ToolEndpoints,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     installing: Arc<AtomicBool>,
@@ -1439,12 +1640,22 @@ impl ToolsManager {
     pub fn new(managed_dir: PathBuf, endpoints: ToolEndpoints) -> Self {
         Self {
             managed_dir,
+            resource_dir: None,
             endpoints,
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             installing: Arc::new(AtomicBool::new(false)),
             active_cancel: Arc::new(Mutex::new(None)),
             upstream_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_resource_dir(mut self, resource_dir: Option<PathBuf>) -> Self {
+        self.resource_dir = resource_dir;
+        self
+    }
+
+    pub fn resource_dir(&self) -> Option<&Path> {
+        self.resource_dir.as_deref()
     }
 
     pub fn managed_dir(&self) -> &Path {
@@ -1528,22 +1739,33 @@ impl ToolsManager {
 
     /// Inspects current tool availability, resolution source (`custom | managed | path | missing`),
     /// resolved path, live version, managed manifest metadata, and optional upstream up-to-date
-    /// status for all three tools.
+    /// status for all three tools (`ytdlp`, `ffmpeg`, `quickjs`).
     #[allow(clippy::too_many_arguments)]
     pub async fn status(
         &self,
         ytdlp_cfg: Option<&str>,
         ffmpeg_cfg: Option<&str>,
-        deno_cfg: Option<&str>,
+        quickjs_cfg: Option<&str>,
         check_updates: bool,
         base_client: &Client,
         proxy: Option<&ProxyConfig>,
     ) -> MediaToolsStatus {
+        if managed_quickjs_path(&self.managed_dir).is_file() {
+            cleanup_stale_managed_deno(&self.managed_dir);
+        }
         let manifest = load_managed_manifest(&self.managed_dir);
 
         let ytdlp_resolved = resolve_ytdlp_binary_in(ytdlp_cfg, Some(&self.managed_dir));
-        let ffmpeg_resolved = resolve_ffmpeg_binary_in(ffmpeg_cfg, Some(&self.managed_dir));
-        let deno_resolved = resolve_deno_binary_in(deno_cfg, Some(&self.managed_dir));
+        let ffmpeg_resolved = resolve_ffmpeg_binary_with_resources(
+            ffmpeg_cfg,
+            Some(&self.managed_dir),
+            self.resource_dir.as_deref(),
+        );
+        let quickjs_resolved = resolve_quickjs_binary_with_resources(
+            quickjs_cfg,
+            Some(&self.managed_dir),
+            self.resource_dir.as_deref(),
+        );
 
         let http_client = if check_updates {
             proxy
@@ -1553,7 +1775,7 @@ impl ToolsManager {
             base_client.clone()
         };
 
-        let (ytdlp_ver, ffmpeg_ver, deno_ver, ytdlp_up, ffmpeg_up, deno_up) = tokio::join!(
+        let (ytdlp_ver, ffmpeg_ver, quickjs_ver, ytdlp_up, ffmpeg_up, quickjs_up) = tokio::join!(
             async {
                 match ytdlp_resolved.as_ref() {
                     Some((p, _)) => verify_ytdlp_binary(p).await.ok(),
@@ -1567,8 +1789,8 @@ impl ToolsManager {
                 }
             },
             async {
-                match deno_resolved.as_ref() {
-                    Some((p, _)) => verify_deno_binary(p).await.ok(),
+                match quickjs_resolved.as_ref() {
+                    Some((p, _)) => verify_quickjs_binary(p).await.ok(),
                     None => None,
                 }
             },
@@ -1590,10 +1812,10 @@ impl ToolsManager {
             },
             async {
                 if check_updates {
-                    self.probe_upstream_latest(MediaToolKind::Deno, &http_client, proxy)
+                    self.probe_upstream_latest(MediaToolKind::Quickjs, &http_client, proxy)
                         .await
                 } else {
-                    self.cached_upstream(MediaToolKind::Deno)
+                    self.cached_upstream(MediaToolKind::Quickjs)
                 }
             },
         );
@@ -1672,7 +1894,12 @@ impl ToolsManager {
             installing: self.is_installing(),
             ytdlp: build_entry(MediaToolKind::Ytdlp, ytdlp_resolved, ytdlp_ver, ytdlp_up),
             ffmpeg: build_entry(MediaToolKind::Ffmpeg, ffmpeg_resolved, ffmpeg_ver, ffmpeg_up),
-            deno: build_entry(MediaToolKind::Deno, deno_resolved, deno_ver, deno_up),
+            quickjs: build_entry(
+                MediaToolKind::Quickjs,
+                quickjs_resolved,
+                quickjs_ver,
+                quickjs_up,
+            ),
         }
     }
 
@@ -1857,38 +2084,28 @@ impl ToolsManager {
                     .map_err(|e| CoreError::Internal(e.to_string()))??;
                 ver
             }
-            MediaToolKind::Deno => {
-                let _ = events_tx.send(ServerEvent::ToolsInstallProgress {
-                    tool,
-                    stage: ToolInstallStage::Extracting,
-                    downloaded_bytes: dl_bytes,
-                    total_bytes,
-                    error: None,
-                });
-                let extract_dir = staging.path().join("extracted");
-                let zip_clone = staged_asset_path.clone();
-                let dir_clone = extract_dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    extract_zip_filtered(&zip_clone, &dir_clone, ZipExtractTarget::Deno, max_extract)
-                })
-                .await
-                .map_err(|e| CoreError::Internal(e.to_string()))??;
-
-                let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
-                let staged_deno = extract_dir.join(exe_name);
-                let ver = verify_deno_binary(&staged_deno).await?;
+            MediaToolKind::Quickjs => {
+                // Smoke-test staged qjs.exe before moving into place.
+                let ver = verify_quickjs_binary(&staged_asset_path).await?;
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
                 if has_active_media_task() {
                     return Err(CoreError::Media(
-                        "Cannot swap deno while an active media download is running.".to_string(),
+                        "Cannot swap quickjs while an active media download is running."
+                            .to_string(),
                     ));
                 }
-                let target = managed_deno_path(&self.managed_dir);
-                tokio::task::spawn_blocking(move || atomic_swap_file(&staged_deno, &target))
-                    .await
-                    .map_err(|e| CoreError::Internal(e.to_string()))??;
+                let target = managed_quickjs_path(&self.managed_dir);
+                let src = staged_asset_path.clone();
+                let managed_dir_for_cleanup = self.managed_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    atomic_swap_file(&src, &target)?;
+                    cleanup_stale_managed_deno(&managed_dir_for_cleanup);
+                    Ok::<(), CoreError>(())
+                })
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
                 ver
             }
             MediaToolKind::Ffmpeg => {
@@ -1965,6 +2182,7 @@ impl ToolsManager {
         let rec_clone = record.clone();
         tokio::task::spawn_blocking(move || {
             let mut manifest = load_managed_manifest(&managed_dir_clone);
+            manifest.tools.remove("deno");
             manifest
                 .tools
                 .insert(tool_manifest_key(tool).to_string(), rec_clone);
@@ -1990,47 +2208,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_gnu_and_powershell_checksums_and_rejects_algorithm_token() {
-        let valid_hash = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf";
+    fn parses_media_tools_sha256sums_with_exact_filename_match() {
+        let qjs_hash = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf";
+        let ffmpeg_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+        let decoys = "0000000000000000000000000000000000000000000000000000000000000000";
 
-        let ps_doc = format!(
-            "\nAlgorithm : SHA256\nHash      : {}\nPath      : C:\\a\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\n",
-            valid_hash.to_ascii_uppercase()
+        let sums_doc = format!(
+            "{decoys}  not-qjs.exe\n\
+             {decoys}  qjs.exe.sig\n\
+             {qjs_hash}  qjs.exe\n\
+             {decoys}  zing-ffmpeg-win64-lgpl.zip.sha256\n\
+             {ffmpeg_hash}  zing-ffmpeg-win64-lgpl.zip\n"
         );
         assert_eq!(
-            parse_sha256_checksum(&ps_doc, Some("deno-x86_64-pc-windows-msvc.zip"))
-                .expect("parse powershell checksum"),
-            valid_hash
+            parse_sha256_checksum(&sums_doc, Some("qjs.exe")).expect("exact qjs.exe match"),
+            qjs_hash
         );
+        assert_eq!(
+            parse_sha256_checksum(&sums_doc, Some("zing-ffmpeg-win64-lgpl.zip"))
+                .expect("exact zing-ffmpeg-win64-lgpl.zip match"),
+            ffmpeg_hash
+        );
+        assert!(parse_sha256_checksum(&sums_doc, Some("missing.exe")).is_err());
 
         let gnu_doc = format!(
-            "0000000000000000000000000000000000000000000000000000000000000000  other.exe\n\
-             {valid_hash}  yt-dlp.exe\n"
+            "{decoys}  other.exe\n\
+             {qjs_hash}  yt-dlp.exe\n"
         );
         assert_eq!(
             parse_sha256_checksum(&gnu_doc, Some("yt-dlp.exe")).expect("parse gnu checksum"),
-            valid_hash
+            qjs_hash
         );
 
         // Must never treat "Algorithm" or "SHA256" as a valid hash
-        let broken_ps = "Algorithm : SHA256\nHash      : Algorithm\nPath      : deno-x86_64-pc-windows-msvc.zip\n";
-        assert!(parse_sha256_checksum(broken_ps, Some("deno-x86_64-pc-windows-msvc.zip")).is_err());
+        let broken_ps = "Algorithm : SHA256\nHash      : Algorithm\nPath      : qjs.exe\n";
+        assert!(parse_sha256_checksum(broken_ps, Some("qjs.exe")).is_err());
         assert!(!is_valid_sha256_hex("Algorithm"));
         assert!(!is_valid_sha256_hex("SHA256"));
     }
 
     #[test]
-    fn validates_deno_executable_and_rejects_shell_wrappers() {
+    fn validates_quickjs_executable_and_rejects_shell_wrappers() {
         #[cfg(windows)]
         {
-            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.exe")).is_ok());
-            assert!(validate_deno_executable(Path::new(r"C:\tools\deno-mock.exe")).is_ok());
-            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.bat")).is_err());
-            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.cmd")).is_err());
-            assert!(validate_deno_executable(Path::new(r"C:\tools\deno.ps1")).is_err());
-            assert!(validate_deno_executable(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
-            assert!(validate_deno_executable(Path::new(r"C:\tools\node.exe")).is_err());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\qjs.exe")).is_ok());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\quickjs.exe")).is_ok());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\qjs-ng.exe")).is_ok());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\qjs.bat")).is_err());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\qjs.cmd")).is_err());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\qjs.ps1")).is_err());
+            assert!(validate_quickjs_executable(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+            assert!(
+                validate_quickjs_executable(Path::new(r"C:\Windows\System32\powershell.exe"))
+                    .is_err()
+            );
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\deno.exe")).is_err());
+            assert!(validate_quickjs_executable(Path::new(r"C:\tools\node.exe")).is_err());
         }
+    }
+
+    #[test]
+    fn parses_quickjs_version_and_checks_minimum_semver() {
+        assert_eq!(parse_quickjs_version_output("0.18.0\n").as_deref(), Some("0.18.0"));
+        assert_eq!(
+            parse_quickjs_version_output("quickjs-ng version 0.18.0\n").as_deref(),
+            Some("0.18.0")
+        );
+        assert_eq!(
+            parse_quickjs_version_output("v0.12.0\n").as_deref(),
+            Some("0.12.0")
+        );
+        assert_eq!(parse_quickjs_version_output("   \n"), None);
+        assert_eq!(parse_quickjs_semver("0.11.9"), Some((0, 11, 9)));
+        assert_eq!(parse_quickjs_semver("0.18.0"), Some((0, 18, 0)));
+        assert!(parse_quickjs_semver("0.11.9").is_some_and(|(maj, min, _)| (maj, min) < (0, 12)));
+        assert!(!parse_quickjs_semver("0.12.0").is_some_and(|(maj, min, _)| (maj, min) < (0, 12)));
+    }
+
+    #[test]
+    fn legacy_manifest_with_deno_entry_deserializes_cleanly() {
+        let legacy = r#"{
+            "tools": {
+                "deno": {
+                    "version": "2.9.8",
+                    "release_tag": "v2.9.8",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "installed_at_ms": 1700000000000
+                },
+                "ytdlp": {
+                    "version": "2026.11.23",
+                    "release_tag": "2026.11.23",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "installed_at_ms": 1700000000000
+                }
+            }
+        }"#;
+        let parsed: ManagedToolsManifest =
+            serde_json::from_str(legacy).expect("legacy manifest.json must deserialize");
+        assert!(parsed.tools.contains_key("ytdlp"));
+        assert!(!parsed.tools.contains_key("quickjs"));
     }
 
     #[test]
@@ -2040,5 +2316,17 @@ mod tests {
         assert!(validate_zip_entry_path("/etc/passwd").is_err());
         assert!(validate_zip_entry_path(r"C:\Windows\evil.exe").is_err());
         assert!(validate_zip_entry_path("ffmpeg-master/bin/ffmpeg.exe").is_ok());
+        assert_eq!(
+            match_zip_extract_filename("COPYING.LGPLv2.1", ZipExtractTarget::Ffmpeg).as_deref(),
+            Some("COPYING.LGPLv2.1")
+        );
+        assert_eq!(
+            match_zip_extract_filename("bin/avutil-60.dll", ZipExtractTarget::Ffmpeg).as_deref(),
+            Some("avutil-60.dll")
+        );
+        assert_eq!(
+            match_zip_extract_filename("doc/README.txt", ZipExtractTarget::Ffmpeg),
+            None
+        );
     }
 }

@@ -752,7 +752,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub ytdlp_path: Option<String>,
     #[serde(default)]
-    pub deno_path: Option<String>,
+    pub quickjs_path: Option<String>,
     #[serde(default = "default_true")]
     pub ytdlp_enabled: bool,
 }
@@ -819,7 +819,7 @@ impl Default for AppSettings {
             toolbar_items: default_toolbar_items(),
             ffmpeg_path: None,
             ytdlp_path: None,
-            deno_path: None,
+            quickjs_path: None,
             ytdlp_enabled: true,
         }
     }
@@ -1334,7 +1334,7 @@ pub struct SyncCheckOutcome {
 pub enum MediaToolKind {
     Ytdlp,
     Ffmpeg,
-    Deno,
+    Quickjs,
 }
 
 /// Resolution source for an external media tool binary.
@@ -1343,6 +1343,7 @@ pub enum MediaToolKind {
 pub enum MediaToolSource {
     Custom,
     Managed,
+    Bundled,
     Path,
     Missing,
 }
@@ -1386,5 +1387,43 @@ pub struct MediaToolsStatus {
     pub installing: bool,
     pub ytdlp: MediaToolStatusEntry,
     pub ffmpeg: MediaToolStatusEntry,
-    pub deno: MediaToolStatusEntry,
+    pub quickjs: MediaToolStatusEntry,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v1_0_1_settings_with_deno_path_deserialize_cleanly() {
+        let legacy_json = r#"{
+            "theme": "dark",
+            "default_connections": 8,
+            "ffmpeg_path": "C:\\Tools\\ffmpeg.exe",
+            "ytdlp_path": "C:\\Tools\\yt-dlp.exe",
+            "deno_path": "C:\\Users\\alice\\AppData\\Local\\Zing\\bin\\deno.exe",
+            "ytdlp_enabled": true
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("legacy 1.0.1 AppSettings must deserialize");
+        assert_eq!(parsed.theme, "dark");
+        assert_eq!(parsed.ffmpeg_path.as_deref(), Some("C:\\Tools\\ffmpeg.exe"));
+        assert_eq!(parsed.ytdlp_path.as_deref(), Some("C:\\Tools\\yt-dlp.exe"));
+        assert_eq!(
+            parsed.quickjs_path, None,
+            "legacy deno_path must be silently ignored and never copied into quickjs_path"
+        );
+    }
+
+    #[test]
+    fn media_tool_kind_serializes_quickjs() {
+        assert_eq!(
+            serde_json::to_string(&MediaToolKind::Quickjs).expect("serialize Quickjs"),
+            "\"quickjs\""
+        );
+        assert_eq!(
+            serde_json::from_str::<MediaToolKind>("\"quickjs\"").expect("deserialize quickjs"),
+            MediaToolKind::Quickjs
+        );
+    }
 }

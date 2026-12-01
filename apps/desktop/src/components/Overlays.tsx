@@ -24,9 +24,9 @@ import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 
 export const TOOL_META: Record<MediaToolKind, { label: string; approxMb: number }> = {
-  ytdlp: { label: "yt-dlp", approxMb: 16 },
-  ffmpeg: { label: "FFmpeg LGPL", approxMb: 45 },
-  deno: { label: "Deno", approxMb: 40 },
+  ytdlp: { label: "yt-dlp", approxMb: 23 },
+  ffmpeg: { label: "FFmpeg (LGPL)", approxMb: 5 },
+  quickjs: { label: "QuickJS", approxMb: 2 },
 };
 
 export function getMissingTools(status: MediaToolsStatus | null): MediaToolKind[] {
@@ -34,7 +34,7 @@ export function getMissingTools(status: MediaToolsStatus | null): MediaToolKind[
   const missing: MediaToolKind[] = [];
   if (!status.ytdlp.installed) missing.push("ytdlp");
   if (!status.ffmpeg.installed) missing.push("ffmpeg");
-  if (!status.deno.installed) missing.push("deno");
+  if (!status.quickjs.installed) missing.push("quickjs");
   return missing;
 }
 
