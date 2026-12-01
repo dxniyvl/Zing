@@ -101,6 +101,170 @@ fn expand_key_128(key: &[u8; 16]) -> [[u8; 16]; 11] {
     keys
 }
 
+/// Decryption key schedule supporting runtime AES-NI dispatch with software fallback.
+#[derive(Clone, Copy)]
+enum Aes128DecryptSchedule {
+    #[cfg(target_arch = "x86_64")]
+    AesNi([[u8; 16]; 11]),
+    Software([[u8; 16]; 11]),
+}
+
+impl Aes128DecryptSchedule {
+    fn new(key: &[u8; 16]) -> Self {
+        let round_keys = expand_key_128(key);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: Runtime feature check confirmed AES-NI support on this CPU.
+            let inv_keys = unsafe { aesni_prepare_dec_keys(&round_keys) };
+            return Self::AesNi(inv_keys);
+        }
+        Self::Software(round_keys)
+    }
+
+    fn decrypt_cbc_blocks(
+        &self,
+        blocks: &[u8],
+        prev_ct: &mut [u8; 16],
+        out: &mut Vec<u8>,
+    ) {
+        debug_assert!(blocks.len().is_multiple_of(16));
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::AesNi(inv_keys) => {
+                // SAFETY: `Self::AesNi` is only constructed when AES-NI is detected.
+                unsafe { aesni_decrypt_cbc_blocks(inv_keys, blocks, prev_ct, out) };
+            }
+            Self::Software(round_keys) => {
+                software_decrypt_cbc_blocks(round_keys, blocks, prev_ct, out);
+            }
+        }
+    }
+}
+
+fn software_decrypt_cbc_blocks(
+    round_keys: &[[u8; 16]; 11],
+    blocks: &[u8],
+    prev_ct: &mut [u8; 16],
+    out: &mut Vec<u8>,
+) {
+    let base = out.len();
+    out.resize(base + blocks.len(), 0);
+    let dst = &mut out[base..];
+    for (ct_chunk, pt_chunk) in blocks.chunks_exact(16).zip(dst.chunks_exact_mut(16)) {
+        let block: [u8; 16] = ct_chunk.try_into().expect("16-byte block");
+        let mut plain = decrypt_block(&block, round_keys);
+        for i in 0..16 {
+            plain[i] ^= prev_ct[i];
+        }
+        pt_chunk.copy_from_slice(&plain);
+        *prev_ct = block;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn aesni_prepare_dec_keys(round_keys: &[[u8; 16]; 11]) -> [[u8; 16]; 11] {
+    use core::arch::x86_64::{__m128i, _mm_aesimc_si128, _mm_loadu_si128, _mm_storeu_si128};
+
+    let mut inv = [[0u8; 16]; 11];
+    inv[0] = round_keys[10];
+    for r in 1..10 {
+        // SAFETY: `round_keys[10 - r]` and `inv[r]` are 16-byte buffers; SSE2+AES-NI enabled via `target_feature`.
+        unsafe {
+            let k = _mm_loadu_si128(round_keys[10 - r].as_ptr().cast::<__m128i>());
+            let imc = _mm_aesimc_si128(k);
+            _mm_storeu_si128(inv[r].as_mut_ptr().cast::<__m128i>(), imc);
+        }
+    }
+    inv[10] = round_keys[0];
+    inv
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn aesni_decrypt_cbc_blocks(
+    inv_keys: &[[u8; 16]; 11],
+    blocks: &[u8],
+    prev_ct: &mut [u8; 16],
+    out: &mut Vec<u8>,
+) {
+    use core::arch::x86_64::{
+        __m128i, _mm_aesdec_si128, _mm_aesdeclast_si128, _mm_loadu_si128, _mm_storeu_si128,
+        _mm_xor_si128,
+    };
+
+    let base = out.len();
+    out.resize(base + blocks.len(), 0);
+    let dst = &mut out[base..];
+
+    // SAFETY: Caller verified AES-NI; all pointer casts read/write valid slices of exact 16/64 bytes.
+    unsafe {
+        let rk0 = _mm_loadu_si128(inv_keys[0].as_ptr().cast::<__m128i>());
+        let rk1 = _mm_loadu_si128(inv_keys[1].as_ptr().cast::<__m128i>());
+        let rk2 = _mm_loadu_si128(inv_keys[2].as_ptr().cast::<__m128i>());
+        let rk3 = _mm_loadu_si128(inv_keys[3].as_ptr().cast::<__m128i>());
+        let rk4 = _mm_loadu_si128(inv_keys[4].as_ptr().cast::<__m128i>());
+        let rk5 = _mm_loadu_si128(inv_keys[5].as_ptr().cast::<__m128i>());
+        let rk6 = _mm_loadu_si128(inv_keys[6].as_ptr().cast::<__m128i>());
+        let rk7 = _mm_loadu_si128(inv_keys[7].as_ptr().cast::<__m128i>());
+        let rk8 = _mm_loadu_si128(inv_keys[8].as_ptr().cast::<__m128i>());
+        let rk9 = _mm_loadu_si128(inv_keys[9].as_ptr().cast::<__m128i>());
+        let rk10 = _mm_loadu_si128(inv_keys[10].as_ptr().cast::<__m128i>());
+
+        let mut iv = _mm_loadu_si128(prev_ct.as_ptr().cast::<__m128i>());
+        let mut offset = 0usize;
+
+        while offset + 64 <= blocks.len() {
+            let src_ptr = blocks.as_ptr().add(offset).cast::<__m128i>();
+            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m128i>();
+
+            let c0 = _mm_loadu_si128(src_ptr);
+            let c1 = _mm_loadu_si128(src_ptr.add(1));
+            let c2 = _mm_loadu_si128(src_ptr.add(2));
+            let c3 = _mm_loadu_si128(src_ptr.add(3));
+
+            let mut s0 = _mm_xor_si128(c0, rk0);
+            let mut s1 = _mm_xor_si128(c1, rk0);
+            let mut s2 = _mm_xor_si128(c2, rk0);
+            let mut s3 = _mm_xor_si128(c3, rk0);
+
+            for rk in [rk1, rk2, rk3, rk4, rk5, rk6, rk7, rk8, rk9] {
+                s0 = _mm_aesdec_si128(s0, rk);
+                s1 = _mm_aesdec_si128(s1, rk);
+                s2 = _mm_aesdec_si128(s2, rk);
+                s3 = _mm_aesdec_si128(s3, rk);
+            }
+
+            s0 = _mm_aesdeclast_si128(s0, rk10);
+            s1 = _mm_aesdeclast_si128(s1, rk10);
+            s2 = _mm_aesdeclast_si128(s2, rk10);
+            s3 = _mm_aesdeclast_si128(s3, rk10);
+
+            _mm_storeu_si128(dst_ptr, _mm_xor_si128(s0, iv));
+            _mm_storeu_si128(dst_ptr.add(1), _mm_xor_si128(s1, c0));
+            _mm_storeu_si128(dst_ptr.add(2), _mm_xor_si128(s2, c1));
+            _mm_storeu_si128(dst_ptr.add(3), _mm_xor_si128(s3, c2));
+
+            iv = c3;
+            offset += 64;
+        }
+
+        while offset + 16 <= blocks.len() {
+            let c = _mm_loadu_si128(blocks.as_ptr().add(offset).cast::<__m128i>());
+            let mut s = _mm_xor_si128(c, rk0);
+            for rk in [rk1, rk2, rk3, rk4, rk5, rk6, rk7, rk8, rk9] {
+                s = _mm_aesdec_si128(s, rk);
+            }
+            s = _mm_aesdeclast_si128(s, rk10);
+            _mm_storeu_si128(dst.as_mut_ptr().add(offset).cast::<__m128i>(), _mm_xor_si128(s, iv));
+            iv = c;
+            offset += 16;
+        }
+
+        _mm_storeu_si128(prev_ct.as_mut_ptr().cast::<__m128i>(), iv);
+    }
+}
+
 fn add_round_key(state: &mut [u8; 16], key: &[u8; 16]) {
     for i in 0..16 {
         state[i] ^= key[i];
@@ -175,19 +339,10 @@ pub fn decrypt_aes_128_cbc_pkcs7(
             ciphertext.len()
         )));
     }
-    let round_keys = expand_key_128(key);
+    let schedule = Aes128DecryptSchedule::new(key);
     let mut out = Vec::with_capacity(ciphertext.len());
     let mut prev = *iv;
-
-    for chunk in ciphertext.chunks_exact(16) {
-        let block: [u8; 16] = chunk.try_into().expect("16-byte chunk");
-        let mut plain = decrypt_block(&block, &round_keys);
-        for i in 0..16 {
-            plain[i] ^= prev[i];
-        }
-        out.extend_from_slice(&plain);
-        prev = block;
-    }
+    schedule.decrypt_cbc_blocks(ciphertext, &mut prev, &mut out);
 
     let pad = *out.last().unwrap_or(&0) as usize;
     if pad == 0 || pad > 16 || pad > out.len() {
@@ -204,15 +359,16 @@ pub fn decrypt_aes_128_cbc_pkcs7(
     Ok(out)
 }
 
-/// Streaming AES-128-CBC + PKCS#7 decryptor writing plaintext directly into `W`
-/// with O(1) memory overhead (~256 bytes of cipher state).
+/// Streaming AES-128-CBC + PKCS#7 decryptor writing batched plaintext chunks into `W`
+/// using hardware AES-NI (when available on x86_64) with O(chunk) scratch memory.
 pub struct Aes128CbcDecryptWriter<W: std::io::Write> {
     writer: W,
-    round_keys: [[u8; 16]; 11],
+    schedule: Aes128DecryptSchedule,
     prev_ct: [u8; 16],
     rem: [u8; 16],
     rem_len: usize,
     pending_plain: Option<[u8; 16]>,
+    scratch_plain: Vec<u8>,
     total_in: u64,
 }
 
@@ -220,24 +376,34 @@ impl<W: std::io::Write> Aes128CbcDecryptWriter<W> {
     pub fn new(writer: W, key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
             writer,
-            round_keys: expand_key_128(key),
+            schedule: Aes128DecryptSchedule::new(key),
             prev_ct: *iv,
             rem: [0u8; 16],
             rem_len: 0,
             pending_plain: None,
+            scratch_plain: Vec::with_capacity(64 * 1024),
             total_in: 0,
         }
     }
 
-    #[inline]
-    fn decrypt_and_emit_block(&mut self, block: [u8; 16]) -> Result<(), CoreError> {
-        let mut plain = decrypt_block(&block, &self.round_keys);
-        for i in 0..16 {
-            plain[i] ^= self.prev_ct[i];
+    fn decrypt_aligned_blocks(&mut self, aligned: &[u8]) -> Result<(), CoreError> {
+        if aligned.is_empty() {
+            return Ok(());
         }
-        self.prev_ct = block;
-        if let Some(prev_plain) = self.pending_plain.replace(plain) {
-            self.writer.write_all(&prev_plain)?;
+        debug_assert!(aligned.len().is_multiple_of(16));
+        self.scratch_plain.clear();
+        if let Some(prev) = self.pending_plain.take() {
+            self.scratch_plain.extend_from_slice(&prev);
+        }
+        self.schedule
+            .decrypt_cbc_blocks(aligned, &mut self.prev_ct, &mut self.scratch_plain);
+        let tail_start = self.scratch_plain.len() - 16;
+        let last: [u8; 16] = self.scratch_plain[tail_start..]
+            .try_into()
+            .expect("16-byte tail block");
+        self.pending_plain = Some(last);
+        if tail_start > 0 {
+            self.writer.write_all(&self.scratch_plain[..tail_start])?;
         }
         Ok(())
     }
@@ -257,16 +423,15 @@ impl<W: std::io::Write> Aes128CbcDecryptWriter<W> {
             if self.rem_len == 16 {
                 let block = self.rem;
                 self.rem_len = 0;
-                self.decrypt_and_emit_block(block)?;
+                self.decrypt_aligned_blocks(&block)?;
             }
         }
 
-        let mut chunks = input.chunks_exact(16);
-        for chunk in &mut chunks {
-            let block: [u8; 16] = chunk.try_into().expect("16-byte chunk");
-            self.decrypt_and_emit_block(block)?;
+        let aligned_len = input.len() & !15;
+        if aligned_len > 0 {
+            self.decrypt_aligned_blocks(&input[..aligned_len])?;
         }
-        let leftover = chunks.remainder();
+        let leftover = &input[aligned_len..];
         if !leftover.is_empty() {
             self.rem[..leftover.len()].copy_from_slice(leftover);
             self.rem_len = leftover.len();
@@ -359,5 +524,49 @@ mod tests {
             assert_eq!(got, expected, "mismatch for chunk_sz={chunk_sz}");
         }
         let _ = &mut c2;
+    }
+
+    #[test]
+    fn aesni_matches_software_path_across_multi_block_and_unaligned_chunks() {
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let iv: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let round_keys = expand_key_128(&key);
+
+        // Construct a 2 MiB ciphertext (131_072 blocks) whose final block decrypts cleanly to 0x10 padding.
+        let total_blocks = 131_072usize;
+        let mut ct = vec![0u8; total_blocks * 16];
+        for (idx, byte) in ct[..(total_blocks - 1) * 16].iter_mut().enumerate() {
+            *byte = ((idx.wrapping_mul(31) ^ (idx >> 5)) & 0xFF) as u8;
+        }
+        let last_ct = [0x5Au8; 16];
+        let raw_last = decrypt_block(&last_ct, &round_keys);
+        let prev_idx = (total_blocks - 2) * 16;
+        for i in 0..16 {
+            ct[prev_idx + i] = raw_last[i] ^ 0x10;
+        }
+        ct[(total_blocks - 1) * 16..].copy_from_slice(&last_ct);
+
+        let mut sw_prev = iv;
+        let mut sw_plain = Vec::with_capacity(ct.len());
+        software_decrypt_cbc_blocks(&round_keys, &ct, &mut sw_prev, &mut sw_plain);
+        sw_plain.truncate(sw_plain.len() - 16);
+
+        let in_mem = decrypt_aes_128_cbc_pkcs7(&ct, &key, &iv).expect("in-memory decrypt");
+        assert_eq!(in_mem, sw_plain);
+
+        for chunk_sz in [1usize, 7, 15, 16, 17, 64, 1024, 65537] {
+            let mut dec = Aes128CbcDecryptWriter::new(Vec::with_capacity(sw_plain.len()), &key, &iv);
+            for ch in ct.chunks(chunk_sz) {
+                dec.write_ciphertext(ch).expect("write chunk");
+            }
+            let got = dec.finish().expect("finish");
+            assert_eq!(got, sw_plain, "stream mismatch at chunk_sz={chunk_sz}");
+        }
     }
 }

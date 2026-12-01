@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -10,10 +10,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use url::Url;
 use uuid::Uuid;
 use zing_ipc::{FtpMode, ProbeResult, ProxyConfig, ProxyKind, redact_url_userinfo, sanitize_error_text};
 
+use crate::engine::segment::{ActiveSegment, SegmentPool};
 use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
@@ -29,6 +31,14 @@ use crate::storage::vault::CredentialVault;
 const FTP_BUF_BYTES: usize = 64 * 1024;
 const DEFAULT_FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn configure_ftp_tcp_socket(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
 
 /// Controls whether `ftps://` uses Implicit TLS (TLS immediately on connect) or Explicit TLS
 /// (`AUTH TLS` upgrade after 220 greeting).
@@ -210,7 +220,7 @@ async fn connect_tcp_maybe_via_socks5(
             TcpStream::connect((target_host, target_port)),
         )
         .await?;
-        let _ = tcp.set_nodelay(true);
+        configure_ftp_tcp_socket(&tcp);
         return Ok(tcp);
     };
 
@@ -221,7 +231,7 @@ async fn connect_tcp_maybe_via_socks5(
         TcpStream::connect((proxy_cfg.host.as_str(), proxy_cfg.port)),
     )
     .await?;
-    let _ = stream.set_nodelay(true);
+    configure_ftp_tcp_socket(&stream);
 
     let creds = lookup_proxy_credentials(Some(proxy_cfg), "ftp", None, vault);
     let greeting: &[u8] = if creds.is_some() {
@@ -376,7 +386,7 @@ async fn connect_tcp_maybe_via_socks5(
     Ok(stream)
 }
 
-struct FtpSession {
+pub struct FtpSession {
     reader: BufReader<MaybeTlsStream>,
     peer_ip: IpAddr,
     local_ip: IpAddr,
@@ -768,7 +778,7 @@ impl FtpSession {
                         drop(stream);
                         continue;
                     }
-                    let _ = stream.set_nodelay(true);
+                    configure_ftp_tcp_socket(&stream);
                     break stream;
                 }
             }
@@ -828,7 +838,7 @@ impl FtpSession {
         Ok(parse_mlsd_file_size(&listing, target_name))
     }
 
-    async fn quit(mut self) {
+    pub async fn quit(mut self) {
         let quit_cancel = CancellationToken::new();
         self.io_timeout = QUIT_TIMEOUT;
         let _ = self.cmd("QUIT", &quit_cancel).await;
@@ -896,6 +906,22 @@ pub async fn probe_ftp(
     probe_ftp_with_options(url, mode, vault, &opts, &cancel).await
 }
 
+/// Probes an `ftp://` or `ftps://` URL and returns both `ProbeResult` and the authenticated,
+/// keepalive-configured control session so the transfer can reuse it immediately.
+pub async fn probe_ftp_with_session(
+    url: &Url,
+    mode: FtpMode,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    cancel: &CancellationToken,
+) -> Result<(ProbeResult, Option<FtpSession>), CoreError> {
+    let opts = FtpOptions {
+        proxy: proxy.cloned(),
+        ..Default::default()
+    };
+    probe_ftp_with_session_options(url, mode, vault, &opts, cancel).await
+}
+
 /// Full-options FTP/FTPS probe supporting custom timeouts, explicit/implicit FTPS mode,
 /// proxy validation/tunneling, extra CA roots, and cancellation.
 pub async fn probe_ftp_with_options(
@@ -905,6 +931,21 @@ pub async fn probe_ftp_with_options(
     opts: &FtpOptions,
     cancel: &CancellationToken,
 ) -> Result<ProbeResult, CoreError> {
+    let (probe, session) =
+        probe_ftp_with_session_options(url, mode, vault, opts, cancel).await?;
+    if let Some(sess) = session {
+        sess.quit().await;
+    }
+    Ok(probe)
+}
+
+async fn probe_ftp_with_session_options(
+    url: &Url,
+    mode: FtpMode,
+    vault: Option<&CredentialVault>,
+    opts: &FtpOptions,
+    cancel: &CancellationToken,
+) -> Result<(ProbeResult, Option<FtpSession>), CoreError> {
     let remote_path = decode_and_validate_ftp_path(url)?;
     let mut session = FtpSession::connect(url, vault, opts, cancel).await?;
 
@@ -928,23 +969,24 @@ pub async fn probe_ftp_with_options(
     // Probe REST capability cleanly via `REST 0`.
     let resumable = matches!(session.cmd("REST 0", cancel).await, Ok((350, _)));
 
-    session.quit().await;
-
     let filename = resolve_filename(None, url);
     let category = infer_category(&filename, None);
 
-    Ok(ProbeResult {
-        final_url: redact_url_userinfo(url.as_str()),
-        filename,
-        total_bytes,
-        resumable,
-        etag: None,
-        last_modified,
-        content_type: None,
-        category,
-        disk_free_bytes: None,
-        duplicate_of_id: None,
-    })
+    Ok((
+        ProbeResult {
+            final_url: redact_url_userinfo(url.as_str()),
+            filename,
+            total_bytes,
+            resumable,
+            etag: None,
+            last_modified,
+            content_type: None,
+            category,
+            disk_free_bytes: None,
+            duplicate_of_id: None,
+        },
+        Some(session),
+    ))
 }
 
 /// Optional periodic SQLite checkpoint hook for FTP/FTPS transfers.
@@ -971,11 +1013,43 @@ pub async fn download_ftp(
     cancel: &CancellationToken,
     checkpoint: Option<FtpCheckpoint<'_>>,
 ) -> Result<u64, CoreError> {
+    download_ftp_with_session(
+        url,
+        mode,
+        resume_offset,
+        proxy,
+        vault,
+        file,
+        limiter,
+        telemetry,
+        cancel,
+        checkpoint,
+        None,
+    )
+    .await
+}
+
+/// Single-stream FTP/FTPS download optionally reusing an already-authenticated `FtpSession`
+/// from the probe phase, with out-of-band background SQLite checkpointing.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ftp_with_session(
+    url: &Url,
+    mode: FtpMode,
+    resume_offset: u64,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    file: Arc<std::fs::File>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    checkpoint: Option<FtpCheckpoint<'_>>,
+    initial_session: Option<FtpSession>,
+) -> Result<u64, CoreError> {
     let opts = FtpOptions {
         proxy: proxy.cloned(),
         ..Default::default()
     };
-    download_ftp_with_options(
+    download_ftp_with_options_and_session(
         url,
         mode,
         resume_offset,
@@ -986,6 +1060,7 @@ pub async fn download_ftp(
         cancel,
         &opts,
         checkpoint,
+        initial_session,
     )
     .await
 }
@@ -1005,6 +1080,36 @@ pub async fn download_ftp_with_options(
     opts: &FtpOptions,
     checkpoint: Option<FtpCheckpoint<'_>>,
 ) -> Result<u64, CoreError> {
+    download_ftp_with_options_and_session(
+        url,
+        mode,
+        resume_offset,
+        vault,
+        file,
+        limiter,
+        telemetry,
+        cancel,
+        opts,
+        checkpoint,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_ftp_with_options_and_session(
+    url: &Url,
+    mode: FtpMode,
+    resume_offset: u64,
+    vault: Option<&CredentialVault>,
+    file: Arc<std::fs::File>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    opts: &FtpOptions,
+    checkpoint: Option<FtpCheckpoint<'_>>,
+    initial_session: Option<FtpSession>,
+) -> Result<u64, CoreError> {
     struct ActiveConnGuard<'a>(&'a ActiveTelemetry);
     impl Drop for ActiveConnGuard<'_> {
         fn drop(&mut self) {
@@ -1013,7 +1118,10 @@ pub async fn download_ftp_with_options(
     }
 
     let remote_path = decode_and_validate_ftp_path(url)?;
-    let mut session = FtpSession::connect(url, vault, opts, cancel).await?;
+    let mut session = match initial_session {
+        Some(s) => s,
+        None => FtpSession::connect(url, vault, opts, cancel).await?,
+    };
 
     let mut offset = resume_offset;
 
@@ -1050,8 +1158,35 @@ pub async fn download_ftp_with_options(
     const FTP_WRITE_SLAB_BYTES: usize = 256 * 1024;
     let mut read_buf = vec![0u8; FTP_BUF_BYTES];
     let mut write_slab = Vec::with_capacity(FTP_WRITE_SLAB_BYTES);
-    let mut last_checkpoint = Instant::now();
-    let mut last_checkpointed_offset = offset;
+
+    // Run periodic SQLite checkpointing in the background so DB roundtrips never stall socket reads.
+    let ckpt_cancel = CancellationToken::new();
+    let ckpt_handle = checkpoint.as_ref().map(|cp| {
+        let db = cp.db.clone();
+        let download_id = cp.download_id;
+        let interval_dur = cp.interval.max(Duration::from_millis(200));
+        let tel_c = telemetry.clone();
+        let tok = ckpt_cancel.clone();
+        tokio::spawn(async move {
+            let mut last_saved = u64::MAX;
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let cur = tel_c.downloaded_bytes.load(Ordering::Relaxed);
+                        if cur != last_saved {
+                            let _ = db.update_downloaded_bytes_async(download_id, cur).await;
+                            last_saved = cur;
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     let flush_ftp_slab = async |slab: &mut Vec<u8>, off: &mut u64| -> Result<(), CoreError> {
         if slab.is_empty() {
@@ -1115,18 +1250,6 @@ pub async fn download_ftp_with_options(
                 telemetry
                     .downloaded_bytes
                     .store(offset + write_slab.len() as u64, Ordering::Relaxed);
-
-                if let Some(ref cp) = checkpoint
-                    && last_checkpoint.elapsed() >= cp.interval
-                    && (offset + write_slab.len() as u64) > last_checkpointed_offset
-                {
-                    if let Err(err) = flush_ftp_slab(&mut write_slab, &mut offset).await {
-                        break Err(err);
-                    }
-                    let _ = cp.db.update_downloaded_bytes_async(cp.download_id, offset).await;
-                    last_checkpointed_offset = offset;
-                    last_checkpoint = Instant::now();
-                }
             }
             Err(err) => {
                 let _ = flush_ftp_slab(&mut write_slab, &mut offset).await;
@@ -1135,11 +1258,16 @@ pub async fn download_ftp_with_options(
         }
     };
 
+    ckpt_cancel.cancel();
+    if let Some(h) = ckpt_handle {
+        let _ = h.await;
+    }
+
     drop(data_stream);
     drop(_conn_guard);
 
     if let Some(ref cp) = checkpoint
-        && offset > last_checkpointed_offset
+        && offset > resume_offset
     {
         let f_clone = file.clone();
         if tokio::task::spawn_blocking(move || f_clone.sync_data())
@@ -1164,6 +1292,457 @@ pub async fn download_ftp_with_options(
 
     transfer_res?;
     Ok(offset)
+}
+
+fn is_ftp_conn_limit_err(err: &CoreError) -> bool {
+    match err {
+        CoreError::Ftp(msg) => {
+            msg.contains("(421)") || msg.contains("(530)") || msg.contains("greeting 421")
+        }
+        CoreError::Network(_) | CoreError::Io(_) => true,
+        _ => false,
+    }
+}
+
+/// Parallel multi-connection FTP/FTPS transfer using `REST` + `RETR` across up to 4 workers
+/// backed by `SegmentPool`, reusing `initial_session` for worker 0 and gracefully stepping down
+/// secondary workers if the server rejects extra concurrent logins (`421`/`530`).
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ftp_segmented(
+    url: &Url,
+    mode: FtpMode,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    file: Arc<std::fs::File>,
+    pool: Arc<SegmentPool>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    cancel: &CancellationToken,
+    checkpoint: Option<FtpCheckpoint<'_>>,
+    max_conns: u32,
+    initial_session: Option<FtpSession>,
+) -> Result<(), CoreError> {
+    if pool.all_complete() {
+        if let Some(sess) = initial_session {
+            sess.quit().await;
+        }
+        return Ok(());
+    }
+
+    let remote_path = decode_and_validate_ftp_path(url)?;
+    let opts = FtpOptions {
+        proxy: proxy.cloned(),
+        ..Default::default()
+    };
+
+    let worker_cap = max_conns.clamp(1, 4) as usize;
+    let internal_cancel = cancel.child_token();
+    let tracker = TaskTracker::new();
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<CoreError>(8);
+    let active_net_conns = Arc::new(AtomicU32::new(0));
+    let live_workers = Arc::new(AtomicU32::new(0));
+
+    let ckpt_cancel = internal_cancel.child_token();
+    let ckpt_handle = checkpoint.as_ref().map(|cp| {
+        let db = cp.db.clone();
+        let download_id = cp.download_id;
+        let interval_dur = cp.interval.max(Duration::from_millis(200));
+        let pool_c = pool.clone();
+        let tok = ckpt_cancel.clone();
+        tokio::spawn(async move {
+            let mut last_bytes = pool_c.total_downloaded_bytes();
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let dl = pool_c.total_downloaded_bytes();
+                        if dl != last_bytes {
+                            let spans = pool_c.snapshot_spans();
+                            let snap: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                            let _ = db.checkpoint_segments_async(download_id, snap, spans).await;
+                            last_bytes = snap;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let mut worker_session_slots: Vec<Option<FtpSession>> = Vec::with_capacity(worker_cap);
+    worker_session_slots.push(initial_session);
+    for _ in 1..worker_cap {
+        worker_session_slots.push(None);
+    }
+
+    for (worker_idx, mut sess_slot) in worker_session_slots.into_iter().enumerate() {
+        let Some(first_seg) = pool.pop_unclaimed_segment() else {
+            if let Some(s) = sess_slot.take() {
+                s.quit().await;
+            }
+            continue;
+        };
+
+        live_workers.fetch_add(1, Ordering::AcqRel);
+        let url_c = url.clone();
+        let remote_path_c = remote_path.clone();
+        let vault_c = vault.cloned();
+        let opts_c = opts.clone();
+        let file_c = file.clone();
+        let pool_c = pool.clone();
+        let limiter_c = limiter.clone();
+        let telemetry_c = telemetry.clone();
+        let active_cnt = active_net_conns.clone();
+        let live_cnt = live_workers.clone();
+        let w_cancel = internal_cancel.clone();
+        let err_tx_w = err_tx.clone();
+
+        tracker.spawn(async move {
+            struct LiveWorkerGuard {
+                live_cnt: Arc<AtomicU32>,
+                decremented: bool,
+            }
+            impl Drop for LiveWorkerGuard {
+                fn drop(&mut self) {
+                    if !self.decremented {
+                        self.live_cnt.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+
+            let mut lw_guard = LiveWorkerGuard {
+                live_cnt: live_cnt.clone(),
+                decremented: false,
+            };
+            let mut current_seg = Some(first_seg);
+            let mut slab = Vec::with_capacity(256 * 1024);
+
+            loop {
+                let seg = match current_seg.take() {
+                    Some(s) => s,
+                    None => match pool_c.acquire_next_segment() {
+                        Some(s) => s,
+                        None => break,
+                    },
+                };
+
+                let res = run_ftp_segment_worker(
+                    worker_idx,
+                    &mut sess_slot,
+                    &url_c,
+                    &remote_path_c,
+                    mode,
+                    vault_c.as_ref(),
+                    &opts_c,
+                    &file_c,
+                    &pool_c,
+                    &seg,
+                    &mut slab,
+                    &limiter_c,
+                    &telemetry_c,
+                    &active_cnt,
+                    &live_cnt,
+                    &w_cancel,
+                )
+                .await;
+
+                match res {
+                    Ok(FtpWorkerStep::Continue) => {
+                        if w_cancel.is_cancelled() {
+                            break;
+                        }
+                    }
+                    Ok(FtpWorkerStep::SteppedDown) => {
+                        lw_guard.decremented = true;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = err_tx_w.send(err).await;
+                        w_cancel.cancel();
+                        break;
+                    }
+                }
+            }
+
+            if let Some(s) = sess_slot.take() {
+                s.quit().await;
+            }
+        });
+    }
+
+    drop(err_tx);
+    tracker.close();
+    tracker.wait().await;
+
+    ckpt_cancel.cancel();
+    if let Some(h) = ckpt_handle {
+        let _ = h.await;
+    }
+    telemetry.active_connections.store(0, Ordering::Relaxed);
+
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if let Ok(err) = err_rx.try_recv() {
+        return Err(err);
+    }
+    if !pool.all_complete() {
+        return Err(CoreError::Network(
+            "FTP workers exited before all byte ranges completed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+enum FtpWorkerStep {
+    Continue,
+    SteppedDown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ftp_segment_worker(
+    worker_idx: usize,
+    sess_slot: &mut Option<FtpSession>,
+    url: &Url,
+    remote_path: &str,
+    mode: FtpMode,
+    vault: Option<&CredentialVault>,
+    opts: &FtpOptions,
+    file: &Arc<std::fs::File>,
+    pool: &SegmentPool,
+    seg: &Arc<ActiveSegment>,
+    slab: &mut Vec<u8>,
+    limiter: &HierarchicalLimiter,
+    telemetry: &Arc<ActiveTelemetry>,
+    active_cnt: &Arc<AtomicU32>,
+    live_cnt: &Arc<AtomicU32>,
+    cancel: &CancellationToken,
+) -> Result<FtpWorkerStep, CoreError> {
+    struct SegGuard<'a> {
+        seg: &'a ActiveSegment,
+        telemetry: &'a ActiveTelemetry,
+        active_cnt: &'a AtomicU32,
+        counted: bool,
+    }
+    impl Drop for SegGuard<'_> {
+        fn drop(&mut self) {
+            self.seg.set_active(false);
+            if self.counted {
+                let prev = self.active_cnt.fetch_sub(1, Ordering::AcqRel);
+                self.telemetry
+                    .active_connections
+                    .store(prev.saturating_sub(1), Ordering::Relaxed);
+            }
+        }
+    }
+
+    let claim_step_down = |live_cnt: &AtomicU32| -> bool {
+        live_cnt
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur > 1 { Some(cur - 1) } else { None }
+            })
+            .is_ok()
+    };
+
+    const FTP_WRITE_SLAB_BYTES: usize = 256 * 1024;
+    seg.set_active(true);
+    let mut guard = SegGuard {
+        seg,
+        telemetry,
+        active_cnt,
+        counted: false,
+    };
+
+    let Some((req_start, req_end)) = seg.next_request_range() else {
+        return Ok(FtpWorkerStep::Continue);
+    };
+
+    let mut session = match sess_slot.take() {
+        Some(s) => s,
+        None => match FtpSession::connect(url, vault, opts, cancel).await {
+            Ok(s) => s,
+            Err(err)
+                if worker_idx > 0
+                    && is_ftp_conn_limit_err(&err)
+                    && claim_step_down(live_cnt) =>
+            {
+                pool.requeue_segment(seg.clone());
+                return Ok(FtpWorkerStep::SteppedDown);
+            }
+            Err(err) => return Err(err),
+        },
+    };
+
+    let opener = match session.open_data_channel(mode, vault, cancel).await {
+        Ok(o) => o,
+        Err(err)
+            if worker_idx > 0
+                && is_ftp_conn_limit_err(&err)
+                && claim_step_down(live_cnt) =>
+        {
+            pool.requeue_segment(seg.clone());
+            return Ok(FtpWorkerStep::SteppedDown);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if req_start > 0 {
+        let (r_code, r_msg) = session.cmd(&format!("REST {req_start}"), cancel).await?;
+        if r_code != 350 {
+            return Err(CoreError::Ftp(format!(
+                "FTP server rejected REST {req_start} ({r_code}): {r_msg}"
+            )));
+        }
+    }
+
+    let (retr_code, retr_msg) = session.cmd(&format!("RETR {remote_path}"), cancel).await?;
+    if retr_code != 150 && retr_code != 125 {
+        if worker_idx > 0
+            && (retr_code == 421 || retr_code == 530)
+            && claim_step_down(live_cnt)
+        {
+            pool.requeue_segment(seg.clone());
+            return Ok(FtpWorkerStep::SteppedDown);
+        }
+        if retr_code == 550 {
+            return Err(CoreError::HttpStatus {
+                status: 404,
+                message: format!("FTP file not found ({retr_code}): {retr_msg}"),
+            });
+        }
+        return Err(CoreError::Ftp(format!(
+            "FTP RETR failed ({retr_code}): {retr_msg}"
+        )));
+    }
+
+    let mut data_stream = session.finalize_data_stream(opener, vault, cancel).await?;
+    let cur_active = active_cnt.fetch_add(1, Ordering::AcqRel) + 1;
+    telemetry.active_connections.store(cur_active, Ordering::Relaxed);
+    guard.counted = true;
+
+    let mut read_buf = vec![0u8; FTP_BUF_BYTES];
+    slab.clear();
+    let mut reached_eof = false;
+    let mut last_tick = Instant::now();
+    let mut bytes_since = 0u64;
+
+    let flush_slab = async |slab: &mut Vec<u8>| -> Result<(), CoreError> {
+        if slab.is_empty() {
+            return Ok(());
+        }
+        let Some((offset, allowed)) = seg.reserve_write(slab.len()) else {
+            slab.clear();
+            return Ok(());
+        };
+        let buf = std::mem::take(slab);
+        let f_clone = file.clone();
+        let (write_res, mut returned) = tokio::task::spawn_blocking(move || {
+            let r = write_all_at(&f_clone, offset, &buf[..allowed]);
+            (r, buf)
+        })
+        .await
+        .map_err(|e| {
+            seg.rollback_reserved();
+            CoreError::Internal(e.to_string())
+        })?;
+        returned.clear();
+        *slab = returned;
+        if let Err(e) = write_res {
+            seg.rollback_reserved();
+            return Err(CoreError::Io(e));
+        }
+        seg.commit_write(allowed);
+        telemetry
+            .downloaded_bytes
+            .store(pool.total_downloaded_bytes(), Ordering::Relaxed);
+        Ok(())
+    };
+
+    let transfer_res: Result<(), CoreError> = loop {
+        let remaining_allowed = seg
+            .current_end()
+            .saturating_sub(seg.current_committed() + slab.len() as u64);
+        if remaining_allowed == 0 {
+            break Ok(());
+        }
+        let max_read = (remaining_allowed as usize).min(read_buf.len());
+        let read_res = run_cancellable_io(
+            cancel,
+            opts.io_timeout,
+            "FTP data stream read failed",
+            data_stream.read(&mut read_buf[..max_read]),
+        )
+        .await;
+
+        match read_res {
+            Ok(0) => {
+                reached_eof = true;
+                break flush_slab(slab).await;
+            }
+            Ok(n) => {
+                if let Err(err) = limiter.acquire(n, cancel).await {
+                    break Err(err);
+                }
+                bytes_since += n as u64;
+                let elapsed = last_tick.elapsed().as_secs_f64();
+                if elapsed >= 0.05 {
+                    seg.update_speed_sample((bytes_since as f64 / elapsed) as u64);
+                    bytes_since = 0;
+                    last_tick = Instant::now();
+                }
+
+                let mut slice = &read_buf[..n];
+                let mut flush_err = None;
+                while !slice.is_empty() {
+                    let room = FTP_WRITE_SLAB_BYTES.saturating_sub(slab.len());
+                    let take = slice.len().min(room);
+                    slab.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    if slab.len() >= FTP_WRITE_SLAB_BYTES
+                        && let Err(err) = flush_slab(slab).await
+                    {
+                        flush_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some(err) = flush_err {
+                    break Err(err);
+                }
+                let post_remaining = seg
+                    .current_end()
+                    .saturating_sub(seg.current_committed() + slab.len() as u64);
+                if post_remaining == 0 {
+                    break flush_slab(slab).await;
+                }
+                if seg.current_end() < req_end && seg.is_complete() {
+                    break Ok(());
+                }
+            }
+            Err(err) => {
+                let _ = flush_slab(slab).await;
+                break Err(err);
+            }
+        }
+    };
+
+    drop(data_stream);
+    if transfer_res.is_ok() && reached_eof {
+        // Only await 226/250 control completion when natural EOF occurred; early-stopped subranges
+        // drop control+data cleanly without stalling 30s waiting for server EOF.
+        let (done_code, done_msg) = session.read_reply(cancel).await?;
+        if done_code != 226 && done_code != 250 {
+            return Err(CoreError::Ftp(format!(
+                "FTP transfer completion error ({done_code}): {done_msg}"
+            )));
+        }
+        *sess_slot = Some(session);
+    }
+
+    transfer_res?;
+    Ok(FtpWorkerStep::Continue)
 }
 
 fn parse_epsv_port(reply: &str) -> Option<u16> {

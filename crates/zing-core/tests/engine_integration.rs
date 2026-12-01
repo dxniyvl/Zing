@@ -528,3 +528,123 @@ async fn coalesced_progress_telemetry_respects_30hz_cap_and_reports_segments() {
 
     engine.shutdown_graceful().await;
 }
+
+#[tokio::test]
+async fn rate_limited_429_server_steps_down_concurrency_and_completes_sha256() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let size: u64 = 4 * 1024 * 1024;
+    let seed = 0x4290_4290_CAFE_BABEu64;
+    let expected_hash = expected_sha256(seed, size);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let active_ranges = Arc::new(AtomicUsize::new(0));
+    let saw_429 = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let active_c = active_ranges.clone();
+    let saw_429_c = saw_429.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let active = active_c.clone();
+                    let saw_429 = saw_429_c.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.split();
+                        let mut reader = BufReader::new(r);
+                        loop {
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let method = req_line.split_whitespace().next().unwrap_or("");
+                            let mut range_hdr: Option<String> = None;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("range")
+                                {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                            if method.eq_ignore_ascii_case("HEAD") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\nETag: \"rl429\"\r\nConnection: keep-alive\r\n\r\n"
+                                );
+                                if w.write_all(hdr.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(rh) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes="))
+                                && let Some((a, b)) = rh.split_once('-')
+                                && let (Ok(start), Ok(end_incl)) = (a.parse::<u64>(), b.parse::<u64>())
+                            {
+                                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                                if cur > 2 {
+                                    active.fetch_sub(1, Ordering::AcqRel);
+                                    saw_429.fetch_add(1, Ordering::Relaxed);
+                                    let _ = w.write_all(
+                                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    ).await;
+                                    break;
+                                }
+                                let body_len = end_incl - start + 1;
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{size}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nETag: \"rl429\"\r\nConnection: keep-alive\r\n\r\n"
+                                );
+                                if w.write_all(hdr.as_bytes()).await.is_err() {
+                                    active.fetch_sub(1, Ordering::AcqRel);
+                                    break;
+                                }
+                                let mut pos = start;
+                                let mut buf = vec![0u8; 64 * 1024];
+                                while pos <= end_incl {
+                                    let n = ((end_incl - pos + 1) as usize).min(buf.len());
+                                    common::fill_deterministic(seed, pos, &mut buf[..n]);
+                                    if w.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                    pos += n as u64;
+                                    tokio::time::sleep(Duration::from_millis(8)).await;
+                                }
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            break;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("temp dir");
+    let engine = make_engine(&tmp);
+    let mut params = AddDownloadParams::new(format!("http://{addr}/limited.bin"));
+    params.max_connections = Some(8);
+
+    let added = engine.add_download(params).expect("add");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(20))
+        .await
+        .expect("wait terminal");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert!(saw_429.load(Ordering::Relaxed) >= 1, "expected 429 step-down trigger");
+    let final_path = Path::new(&done.save_dir).join(&done.filename);
+    assert_eq!(compute_sha256_file(&final_path).expect("sha256"), expected_hash);
+
+    let _ = stop_tx.send(());
+    engine.shutdown_graceful().await;
+}

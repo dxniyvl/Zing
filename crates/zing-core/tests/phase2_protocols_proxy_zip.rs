@@ -900,7 +900,7 @@ async fn http_proxy_and_socks5_proxy_forwarding_verified() {
     let tmp = TempDir::new().expect("tmp");
     let engine = make_engine(&tmp);
 
-    let size: u64 = 1_500_000;
+    let size: u64 = 4 * 1024 * 1024;
     let expected_hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, size);
 
     // 1. Download via authenticated HTTP proxy
@@ -1084,6 +1084,32 @@ async fn ftp_passive_rest_resume_and_active_mlsd_fallback() {
     assert_eq!(
         compute_sha256_file(&Path::new(&done2.save_dir).join(&done2.filename)).expect("sha"),
         expected_hash
+    );
+
+    // 3. Parallel 4-connection REST segmented FTP on >= 2 MiB file triggers parallel REST > 0 and exact SHA-256!
+    let par_size: u64 = 3 * 1024 * 1024;
+    let par_seed: u64 = 0xF790_9999_8888_7777;
+    let par_hash = expected_sha256(par_seed, par_size);
+    let ftp_par = MockFtpServer::start(par_size, par_seed, false, None).await;
+    let mut p3 = AddDownloadParams::new(format!("ftp://{}/pub/parallel.bin", ftp_par.addr));
+    p3.filename_override = Some("ftp_parallel.bin".to_string());
+    p3.ftp_mode = FtpMode::Passive;
+    p3.max_connections = Some(4);
+
+    let d3 = engine.add_download(p3).expect("add ftp parallel");
+    let done3 = engine
+        .wait_for_terminal(d3.id, Duration::from_secs(15))
+        .await
+        .expect("wait ftp3");
+    assert_eq!(done3.state, DownloadState::Completed);
+    assert_eq!(done3.total_bytes, Some(par_size));
+    assert!(
+        ftp_par.rest_nonzero_used.load(Ordering::Relaxed),
+        "expected parallel FTP workers to issue nonzero REST offsets"
+    );
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done3.save_dir).join(&done3.filename)).expect("sha"),
+        par_hash
     );
 
     engine.shutdown_graceful().await;

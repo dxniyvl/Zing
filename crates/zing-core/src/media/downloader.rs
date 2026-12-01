@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -90,6 +90,12 @@ pub fn scoped_headers_for_url(
         .collect()
 }
 
+const MEDIA_SSRF_CACHE_TTL: Duration = Duration::from_secs(30);
+const MEDIA_SSRF_CACHE_MAX_HOSTS: usize = 512;
+
+static MEDIA_SSRF_HOST_CACHE: LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Blocks SSRF from public HLS/DASH manifests into loopback, private, link-local, metadata, or
 /// CGNAT endpoints (including DNS-resolved targets), while still allowing local loopback manifests.
 async fn validate_media_target_ssrf(
@@ -110,6 +116,15 @@ async fn validate_media_target_ssrf(
             "SSRF guard blocked private/loopback media target host '{host}'"
         )));
     }
+    let host_key = host.to_ascii_lowercase();
+    if let Ok(mut cache) = MEDIA_SSRF_HOST_CACHE.lock()
+        && let Some(&verified_at) = cache.get(&host_key)
+    {
+        if verified_at.elapsed() < MEDIA_SSRF_CACHE_TTL {
+            return Ok(());
+        }
+        cache.remove(&host_key);
+    }
     if host.parse::<std::net::IpAddr>().is_err()
         && let Ok(addrs) = tokio::net::lookup_host((host, 0)).await
     {
@@ -119,6 +134,20 @@ async fn validate_media_target_ssrf(
                     "SSRF guard blocked media target '{host}' resolving to private/loopback IP"
                 )));
             }
+        }
+        if let Ok(mut cache) = MEDIA_SSRF_HOST_CACHE.lock() {
+            let now = Instant::now();
+            cache.retain(|_, ts| now.duration_since(*ts) < MEDIA_SSRF_CACHE_TTL);
+            if cache.len() >= MEDIA_SSRF_CACHE_MAX_HOSTS && !cache.contains_key(&host_key) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(host_key, now);
         }
     }
     Ok(())
@@ -294,6 +323,21 @@ pub async fn fetch_text_with_limit_cancellable(
     Ok((final_url, text))
 }
 
+const TELEMETRY_BATCH_BYTES: u64 = 64 * 1024;
+const HLS_WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// Computes exponential backoff with +/-20% jitter so concurrent segment retries do not stampede.
+fn jittered_retry_delay_ms(retry_base_ms: u64, attempt: u32) -> u64 {
+    let base = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mix = nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9));
+    let factor = 800 + (mix % 401);
+    (base.saturating_mul(factor) / 1000).max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_bytes_with_retry(
     client: &Client,
@@ -403,7 +447,7 @@ async fn fetch_bytes_with_retry(
             Ok(data) => return Ok(data),
             Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
                 attempt += 1;
-                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                let delay = jittered_retry_delay_ms(retry_base_ms, attempt);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -501,8 +545,9 @@ async fn fetch_to_file_with_retry(
                 )));
             }
             let file = tokio::fs::File::create(to_windows_extended_path(dest_path)).await?;
-            let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+            let mut writer = tokio::io::BufWriter::with_capacity(HLS_WRITE_BUF_BYTES, file);
             let mut written = 0u64;
+            let mut pending_telemetry = 0u64;
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = tokio::select! {
                 biased;
@@ -518,8 +563,15 @@ async fn fetch_to_file_with_retry(
                     )));
                 }
                 limiter.acquire(chunk.len(), cancel).await?;
-                on_bytes(chunk.len() as u64);
+                pending_telemetry = pending_telemetry.saturating_add(chunk.len() as u64);
+                if pending_telemetry >= TELEMETRY_BATCH_BYTES {
+                    on_bytes(pending_telemetry);
+                    pending_telemetry = 0;
+                }
                 writer.write_all(&chunk).await?;
+            }
+            if pending_telemetry > 0 {
+                on_bytes(pending_telemetry);
             }
             writer.flush().await?;
             Ok(())
@@ -531,7 +583,7 @@ async fn fetch_to_file_with_retry(
             Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
                 let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
                 attempt += 1;
-                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                let delay = jittered_retry_delay_ms(retry_base_ms, attempt);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -546,9 +598,73 @@ async fn fetch_to_file_with_retry(
     }
 }
 
-/// Streams an AES-128-CBC encrypted HLS segment directly from HTTP into a `spawn_blocking`
-/// streaming decryptor + `BufWriter<File>`, keeping memory usage O(1) (~64 KiB/worker) and
-/// avoiding blocking Tokio async worker threads.
+const AES128_WRITE_SLAB_BYTES: usize = 256 * 1024;
+
+#[derive(Clone)]
+struct AesPlainSlabWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl AesPlainSlabWriter {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+            AES128_WRITE_SLAB_BYTES,
+        ))))
+    }
+
+    fn buffered_len(&self) -> usize {
+        self.0.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn take_slab(&self) -> Vec<u8> {
+        let mut guard = self.0.lock().expect("AES slab mutex poisoned");
+        std::mem::replace(&mut *guard, Vec::with_capacity(AES128_WRITE_SLAB_BYTES))
+    }
+}
+
+impl std::io::Write for AesPlainSlabWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("AES slab mutex poisoned"))?;
+        guard.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn flush_aes_slab_to_file(
+    out_file: &mut Option<std::fs::File>,
+    out_eff: &Path,
+    slab: Vec<u8>,
+) -> Result<(), CoreError> {
+    if slab.is_empty() && out_file.is_some() {
+        return Ok(());
+    }
+    let existing = out_file.take();
+    let create_path = out_eff.to_path_buf();
+    let returned = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        use std::io::Write;
+        let mut file = match existing {
+            Some(f) => f,
+            None => std::fs::File::create(&create_path)?,
+        };
+        if !slab.is_empty() {
+            file.write_all(&slab)?;
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(format!("AES-128 segment write task panicked: {e}")))??;
+    *out_file = Some(returned);
+    Ok(())
+}
+
+/// Streams an AES-128-CBC encrypted HLS segment inline through `Aes128CbcDecryptWriter` into a
+/// 256 KiB plaintext slab and dispatches only the bounded slab write to `spawn_blocking`, avoiding
+/// pinning blocking threads during network I/O.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_decrypt_aes128_to_file_with_retry<F>(
     client: &Client,
@@ -634,20 +750,13 @@ where
                 )));
             }
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
             let out_eff = to_windows_extended_path(dest_path);
-            let decrypt_handle = tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
-                let file = std::fs::File::create(&out_eff)?;
-                let buf_writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-                let mut dec = Aes128CbcDecryptWriter::new(buf_writer, &key, &iv);
-                while let Some(chunk) = rx.blocking_recv() {
-                    dec.write_ciphertext(&chunk)?;
-                }
-                let _ = dec.finish()?;
-                Ok(())
-            });
+            let slab_buf = AesPlainSlabWriter::new();
+            let mut dec = Aes128CbcDecryptWriter::new(slab_buf.clone(), &key, &iv);
+            let mut out_file: Option<std::fs::File> = None;
 
             let mut written = 0u64;
+            let mut pending_telemetry = 0u64;
             let mut stream = resp.bytes_stream();
             let mut stream_err: Option<CoreError> = None;
 
@@ -681,21 +790,32 @@ where
                     stream_err = Some(e);
                     break;
                 }
-                on_bytes(chunk.len() as u64);
-                if tx.send(chunk).await.is_err() {
+                pending_telemetry = pending_telemetry.saturating_add(chunk.len() as u64);
+                if pending_telemetry >= TELEMETRY_BATCH_BYTES {
+                    on_bytes(pending_telemetry);
+                    pending_telemetry = 0;
+                }
+                if let Err(e) = dec.write_ciphertext(&chunk) {
+                    stream_err = Some(e);
                     break;
                 }
+                if slab_buf.buffered_len() >= AES128_WRITE_SLAB_BYTES {
+                    let slab = slab_buf.take_slab();
+                    flush_aes_slab_to_file(&mut out_file, &out_eff, slab).await?;
+                }
             }
-
-            drop(tx);
-            let dec_res = decrypt_handle
-                .await
-                .map_err(|e| CoreError::Internal(format!("AES-128 decrypt task panicked: {e}")))?;
+            if pending_telemetry > 0 {
+                on_bytes(pending_telemetry);
+            }
 
             if let Some(err) = stream_err {
                 return Err(err);
             }
-            dec_res
+
+            let final_slab = dec.finish()?;
+            let tail = final_slab.take_slab();
+            flush_aes_slab_to_file(&mut out_file, &out_eff, tail).await?;
+            Ok(())
         }
         .await;
 
@@ -704,7 +824,7 @@ where
             Err(err) if err.is_retryable() && attempt < max_retries && !cancel.is_cancelled() => {
                 let _ = tokio::fs::remove_file(to_windows_extended_path(dest_path)).await;
                 attempt += 1;
-                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                let delay = jittered_retry_delay_ms(retry_base_ms, attempt);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -970,6 +1090,23 @@ impl SegmentFetchTask {
     }
 }
 
+/// Shared concurrency gate across concurrent HLS/DASH tracks so video + audio + subtitle
+/// downloads share a single active connection ceiling without cross-track starvation.
+#[derive(Clone)]
+struct MediaConcurrencyGate {
+    in_flight: Arc<AtomicU32>,
+    slot_released: Arc<Notify>,
+}
+
+impl MediaConcurrencyGate {
+    fn new() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicU32::new(0)),
+            slot_released: Arc::new(Notify::new()),
+        }
+    }
+}
+
 /// RAII guard tracking live active segment fetch connections in telemetry and dynamic worker slots.
 struct ActiveWorkerGuard {
     in_flight: Arc<AtomicU32>,
@@ -1010,8 +1147,103 @@ impl Drop for ActiveWorkerGuard {
                 .fetch_sub(1, Ordering::Relaxed);
         }
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        self.slot_released.notify_one();
+        self.slot_released.notify_waiters();
     }
+}
+
+async fn run_streaming_prefix_merger(
+    combined_eff: PathBuf,
+    merged_idx_eff: PathBuf,
+    seg_paths: Vec<PathBuf>,
+    init_prefix: Option<Vec<u8>>,
+    resume_append: bool,
+    mut next_idx: usize,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+) -> Result<usize, CoreError> {
+    let total_segs = seg_paths.len();
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        if resume_append {
+            opts.write(true).append(true);
+        } else {
+            opts.write(true).create(true).truncate(true);
+        }
+        let raw = opts.open(&combined_eff)?;
+        let mut w = std::io::BufWriter::with_capacity(HLS_WRITE_BUF_BYTES, raw);
+        if let Some(prefix) = init_prefix
+            && !prefix.is_empty()
+        {
+            w.write_all(&prefix)?;
+            w.flush()?;
+        }
+        Ok(w)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(format!("prefix merge init panicked: {e}")))??;
+
+    let mut state = Some((writer, vec![0u8; 512 * 1024]));
+    let mut ready = BTreeSet::new();
+
+    while let Some(first_idx) = rx.recv().await {
+        ready.insert(first_idx);
+        while let Ok(more) = rx.try_recv() {
+            ready.insert(more);
+        }
+
+        let mut batch: Vec<PathBuf> = Vec::new();
+        while ready.remove(&next_idx) {
+            batch.push(seg_paths[next_idx].clone());
+            next_idx += 1;
+        }
+        if batch.is_empty() {
+            continue;
+        }
+
+        let Some((mut w, mut copy_buf)) = state.take() else {
+            break;
+        };
+        let idx_file = merged_idx_eff.clone();
+        let next_str = next_idx.to_string();
+        let updated = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(std::io::BufWriter<std::fs::File>, Vec<u8>)> {
+                use std::io::{Read, Write};
+                for seg_path in batch {
+                    let eff_seg = to_windows_extended_path(&seg_path);
+                    let mut seg_file = std::fs::File::open(&eff_seg)?;
+                    loop {
+                        let n = seg_file.read(&mut copy_buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        w.write_all(&copy_buf[..n])?;
+                    }
+                    drop(seg_file);
+                    let _ = std::fs::remove_file(&eff_seg);
+                }
+                w.flush()?;
+                std::fs::write(&idx_file, next_str.as_bytes())?;
+                Ok((w, copy_buf))
+            },
+        )
+        .await
+        .map_err(|e| CoreError::Internal(format!("prefix merge task panicked: {e}")))??;
+        state = Some(updated);
+    }
+
+    if let Some((mut w, _)) = state.take() {
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            w.flush()
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("prefix merge flush panicked: {e}")))??;
+    }
+
+    if next_idx >= total_segs {
+        let _ = tokio::fs::remove_file(&merged_idx_eff).await;
+    }
+    Ok(next_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,6 +1264,7 @@ async fn download_segment_list(
     limiter: &HierarchicalLimiter,
     max_connections_live: &Arc<AtomicU32>,
     max_connections_notify: &Arc<Notify>,
+    gate: &MediaConcurrencyGate,
     telemetry: &Arc<ActiveTelemetry>,
     downloaded_acc: &Arc<AtomicU64>,
     cancel: &CancellationToken,
@@ -1084,6 +1317,42 @@ async fn download_segment_list(
             )
         })
         .collect();
+
+    let distinct_inits: HashSet<&(String, Option<(u64, u64)>)> = expected_specs
+        .iter()
+        .filter_map(|(_, init_opt, _)| init_opt.as_ref())
+        .collect();
+    let has_discontinuity = expected_specs.iter().skip(1).any(|(_, _, d)| *d)
+        || distinct_inits.len() > 1;
+    let stream_prefix_merge = matches!(merge_mode, TrackMergeMode::Media) && !has_discontinuity;
+
+    let merged_idx_path = PathBuf::from(format!("{}.merged_idx", combined_out.display()));
+    let merged_idx_eff = to_windows_extended_path(&merged_idx_path);
+    let combined_eff = to_windows_extended_path(combined_out);
+    let all_entries_match = prior_entries.len() == new_entries.len() && prior_entries == new_entries;
+    let resume_merged_idx: usize = if stream_prefix_merge && all_entries_match {
+        tokio::fs::read_to_string(&merged_idx_eff)
+            .await
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&k| k <= tasks.len() && combined_eff.exists())
+            .unwrap_or(0)
+    } else {
+        let _ = tokio::fs::remove_file(&merged_idx_eff).await;
+        if stream_prefix_merge {
+            let _ = tokio::fs::remove_file(&combined_eff).await;
+        }
+        0
+    };
+    if resume_merged_idx > 0
+        && let Ok(meta) = tokio::fs::metadata(&combined_eff).await
+        && meta.len() > 0
+    {
+        telemetry.add_cached_bytes(meta.len());
+        let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
+        telemetry.set_downloaded_bytes(total);
+    }
+
     let key_cache: Arc<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<[u8; 16]>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -1155,10 +1424,36 @@ async fn download_segment_list(
     }
 
     let batch_cancel = cancel.child_token();
-    let in_flight = Arc::new(AtomicU32::new(0));
-    let slot_released = Arc::new(Notify::new());
-    let mut handles = Vec::with_capacity(tasks.len());
+    let in_flight = gate.in_flight.clone();
+    let slot_released = gate.slot_released.clone();
+    let total_tasks = tasks.len();
+    let mut handles = Vec::with_capacity(total_tasks.saturating_sub(resume_merged_idx));
     let mut spawn_err: Option<CoreError> = None;
+
+    let (prefix_tx, merger_handle) = if stream_prefix_merge && resume_merged_idx < total_tasks {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let init_prefix = if resume_merged_idx == 0 {
+            expected_specs
+                .first()
+                .and_then(|(_, init_opt, _)| init_opt.as_ref())
+                .and_then(|k| init_cache.get(k).cloned())
+        } else {
+            None
+        };
+        let seg_paths: Vec<PathBuf> = expected_specs.iter().map(|(p, _, _)| p.clone()).collect();
+        let handle = tokio::spawn(run_streaming_prefix_merger(
+            combined_eff.clone(),
+            merged_idx_eff.clone(),
+            seg_paths,
+            init_prefix,
+            resume_merged_idx > 0,
+            resume_merged_idx,
+            rx,
+        ));
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
 
     // Periodic SQLite checkpoint task so pausing/crashing mid-download preserves `downloaded_bytes`.
     let ckpt_cancel = batch_cancel.child_token();
@@ -1185,7 +1480,7 @@ async fn download_segment_list(
         }
     });
 
-    for task in tasks {
+    for (idx, task) in tasks.into_iter().enumerate().skip(resume_merged_idx) {
         // Dynamic concurrency gate respecting live `download.set_connections` updates.
         loop {
             if batch_cancel.is_cancelled() {
@@ -1233,6 +1528,7 @@ async fn download_segment_list(
         let downloaded_acc = downloaded_acc.clone();
         let worker_cancel = batch_cancel.clone();
         let key_cache = key_cache.clone();
+        let prefix_tx_w = prefix_tx.clone();
 
         handles.push(tokio::spawn(async move {
             let mut guard = worker_guard;
@@ -1244,6 +1540,9 @@ async fn download_segment_list(
                 telemetry.add_cached_bytes(meta.len());
                 let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
                 telemetry.set_downloaded_bytes(total);
+                if let Some(ref tx) = prefix_tx_w {
+                    let _ = tx.send(idx);
+                }
                 return Ok::<_, CoreError>(());
             }
 
@@ -1342,6 +1641,11 @@ async fn download_segment_list(
             }
             .await;
 
+            if res.is_ok()
+                && let Some(ref tx) = prefix_tx_w
+            {
+                let _ = tx.send(idx);
+            }
             if res.is_err() {
                 worker_cancel.cancel();
             }
@@ -1349,7 +1653,7 @@ async fn download_segment_list(
         }));
     }
 
-    // Always join all spawned handles before returning so zero orphaned workers remain.
+    // Always join all spawned handles before closing the streaming prefix merger channel.
     let mut first_err: Option<CoreError> = spawn_err;
     if first_err.is_some() {
         batch_cancel.cancel();
@@ -1370,6 +1674,25 @@ async fn download_segment_list(
                 }
             }
         }
+    }
+
+    drop(prefix_tx);
+    if let Some(mh) = merger_handle {
+        match mh.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(CoreError::Internal(format!("prefix merge task panicked: {e}")));
+                }
+            }
+        }
+    } else if stream_prefix_merge && resume_merged_idx >= total_tasks {
+        let _ = tokio::fs::remove_file(&merged_idx_eff).await;
     }
 
     ckpt_cancel.cancel();
@@ -1402,14 +1725,10 @@ async fn download_segment_list(
                 .await
                 .map_err(|e| CoreError::Internal(e.to_string()))??;
         }
+        TrackMergeMode::Media if stream_prefix_merge => {
+            // Contiguous prefix merger already assembled `combined_out` in-order during download.
+        }
         TrackMergeMode::Media => {
-            let distinct_inits: HashSet<&(String, Option<(u64, u64)>)> = expected_specs
-                .iter()
-                .filter_map(|(_, init_opt, _)| init_opt.as_ref())
-                .collect();
-            let has_discontinuity = expected_specs.iter().skip(1).any(|(_, _, d)| *d)
-                || distinct_inits.len() > 1;
-
             if has_discontinuity && let Some(ffmpeg) = ffmpeg_bin {
                 // Split into contiguous codec/init runs and assemble cleanly with FFmpeg concat demuxer
                 // using a single reusable 512 KiB copy buffer inside `spawn_blocking`.
@@ -1767,9 +2086,10 @@ pub async fn run_hls_dash_download(
             .is_none();
 
     let downloaded_acc = Arc::new(AtomicU64::new(0));
-    let mut expected_duration_secs: Option<f64> = None;
-    let mut video_track_file: Option<PathBuf> = None;
-    let mut audio_track_file: Option<PathBuf> = None;
+    let shared_gate = MediaConcurrencyGate::new();
+    let expected_duration_secs: Option<f64>;
+    let video_track_file: Option<PathBuf>;
+    let audio_track_file: Option<PathBuf>;
     let mut subtitle_files: Vec<PathBuf> = Vec::new();
     let requested_sub_ids: Vec<String> = media_selection
         .map(|m| m.subtitle_track_ids.clone())
@@ -1869,11 +2189,21 @@ pub async fn run_hls_dash_download(
             });
         }
 
-        if let Some(v_url) = video_pl_url {
+        let shared_gate = &shared_gate;
+        let ffmpeg_ref = &ffmpeg_bin;
+        let manifest_origin_ref = &manifest_origin;
+        let downloaded_acc_ref = &downloaded_acc;
+        let scratch_ref = &scratch_dir;
+        let summary_id = summary.id;
+
+        let video_fut = async move {
+            let Some(v_url) = video_pl_url else {
+                return Ok::<(Option<PathBuf>, Option<f64>), CoreError>((None, None));
+            };
             let (resolved_v_url, v_body) = fetch_text(
                 client,
                 &v_url,
-                &manifest_origin,
+                manifest_origin_ref,
                 proxy,
                 headers,
                 cookies,
@@ -1894,19 +2224,17 @@ pub async fn run_hls_dash_download(
                         .to_string(),
                 ));
             }
-            if v_pl.total_duration_secs > 0.0 {
-                expected_duration_secs = Some(v_pl.total_duration_secs);
-            }
-            let tasks = hls_segments_to_tasks(&v_pl.segments, &scratch_dir, "video");
-            let out_track = scratch_dir.join("video.bin");
+            let dur = (v_pl.total_duration_secs > 0.0).then_some(v_pl.total_duration_secs);
+            let tasks = hls_segments_to_tasks(&v_pl.segments, scratch_ref, "video");
+            let out_track = scratch_ref.join("video.bin");
             download_segment_list(
                 tasks,
                 TrackMergeMode::Media,
-                Some(&ffmpeg_bin),
-                &manifest_origin,
+                Some(ffmpeg_ref),
+                manifest_origin_ref,
                 proxy,
                 &out_track,
-                summary.id,
+                summary_id,
                 db,
                 checkpoint_interval_ms,
                 client,
@@ -1916,21 +2244,25 @@ pub async fn run_hls_dash_download(
                 limiter,
                 max_connections_live,
                 max_connections_notify,
+                shared_gate,
                 telemetry,
-                &downloaded_acc,
+                downloaded_acc_ref,
                 cancel,
                 max_retries,
                 retry_base_ms,
             )
             .await?;
-            video_track_file = Some(out_track);
-        }
+            Ok((Some(out_track), dur))
+        };
 
-        if let Some(a_url) = audio_pl_url {
+        let audio_fut = async move {
+            let Some(a_url) = audio_pl_url else {
+                return Ok::<(Option<PathBuf>, Option<f64>), CoreError>((None, None));
+            };
             let (resolved_a_url, a_body) = fetch_text(
                 client,
                 &a_url,
-                &manifest_origin,
+                manifest_origin_ref,
                 proxy,
                 headers,
                 cookies,
@@ -1951,19 +2283,17 @@ pub async fn run_hls_dash_download(
                         .to_string(),
                 ));
             }
-            if expected_duration_secs.is_none() && a_pl.total_duration_secs > 0.0 {
-                expected_duration_secs = Some(a_pl.total_duration_secs);
-            }
-            let tasks = hls_segments_to_tasks(&a_pl.segments, &scratch_dir, "audio");
-            let out_track = scratch_dir.join("audio.bin");
+            let dur = (a_pl.total_duration_secs > 0.0).then_some(a_pl.total_duration_secs);
+            let tasks = hls_segments_to_tasks(&a_pl.segments, scratch_ref, "audio");
+            let out_track = scratch_ref.join("audio.bin");
             download_segment_list(
                 tasks,
                 TrackMergeMode::Media,
-                Some(&ffmpeg_bin),
-                &manifest_origin,
+                Some(ffmpeg_ref),
+                manifest_origin_ref,
                 proxy,
                 &out_track,
-                summary.id,
+                summary_id,
                 db,
                 checkpoint_interval_ms,
                 client,
@@ -1973,75 +2303,89 @@ pub async fn run_hls_dash_download(
                 limiter,
                 max_connections_live,
                 max_connections_notify,
+                shared_gate,
                 telemetry,
-                &downloaded_acc,
+                downloaded_acc_ref,
                 cancel,
                 max_retries,
                 retry_base_ms,
             )
             .await?;
-            audio_track_file = Some(out_track);
-        }
+            Ok((Some(out_track), dur))
+        };
 
-        // Download requested HLS subtitle renditions (WebVTT/TTML playlists or direct `.vtt` files)
-        for (sub_idx, (sub_url, sub_fmt)) in subtitle_pl_urls.into_iter().enumerate() {
-            let (resolved_sub_url, sub_body) = fetch_text(
-                client,
-                &sub_url,
-                &manifest_origin,
-                proxy,
-                headers,
-                cookies,
-                vault,
-                Some(cancel),
-            )
-            .await?;
-            let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
-                ("ttml", TrackMergeMode::SubtitleTtml)
-            } else {
-                ("vtt", TrackMergeMode::SubtitleVtt)
-            };
-            let out_sub = scratch_dir.join(format!("sub_{sub_idx}.{ext}"));
-            if sub_body.trim_start().starts_with("#EXTM3U") {
-                let s_pl = parse_media_playlist(&resolved_sub_url, &sub_body)?;
-                if !s_pl.segments.is_empty() {
-                    let tasks =
-                        hls_segments_to_tasks(&s_pl.segments, &scratch_dir, &format!("sub{sub_idx}"));
-                    download_segment_list(
-                        tasks,
-                        sub_merge_mode,
-                        None,
-                        &manifest_origin,
-                        proxy,
-                        &out_sub,
-                        summary.id,
-                        db,
-                        checkpoint_interval_ms,
-                        client,
-                        headers,
-                        cookies,
-                        vault,
-                        limiter,
-                        max_connections_live,
-                        max_connections_notify,
-                        telemetry,
-                        &downloaded_acc,
-                        cancel,
-                        max_retries,
-                        retry_base_ms,
-                    )
-                    .await?;
-                    subtitle_files.push(out_sub);
+        let subs_fut = futures_util::future::try_join_all(
+            subtitle_pl_urls.into_iter().enumerate().map(|(sub_idx, (sub_url, sub_fmt))| async move {
+                let (resolved_sub_url, sub_body) = fetch_text(
+                    client,
+                    &sub_url,
+                    manifest_origin_ref,
+                    proxy,
+                    headers,
+                    cookies,
+                    vault,
+                    Some(cancel),
+                )
+                .await?;
+                let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
+                    ("ttml", TrackMergeMode::SubtitleTtml)
+                } else {
+                    ("vtt", TrackMergeMode::SubtitleVtt)
+                };
+                let out_sub = scratch_ref.join(format!("sub_{sub_idx}.{ext}"));
+                if sub_body.trim_start().starts_with("#EXTM3U") {
+                    let s_pl = parse_media_playlist(&resolved_sub_url, &sub_body)?;
+                    if !s_pl.segments.is_empty() {
+                        let tasks = hls_segments_to_tasks(
+                            &s_pl.segments,
+                            scratch_ref,
+                            &format!("sub{sub_idx}"),
+                        );
+                        download_segment_list(
+                            tasks,
+                            sub_merge_mode,
+                            None,
+                            manifest_origin_ref,
+                            proxy,
+                            &out_sub,
+                            summary_id,
+                            db,
+                            checkpoint_interval_ms,
+                            client,
+                            headers,
+                            cookies,
+                            vault,
+                            limiter,
+                            max_connections_live,
+                            max_connections_notify,
+                            shared_gate,
+                            telemetry,
+                            downloaded_acc_ref,
+                            cancel,
+                            max_retries,
+                            retry_base_ms,
+                        )
+                        .await?;
+                        return Ok::<Option<PathBuf>, CoreError>(Some(out_sub));
+                    }
+                } else if !sub_body.trim().is_empty() {
+                    let out_sub_c = out_sub.clone();
+                    let bytes = sub_body.into_bytes();
+                    tokio::task::spawn_blocking(move || write_bytes_to_path(&out_sub_c, &bytes))
+                        .await
+                        .map_err(|e| CoreError::Internal(e.to_string()))??;
+                    return Ok(Some(out_sub));
                 }
-            } else if !sub_body.trim().is_empty() {
-                let out_sub_c = out_sub.clone();
-                let bytes = sub_body.into_bytes();
-                tokio::task::spawn_blocking(move || write_bytes_to_path(&out_sub_c, &bytes))
-                    .await
-                    .map_err(|e| CoreError::Internal(e.to_string()))??;
-                subtitle_files.push(out_sub);
-            }
-        }
+                Ok(None)
+            }),
+        );
+
+        let ((v_file, v_dur), (a_file, a_dur), subs_res) =
+            tokio::try_join!(video_fut, audio_fut, subs_fut)?;
+        expected_duration_secs = v_dur.or(a_dur);
+        video_track_file = v_file;
+        audio_track_file = a_file;
+        subtitle_files.extend(subs_res.into_iter().flatten());
     } else {
         summary.source_kind = zing_ipc::SourceKind::Dash;
         let mpd = parse_mpd(&final_url, &manifest_body)?;
@@ -2101,7 +2445,17 @@ pub async fn run_hls_dash_download(
             });
         }
 
-        if let Some(v_rep) = selected_video {
+        let shared_gate = &shared_gate;
+        let ffmpeg_ref = &ffmpeg_bin;
+        let manifest_origin_ref = &manifest_origin;
+        let downloaded_acc_ref = &downloaded_acc;
+        let scratch_ref = &scratch_dir;
+        let summary_id = summary.id;
+
+        let video_fut = async move {
+            let Some(v_rep) = selected_video else {
+                return Ok::<Option<PathBuf>, CoreError>(None);
+            };
             let init_map = v_rep.init_url.map(|u| (u, None));
             let tasks: Vec<SegmentFetchTask> = v_rep
                 .segments
@@ -2115,18 +2469,18 @@ pub async fn run_hls_dash_download(
                     init_map: init_map.clone(),
                     init_map_key: None,
                     discontinuity_before: false,
-                    out_path: scratch_dir.join(format!("video_seg_{idx:06}.bin")),
+                    out_path: scratch_ref.join(format!("video_seg_{idx:06}.bin")),
                 })
                 .collect();
-            let out_track = scratch_dir.join("video.bin");
+            let out_track = scratch_ref.join("video.bin");
             download_segment_list(
                 tasks,
                 TrackMergeMode::Media,
-                Some(&ffmpeg_bin),
-                &manifest_origin,
+                Some(ffmpeg_ref),
+                manifest_origin_ref,
                 proxy,
                 &out_track,
-                summary.id,
+                summary_id,
                 db,
                 checkpoint_interval_ms,
                 client,
@@ -2136,17 +2490,21 @@ pub async fn run_hls_dash_download(
                 limiter,
                 max_connections_live,
                 max_connections_notify,
+                shared_gate,
                 telemetry,
-                &downloaded_acc,
+                downloaded_acc_ref,
                 cancel,
                 max_retries,
                 retry_base_ms,
             )
             .await?;
-            video_track_file = Some(out_track);
-        }
+            Ok(Some(out_track))
+        };
 
-        if let Some(a_rep) = selected_audio {
+        let audio_fut = async move {
+            let Some(a_rep) = selected_audio else {
+                return Ok::<Option<PathBuf>, CoreError>(None);
+            };
             let init_map = a_rep.init_url.map(|u| (u, None));
             let tasks: Vec<SegmentFetchTask> = a_rep
                 .segments
@@ -2160,18 +2518,18 @@ pub async fn run_hls_dash_download(
                     init_map: init_map.clone(),
                     init_map_key: None,
                     discontinuity_before: false,
-                    out_path: scratch_dir.join(format!("audio_seg_{idx:06}.bin")),
+                    out_path: scratch_ref.join(format!("audio_seg_{idx:06}.bin")),
                 })
                 .collect();
-            let out_track = scratch_dir.join("audio.bin");
+            let out_track = scratch_ref.join("audio.bin");
             download_segment_list(
                 tasks,
                 TrackMergeMode::Media,
-                Some(&ffmpeg_bin),
-                &manifest_origin,
+                Some(ffmpeg_ref),
+                manifest_origin_ref,
                 proxy,
                 &out_track,
-                summary.id,
+                summary_id,
                 db,
                 checkpoint_interval_ms,
                 client,
@@ -2181,68 +2539,78 @@ pub async fn run_hls_dash_download(
                 limiter,
                 max_connections_live,
                 max_connections_notify,
+                shared_gate,
                 telemetry,
-                &downloaded_acc,
+                downloaded_acc_ref,
                 cancel,
                 max_retries,
                 retry_base_ms,
             )
             .await?;
-            audio_track_file = Some(out_track);
-        }
+            Ok(Some(out_track))
+        };
 
-        for (sub_idx, (sub_fmt, sub_rep)) in selected_subs.into_iter().enumerate() {
-            if sub_rep.segments.is_empty() {
-                continue;
-            }
-            let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
-                ("ttml", TrackMergeMode::SubtitleTtml)
-            } else {
-                ("vtt", TrackMergeMode::SubtitleVtt)
-            };
-            let init_map = sub_rep.init_url.map(|u| (u, None));
-            let tasks: Vec<SegmentFetchTask> = sub_rep
-                .segments
-                .iter()
+        let subs_fut = futures_util::future::try_join_all(
+            selected_subs
+                .into_iter()
                 .enumerate()
-                .map(|(idx, seg)| SegmentFetchTask {
-                    url: seg.url.clone(),
-                    byte_range: None,
-                    key: None,
-                    sequence: idx as u64,
-                    init_map: init_map.clone(),
-                    init_map_key: None,
-                    discontinuity_before: false,
-                    out_path: scratch_dir.join(format!("sub{sub_idx}_seg_{idx:06}.bin")),
-                })
-                .collect();
-            let out_sub = scratch_dir.join(format!("sub_{sub_idx}.{ext}"));
-            download_segment_list(
-                tasks,
-                sub_merge_mode,
-                None,
-                &manifest_origin,
-                proxy,
-                &out_sub,
-                summary.id,
-                db,
-                checkpoint_interval_ms,
-                client,
-                headers,
-                cookies,
-                vault,
-                limiter,
-                max_connections_live,
-                max_connections_notify,
-                telemetry,
-                &downloaded_acc,
-                cancel,
-                max_retries,
-                retry_base_ms,
-            )
-            .await?;
-            subtitle_files.push(out_sub);
-        }
+                .filter(|(_, (_, sub_rep))| !sub_rep.segments.is_empty())
+                .map(|(sub_idx, (sub_fmt, sub_rep))| async move {
+                    let (ext, sub_merge_mode) = if sub_fmt.eq_ignore_ascii_case("ttml") {
+                        ("ttml", TrackMergeMode::SubtitleTtml)
+                    } else {
+                        ("vtt", TrackMergeMode::SubtitleVtt)
+                    };
+                    let init_map = sub_rep.init_url.map(|u| (u, None));
+                    let tasks: Vec<SegmentFetchTask> = sub_rep
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, seg)| SegmentFetchTask {
+                            url: seg.url.clone(),
+                            byte_range: None,
+                            key: None,
+                            sequence: idx as u64,
+                            init_map: init_map.clone(),
+                            init_map_key: None,
+                            discontinuity_before: false,
+                            out_path: scratch_ref.join(format!("sub{sub_idx}_seg_{idx:06}.bin")),
+                        })
+                        .collect();
+                    let out_sub = scratch_ref.join(format!("sub_{sub_idx}.{ext}"));
+                    download_segment_list(
+                        tasks,
+                        sub_merge_mode,
+                        None,
+                        manifest_origin_ref,
+                        proxy,
+                        &out_sub,
+                        summary_id,
+                        db,
+                        checkpoint_interval_ms,
+                        client,
+                        headers,
+                        cookies,
+                        vault,
+                        limiter,
+                        max_connections_live,
+                        max_connections_notify,
+                        shared_gate,
+                        telemetry,
+                        downloaded_acc_ref,
+                        cancel,
+                        max_retries,
+                        retry_base_ms,
+                    )
+                    .await?;
+                    Ok::<PathBuf, CoreError>(out_sub)
+                }),
+        );
+
+        let (v_file, a_file, subs_res) = tokio::try_join!(video_fut, audio_fut, subs_fut)?;
+        video_track_file = v_file;
+        audio_track_file = a_file;
+        subtitle_files.extend(subs_res);
     }
 
     // Transition -> Merging

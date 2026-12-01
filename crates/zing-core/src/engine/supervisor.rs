@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue};
-use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -28,19 +28,28 @@ use crate::engine::segment::{
 use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
-use crate::net::ftp::{FtpCheckpoint, download_ftp};
-use crate::net::probe::{
-    apply_request_headers, parse_content_range, probe_url_with_context, send_http_with_auth,
+use crate::net::ftp::{
+    FtpCheckpoint, FtpSession, download_ftp_segmented, download_ftp_with_session,
+    probe_ftp_with_session,
 };
-use crate::net::proxy::{build_http_client_with_proxy, expand_proxy_candidates};
+use crate::net::probe::{
+    apply_request_headers, parse_and_validate_url, parse_content_range,
+    probe_url_with_context_and_stream, send_http_with_auth,
+};
+use crate::net::proxy::{
+    build_http_client_with_proxy_and_roots, build_http1_bulk_client_with_proxy_and_roots,
+    expand_proxy_candidates,
+};
 use crate::storage::db::{PersistedDownload, StateDb};
 use crate::storage::file::{
-    compute_md5_file, compute_sha256_file, configure_part_file, finalize_part_file,
-    free_disk_space_bytes, prepare_part_file, to_windows_extended_path, write_all_at,
+    clear_sparse_flag, compute_md5_file, compute_sha256_file, configure_part_file,
+    finalize_part_file, free_disk_space_bytes, prepare_part_file, to_windows_extended_path,
+    write_all_at,
 };
 use crate::storage::vault::CredentialVault;
 
 const WRITE_SLAB_BYTES: usize = 256 * 1024;
+const MIN_INITIAL_SEGMENT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingSyncCommit {
@@ -63,6 +72,8 @@ pub struct SupervisorConfig {
     pub active_ytdlp_global: Arc<AtomicU32>,
     pub active_ytdlp_queue: Arc<AtomicU32>,
     pub(crate) pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
+    pub bulk_client: Option<Client>,
+    pub extra_ca_der: Vec<Vec<u8>>,
 }
 
 /// Returns true when a transport/proxy failure should trigger automatic failover to the next
@@ -84,14 +95,30 @@ async fn build_proxy_candidate_client(
     primary_client: &Client,
     cand_proxy: Option<&ProxyConfig>,
     shared_client: &Client,
+    extra_ca_der: &[Vec<u8>],
 ) -> Result<Client, CoreError> {
     if cand_idx == 0 {
         return Ok(primary_client.clone());
     }
+    let refs: Vec<&[u8]> = extra_ca_der.iter().map(Vec::as_slice).collect();
     match cand_proxy {
-        Some(p) => build_http_client_with_proxy(Some(p)),
+        Some(p) => build_http_client_with_proxy_and_roots(Some(p), &refs),
         None => Ok(shared_client.clone()),
     }
+}
+
+fn build_bulk_client_for_proxy(
+    proxy: Option<&ProxyConfig>,
+    shared_bulk_client: Option<&Client>,
+    extra_ca_der: &[Vec<u8>],
+) -> Result<Client, CoreError> {
+    if proxy.is_none()
+        && let Some(c) = shared_bulk_client
+    {
+        return Ok(c.clone());
+    }
+    let refs: Vec<&[u8]> = extra_ca_der.iter().map(Vec::as_slice).collect();
+    build_http1_bulk_client_with_proxy_and_roots(proxy, &refs)
 }
 
 /// Drives a download from `Probing` -> `Downloading` -> `Scanning` -> `Completed` (or `Paused`/`Error`).
@@ -184,10 +211,13 @@ async fn run_download_supervisor_impl(
     let eff_proxy_cfg = rec.proxy.as_ref().or(default_proxy.as_ref());
     let mut active_proxy_owned: Option<ProxyConfig> = eff_proxy_cfg.cloned();
     let mut client = match eff_proxy_cfg {
-        Some(p) => match build_http_client_with_proxy(Some(p)) {
-            Ok(c) => c,
-            Err(err) => return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await,
-        },
+        Some(p) => {
+            let extra_ca_refs: Vec<&[u8]> = cfg.extra_ca_der.iter().map(Vec::as_slice).collect();
+            match build_http_client_with_proxy_and_roots(Some(p), &extra_ca_refs) {
+                Ok(c) => c,
+                Err(err) => return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await,
+            }
+        }
         None => shared_client.clone(),
     };
 
@@ -294,6 +324,7 @@ async fn run_download_supervisor_impl(
             &rec.cookies,
             rec.ephemeral_session,
             &rate_budget,
+            &max_connections_live,
             &db,
             cfg.checkpoint_interval_ms,
             &telemetry,
@@ -439,6 +470,7 @@ async fn run_download_supervisor_impl(
                     &client,
                     cand_proxy.as_ref(),
                     &shared_client,
+                    &cfg.extra_ca_der,
                 )
                 .await
                 {
@@ -448,6 +480,12 @@ async fn run_download_supervisor_impl(
                         continue;
                     }
                 };
+                let seg_client = build_bulk_client_for_proxy(
+                    cand_proxy.as_ref(),
+                    cfg.bulk_client.as_ref(),
+                    &cfg.extra_ca_der,
+                )
+                .unwrap_or_else(|_| cand_client.clone());
                 let cand_retries = if is_last_candidate { cfg.max_retries } else { 1 };
 
                 match crate::media::run_hls_dash_download(
@@ -455,7 +493,7 @@ async fn run_download_supervisor_impl(
                     &part_path,
                     rec.media_selection.as_ref(),
                     cfg.ffmpeg_path.as_deref(),
-                    &cand_client,
+                    &seg_client,
                     cand_proxy.as_ref(),
                     &rec.headers,
                     &rec.cookies,
@@ -564,6 +602,8 @@ async fn run_download_supervisor_impl(
     // 2. Probe remote URL (with automatic proxy failover & retry on transient errors)
     let proxy_candidates = expand_proxy_candidates(eff_proxy_cfg);
     let mut probe_opt = None;
+    let mut probed_ftp_session: Option<FtpSession> = None;
+    let mut probed_http_stream: Option<reqwest::Response> = None;
     let mut last_probe_err: Option<CoreError> = None;
 
     for (cand_idx, cand_proxy) in proxy_candidates.iter().enumerate() {
@@ -573,6 +613,7 @@ async fn run_download_supervisor_impl(
             &client,
             cand_proxy.as_ref(),
             &shared_client,
+            &cfg.extra_ca_der,
         )
         .await
         {
@@ -604,10 +645,12 @@ async fn run_download_supervisor_impl(
         )
         .await
         {
-            Ok(p) => {
+            Ok((p, ftp_sess, http_stream)) => {
                 client = cand_client;
                 active_proxy_owned = cand_proxy.clone();
                 probe_opt = Some(p);
+                probed_ftp_session = ftp_sess;
+                probed_http_stream = http_stream;
                 break;
             }
             Err(CoreError::Cancelled) => {
@@ -868,9 +911,38 @@ async fn run_download_supervisor_impl(
         let use_segmented = !is_ftp_scheme
             && rec.summary.resumable
             && rec.summary.total_bytes.is_some_and(|b| b > 0);
+        let ftp_use_segmented = is_ftp_scheme
+            && rec.summary.resumable
+            && rec.summary.total_bytes.is_some_and(|b| b >= 2 * 1024 * 1024)
+            && max_connections_live.load(Ordering::Relaxed).clamp(1, 4) > 1;
 
-        if effective_resume && is_ftp_scheme && rec.summary.downloaded_bytes > 0 {
-            if on_disk_part_len.is_none_or(|len| len < rec.summary.downloaded_bytes) {
+        if effective_resume && is_ftp_scheme {
+            let total_bytes = rec.summary.total_bytes.unwrap_or(0);
+            let candidate_spans = match adopted_segments.take() {
+                Some(spans) => spans,
+                None => db.load_segments_async(id).await.unwrap_or_default(),
+            };
+            if ftp_use_segmented && !candidate_spans.is_empty() {
+                match validate_persisted_segments(&candidate_spans, total_bytes, on_disk_part_len) {
+                    Ok(()) => {
+                        validated_resume_spans = Some(candidate_spans);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            download_id = %id,
+                            reason = %reason,
+                            "FTP .zingpart/segment metadata invalid on resume; recovering from byte 0"
+                        );
+                        effective_resume = false;
+                        claimed_file = None;
+                        rec.summary.downloaded_bytes = 0;
+                        telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
+                        let _ = db.upsert_download_async(rec.clone()).await;
+                    }
+                }
+            } else if rec.summary.downloaded_bytes > 0
+                && on_disk_part_len.is_none_or(|len| len < rec.summary.downloaded_bytes)
+            {
                 tracing::warn!(
                     download_id = %id,
                     "FTP .zingpart missing or truncated below committed offset; recovering from byte 0"
@@ -985,7 +1057,10 @@ async fn run_download_supervisor_impl(
             crate::net::auth::apply_basic_auth_header_to_ftp_url(&mut parsed_url, &rec.headers);
         }
         let download_result = if is_ftp {
-            let mut current_offset = if effective_resume {
+            let checkpoint_dur = Duration::from_millis(cfg.checkpoint_interval_ms.max(100));
+            let ftp_conns = max_connections_live.load(Ordering::Relaxed).clamp(1, 4);
+            let total_bytes = rec.summary.total_bytes.unwrap_or(0);
+            let current_offset = if effective_resume {
                 if rec.summary.downloaded_bytes > 0 {
                     rec.summary.downloaded_bytes
                 } else {
@@ -994,95 +1069,180 @@ async fn run_download_supervisor_impl(
             } else {
                 0
             };
-            let checkpoint_dur = Duration::from_millis(cfg.checkpoint_interval_ms.max(100));
-            let mut attempt = 0u32;
 
-            let res: Result<(), CoreError> = loop {
-                if cancel.is_cancelled() {
-                    break Err(CoreError::Cancelled);
-                }
-                let prev_offset = current_offset;
-                let ftp_res = download_ftp(
-                    &parsed_url,
-                    rec.ftp_mode,
-                    current_offset,
-                    eff_proxy,
-                    Some(&vault),
-                    file.clone(),
-                    &limiter,
-                    &telemetry,
-                    &cancel,
-                    Some(FtpCheckpoint {
-                        db: &db,
-                        download_id: id,
-                        interval: checkpoint_dur,
-                    }),
-                )
-                .await;
+            if ftp_use_segmented && current_offset < total_bytes {
+                let pool = if let Some(spans) = validated_resume_spans {
+                    Arc::new(SegmentPool::from_persisted(spans))
+                } else if effective_resume && current_offset > 0 {
+                    Arc::new(SegmentPool::from_persisted(build_prefix_resume_spans(
+                        current_offset,
+                        total_bytes,
+                        ftp_conns,
+                    )))
+                } else {
+                    let pool = Arc::new(SegmentPool::new_partitioned(total_bytes, ftp_conns));
+                    let _ = db
+                        .checkpoint_segments_async(id, 0, pool.snapshot_spans())
+                        .await;
+                    pool
+                };
+                telemetry.set_pool(Some(pool.clone()));
 
-                current_offset = telemetry.downloaded_bytes.load(Ordering::Relaxed);
-                if current_offset > prev_offset {
-                    attempt = 0;
-                }
-
-                match ftp_res {
-                    Ok(final_off) => {
-                        current_offset = final_off;
-                        if let Some(expected_total) = rec.summary.total_bytes
-                            && current_offset < expected_total
-                        {
-                            if attempt < cfg.max_retries {
-                                attempt += 1;
-                                if !rec.summary.resumable {
-                                    current_offset = 0;
-                                }
-                                if let Err(cancel_err) =
-                                    sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
-                                {
-                                    break Err(cancel_err);
-                                }
-                                continue;
+                let mut attempt = 0u32;
+                let res: Result<(), CoreError> = loop {
+                    if cancel.is_cancelled() {
+                        break Err(CoreError::Cancelled);
+                    }
+                    let prev_dl = pool.total_downloaded_bytes();
+                    let seg_res = download_ftp_segmented(
+                        &parsed_url,
+                        rec.ftp_mode,
+                        eff_proxy,
+                        Some(&vault),
+                        file.clone(),
+                        pool.clone(),
+                        &limiter,
+                        &telemetry,
+                        &cancel,
+                        Some(FtpCheckpoint {
+                            db: &db,
+                            download_id: id,
+                            interval: checkpoint_dur,
+                        }),
+                        ftp_conns,
+                        probed_ftp_session.take(),
+                    )
+                    .await;
+                    if pool.total_downloaded_bytes() > prev_dl {
+                        attempt = 0;
+                    }
+                    match seg_res {
+                        Ok(()) => break Ok(()),
+                        Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
+                        Err(err) if err.is_retryable() && attempt < cfg.max_retries => {
+                            attempt += 1;
+                            if let Err(cancel_err) =
+                                sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
+                            {
+                                break Err(cancel_err);
                             }
-                            break Err(CoreError::Network(format!(
-                                "FTP transfer ended prematurely at {current_offset}/{expected_total} bytes"
-                            )));
                         }
-                        break Ok(());
+                        Err(err) => break Err(err),
                     }
-                    Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
-                    Err(err) if err.is_retryable() && attempt < cfg.max_retries => {
-                        attempt += 1;
-                        if current_offset > 0 && !rec.summary.resumable {
-                            current_offset = 0;
-                        }
-                        if let Err(cancel_err) =
-                            sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
-                        {
-                            break Err(cancel_err);
-                        }
-                    }
-                    Err(err) => break Err(err),
-                }
-            };
+                };
 
-            rec.summary.downloaded_bytes = current_offset;
-            let file_clone = file.clone();
-            let sync_res = sync_file_data(file_clone).await;
-            if sync_res.is_ok() {
-                let _ = db.upsert_download_async(rec.clone()).await;
-            }
-            match res {
-                Ok(()) => sync_res,
-                Err(e) => Err(e),
+                let spans = pool.snapshot_spans();
+                let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
+                rec.summary.downloaded_bytes = dl_bytes;
+                let file_for_finish = file.clone();
+                let res_is_ok = res.is_ok();
+                let sync_res = tokio::task::spawn_blocking(move || {
+                    if res_is_ok {
+                        clear_sparse_flag(&file_for_finish);
+                    }
+                    file_for_finish.sync_data()
+                })
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))
+                .and_then(|r| r.map_err(CoreError::Io));
+                if sync_res.is_ok() {
+                    let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
+                }
+                telemetry.set_pool(None);
+                match res {
+                    Ok(()) => sync_res,
+                    Err(e) => Err(e),
+                }
+            } else {
+                let mut current_offset = current_offset;
+                let mut attempt = 0u32;
+
+                let res: Result<(), CoreError> = loop {
+                    if cancel.is_cancelled() {
+                        break Err(CoreError::Cancelled);
+                    }
+                    let prev_offset = current_offset;
+                    let ftp_res = download_ftp_with_session(
+                        &parsed_url,
+                        rec.ftp_mode,
+                        current_offset,
+                        eff_proxy,
+                        Some(&vault),
+                        file.clone(),
+                        &limiter,
+                        &telemetry,
+                        &cancel,
+                        Some(FtpCheckpoint {
+                            db: &db,
+                            download_id: id,
+                            interval: checkpoint_dur,
+                        }),
+                        probed_ftp_session.take(),
+                    )
+                    .await;
+
+                    current_offset = telemetry.downloaded_bytes.load(Ordering::Relaxed);
+                    if current_offset > prev_offset {
+                        attempt = 0;
+                    }
+
+                    match ftp_res {
+                        Ok(final_off) => {
+                            current_offset = final_off;
+                            if let Some(expected_total) = rec.summary.total_bytes
+                                && current_offset < expected_total
+                            {
+                                if attempt < cfg.max_retries {
+                                    attempt += 1;
+                                    if !rec.summary.resumable {
+                                        current_offset = 0;
+                                    }
+                                    if let Err(cancel_err) =
+                                        sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel)
+                                            .await
+                                    {
+                                        break Err(cancel_err);
+                                    }
+                                    continue;
+                                }
+                                break Err(CoreError::Network(format!(
+                                    "FTP transfer ended prematurely at {current_offset}/{expected_total} bytes"
+                                )));
+                            }
+                            break Ok(());
+                        }
+                        Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
+                        Err(err) if err.is_retryable() && attempt < cfg.max_retries => {
+                            attempt += 1;
+                            if current_offset > 0 && !rec.summary.resumable {
+                                current_offset = 0;
+                            }
+                            if let Err(cancel_err) =
+                                sleep_backoff(attempt, cfg.retry_base_delay_ms, &cancel).await
+                            {
+                                break Err(cancel_err);
+                            }
+                        }
+                        Err(err) => break Err(err),
+                    }
+                };
+
+                rec.summary.downloaded_bytes = current_offset;
+                let file_clone = file.clone();
+                let sync_res = sync_file_data(file_clone).await;
+                if sync_res.is_ok() {
+                    let _ = db.upsert_download_async(rec.clone()).await;
+                }
+                match res {
+                    Ok(()) => sync_res,
+                    Err(e) => Err(e),
+                }
             }
         } else if use_segmented {
             let total_bytes = rec.summary.total_bytes.unwrap_or(0);
             let live_max = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
-            let init_conns = if total_bytes > MIN_SPLIT_BYTES {
-                live_max
-            } else {
-                1
-            };
+            let init_conns =
+                (total_bytes / MIN_INITIAL_SEGMENT_BYTES).clamp(1, live_max as u64) as u32;
             let pool = if let Some(spans) = validated_resume_spans {
                 Arc::new(SegmentPool::from_persisted(spans))
             } else {
@@ -1095,12 +1255,18 @@ async fn run_download_supervisor_impl(
 
             let allow_200_fallback = !effective_resume && rec.summary.downloaded_bytes == 0;
             telemetry.set_pool(Some(pool.clone()));
+            let bulk_seg_client = build_bulk_client_for_proxy(
+                eff_proxy,
+                cfg.bulk_client.as_ref(),
+                &cfg.extra_ca_der,
+            )
+            .unwrap_or_else(|_| client.clone());
             let seg_res = run_segmented_transfer(
                 id,
                 parsed_url.clone(),
                 &rec,
                 allow_200_fallback,
-                &client,
+                &bulk_seg_client,
                 eff_proxy,
                 &vault,
                 file.clone(),
@@ -1133,6 +1299,7 @@ async fn run_download_supervisor_impl(
                         &telemetry,
                         &cancel,
                         &cfg,
+                        None,
                     )
                     .await;
                     rec.summary.downloaded_bytes =
@@ -1147,7 +1314,14 @@ async fn run_download_supervisor_impl(
                     let spans = pool.snapshot_spans();
                     let dl_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
                     rec.summary.downloaded_bytes = dl_bytes;
-                    let sync_res = sync_file_data(file.clone()).await;
+                    let file_for_finish = file.clone();
+                    let sync_res = tokio::task::spawn_blocking(move || {
+                        clear_sparse_flag(&file_for_finish);
+                        file_for_finish.sync_data()
+                    })
+                    .await
+                    .map_err(|e| CoreError::Internal(e.to_string()))
+                    .and_then(|r| r.map_err(CoreError::Io));
                     if sync_res.is_ok() {
                         let _ = db.checkpoint_segments_async(id, dl_bytes, spans).await;
                     }
@@ -1166,7 +1340,8 @@ async fn run_download_supervisor_impl(
                 }
             }
         } else {
-            // Single-stream fallback (non-resumable or unknown total_bytes)
+            // Single-stream fallback (non-resumable or unknown total_bytes): reuse warm `200 OK`
+            // probe response stream when present to skip an extra HTTP GET roundtrip.
             let res = run_single_stream_transfer(
                 parsed_url,
                 &rec,
@@ -1178,6 +1353,7 @@ async fn run_download_supervisor_impl(
                 &telemetry,
                 &cancel,
                 &cfg,
+                probed_http_stream.take(),
             )
             .await;
             rec.summary.downloaded_bytes = telemetry.downloaded_bytes.load(Ordering::Relaxed);
@@ -1319,7 +1495,7 @@ async fn probe_with_retry(
     cancel: &CancellationToken,
     max_retries: u32,
     base_delay_ms: u64,
-) -> Result<zing_ipc::ProbeResult, CoreError> {
+) -> Result<(zing_ipc::ProbeResult, Option<FtpSession>, Option<reqwest::Response>), CoreError> {
     let mut attempt = 0u32;
     loop {
         if cancel.is_cancelled() {
@@ -1328,10 +1504,30 @@ async fn probe_with_retry(
         let probe_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(CoreError::Cancelled),
-            res = probe_url_with_context(client, url, headers, cookies, ftp_mode, proxy, Some(vault)) => res,
+            res = async {
+                let mut parsed = parse_and_validate_url(url)?;
+                if matches!(parsed.scheme(), "ftp" | "ftps") {
+                    crate::net::auth::apply_basic_auth_header_to_ftp_url(&mut parsed, headers);
+                    probe_ftp_with_session(&parsed, ftp_mode, proxy, Some(vault), cancel)
+                        .await
+                        .map(|(meta, sess)| (meta, sess, None))
+                } else {
+                    probe_url_with_context_and_stream(
+                        client,
+                        url,
+                        headers,
+                        cookies,
+                        ftp_mode,
+                        proxy,
+                        Some(vault),
+                    )
+                    .await
+                    .map(|(meta, stream)| (meta, None, stream))
+                }
+            } => res,
         };
         match probe_res {
-            Ok(meta) => return Ok(meta),
+            Ok(tuple) => return Ok(tuple),
             Err(err) if err.is_retryable() && attempt < max_retries => {
                 attempt += 1;
                 let shift = attempt.min(6);
@@ -1384,7 +1580,30 @@ enum SegmentedOutcome {
 
 enum WorkerErr {
     FallbackSingleStream,
+    SteppedDown,
     Core(CoreError),
+}
+
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Parses an HTTP `Retry-After` header (integer delta-seconds or RFC 7231 HTTP-date) clamped
+/// to `[100ms, 30_000ms]` so transient rate-limit sleeps remain responsive and bounded.
+fn parse_retry_after(val: Option<&HeaderValue>) -> Option<Duration> {
+    let raw = val?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        let ms = secs.saturating_mul(1000).clamp(100, 30_000);
+        return Some(Duration::from_millis(ms));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta_ms = (dt.with_timezone(&Utc) - Utc::now())
+            .num_milliseconds()
+            .max(100) as u64;
+        return Some(Duration::from_millis(delta_ms.clamp(100, 30_000)));
+    }
+    None
 }
 
 async fn sync_file_data(file: Arc<std::fs::File>) -> Result<(), CoreError> {
@@ -1474,6 +1693,9 @@ async fn run_segmented_transfer(
 
     let active_workers = Arc::new(AtomicU32::new(0));
     let worker_done = Arc::new(Notify::new());
+    let initial_cap = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+    let effective_max_conns = Arc::new(AtomicU32::new(initial_cap));
+    let last_step_down_ms = Arc::new(AtomicU64::new(0));
     let expected_total = rec.summary.total_bytes;
     let if_range = rec
         .summary
@@ -1499,6 +1721,10 @@ async fn run_segmented_transfer(
         limiter: limiter.clone(),
         max_retries: cfg.max_retries,
         retry_base_ms: cfg.retry_base_delay_ms,
+        effective_max_conns: effective_max_conns.clone(),
+        active_workers: active_workers.clone(),
+        transfer_started: Instant::now(),
+        last_step_down_ms,
     });
 
     let spawn_one_worker = |initial_seg: Option<Arc<ActiveSegment>>| {
@@ -1513,6 +1739,7 @@ async fn run_segmented_transfer(
         let worker_cancel = internal_cancel.clone();
         let err_tx = err_tx.clone();
         let max_conns = max_connections_live.clone();
+        let eff_conns = effective_max_conns.clone();
         let active_cnt = active_workers.clone();
 
         tracker.spawn(async move {
@@ -1524,7 +1751,10 @@ async fn run_segmented_transfer(
                 let seg = match current_seg.take() {
                     Some(s) => s,
                     None => {
-                        let desired = max_conns.load(Ordering::Relaxed).clamp(1, 32);
+                        let desired = max_conns
+                            .load(Ordering::Relaxed)
+                            .clamp(1, 32)
+                            .min(eff_conns.load(Ordering::Acquire).clamp(1, 32));
                         // Atomically claim a connection-reduction exit slot so two finishing
                         // workers can never both observe `active > desired` and both exit.
                         if active_cnt
@@ -1544,12 +1774,17 @@ async fn run_segmented_transfer(
                 };
 
                 slab.clear();
-                if let Err(err) =
-                    run_segment_worker(&shared, &seg, &mut slab, &worker_cancel).await
-                {
-                    let _ = err_tx.send(err).await;
-                    worker_cancel.cancel();
-                    break;
+                match run_segment_worker(&shared, &seg, &mut slab, &worker_cancel).await {
+                    Ok(()) => {}
+                    Err(WorkerErr::SteppedDown) => {
+                        slot_guard.already_decremented = true;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = err_tx.send(err).await;
+                        worker_cancel.cancel();
+                        break;
+                    }
                 }
 
                 if worker_cancel.is_cancelled() {
@@ -1559,7 +1794,15 @@ async fn run_segmented_transfer(
         });
     };
 
-    let worker_count = max_connections_live.load(Ordering::Relaxed).clamp(1, 32) as usize;
+    let desired = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+    let incomplete = pool.incomplete_segments();
+    let remaining_total: u64 = incomplete
+        .iter()
+        .map(|s| s.current_end().saturating_sub(s.current_committed()))
+        .sum();
+    let max_useful = ((remaining_total / MIN_SPLIT_BYTES).max(1) as usize)
+        .max(incomplete.len().min(desired as usize));
+    let worker_count = (desired as usize).min(max_useful).max(1);
     for _ in 0..worker_count {
         let initial_seg = pool.pop_unclaimed_segment();
         spawn_one_worker(initial_seg);
@@ -1575,7 +1818,6 @@ async fn run_segmented_transfer(
     );
     checkpoint_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_checkpointed_bytes: u64 = pool.total_downloaded_bytes();
-    let mut checkpoints_since_sync: u32 = 0;
     let mut first_error: Option<CoreError> = None;
     let mut fallback_single_stream = false;
 
@@ -1591,10 +1833,11 @@ async fn run_segmented_transfer(
             }
             _ = max_connections_notify.notified() => {
                 if !internal_cancel.is_cancelled() && !pool.all_complete() {
-                    let desired = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+                    let user_cap = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+                    effective_max_conns.store(user_cap, Ordering::Release);
                     let current = active_workers.load(Ordering::Acquire);
-                    if desired > current {
-                        for _ in current..desired {
+                    if user_cap > current {
+                        for _ in current..user_cap {
                             if let Some(seg) = pool.acquire_next_segment() {
                                 spawn_one_worker(Some(seg));
                             } else {
@@ -1610,6 +1853,7 @@ async fn run_segmented_transfer(
                         WorkerErr::FallbackSingleStream => {
                             fallback_single_stream = true;
                         }
+                        WorkerErr::SteppedDown => continue,
                         WorkerErr::Core(core_err) => {
                             if first_error.is_none() && !matches!(core_err, CoreError::Cancelled) {
                                 first_error = Some(core_err);
@@ -1624,17 +1868,8 @@ async fn run_segmented_transfer(
                 if dl_bytes != last_checkpointed_bytes {
                     let spans = pool.snapshot_spans();
                     let snapshot_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
-                    checkpoints_since_sync = checkpoints_since_sync.saturating_add(1);
-                    let sync_ok = if checkpoints_since_sync >= 5 {
-                        checkpoints_since_sync = 0;
-                        sync_file_data(file.clone()).await.is_ok()
-                    } else {
-                        true
-                    };
-                    if sync_ok {
-                        let _ = db.checkpoint_segments_async(id, snapshot_bytes, spans).await;
-                        last_checkpointed_bytes = snapshot_bytes;
-                    }
+                    let _ = db.checkpoint_segments_async(id, snapshot_bytes, spans).await;
+                    last_checkpointed_bytes = snapshot_bytes;
                 }
             }
         }
@@ -1649,6 +1884,7 @@ async fn run_segmented_transfer(
             WorkerErr::FallbackSingleStream => {
                 fallback_single_stream = true;
             }
+            WorkerErr::SteppedDown => {}
             WorkerErr::Core(core_err) => {
                 if first_error.is_none() && !matches!(core_err, CoreError::Cancelled) {
                     first_error = Some(core_err);
@@ -1688,6 +1924,10 @@ struct SegmentWorkerShared {
     limiter: HierarchicalLimiter,
     max_retries: u32,
     retry_base_ms: u64,
+    effective_max_conns: Arc<AtomicU32>,
+    active_workers: Arc<AtomicU32>,
+    transfer_started: Instant,
+    last_step_down_ms: Arc<AtomicU64>,
 }
 
 async fn run_segment_worker(
@@ -1765,15 +2005,63 @@ async fn run_segment_worker(
             }));
         }
         if status != StatusCode::PARTIAL_CONTENT {
+            let is_rate_limited = matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            );
+            if is_rate_limited {
+                // Step down concurrency at most once per 1 s cooldown (halving toward 1).
+                // Offset by +1000ms so an immediate 429 at t=0 triggers step-down without waiting 1s.
+                let now_ms = shared.transfer_started.elapsed().as_millis() as u64 + 1000;
+                let prev_step = shared.last_step_down_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev_step) >= 1000
+                    && shared
+                        .last_step_down_ms
+                        .compare_exchange(prev_step, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let _ = shared.effective_max_conns.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| if cur > 1 { Some((cur / 2).max(1)) } else { None },
+                    );
+                }
+                let target = shared.effective_max_conns.load(Ordering::Acquire).clamp(1, 32);
+                if shared
+                    .active_workers
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        if cur > target { Some(cur - 1) } else { None }
+                    })
+                    .is_ok()
+                {
+                    shared.pool.requeue_segment(seg.clone());
+                    return Err(WorkerErr::SteppedDown);
+                }
+            }
+
             let err = CoreError::HttpStatus {
                 status: status.as_u16(),
                 message: status.canonical_reason().unwrap_or("HTTP error").to_string(),
             };
-            if err.is_retryable() && attempt < max_retries {
+            let effective_max_retries = if is_rate_limited {
+                max_retries.saturating_add(4)
+            } else {
+                max_retries
+            };
+            if err.is_retryable() && attempt < effective_max_retries {
                 attempt += 1;
-                sleep_backoff(attempt, retry_base_ms, cancel)
-                    .await
-                    .map_err(WorkerErr::Core)?;
+                if is_rate_limited
+                    && let Some(delay) = parse_retry_after(resp.headers().get(RETRY_AFTER))
+                {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(WorkerErr::Core(CoreError::Cancelled)),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    sleep_backoff(attempt, retry_base_ms, cancel)
+                        .await
+                        .map_err(WorkerErr::Core)?;
+                }
                 continue;
             }
             return Err(WorkerErr::Core(err));
@@ -1805,20 +2093,41 @@ async fn run_segment_worker(
             }));
         }
 
-        // Stream chunks and flush slabs via positional writes offloaded to `spawn_blocking`.
+        // Stream chunks and double-buffer 256 KiB slabs so TCP reads overlap with previous disk write.
         let mut stream = resp.bytes_stream();
         let mut stream_error: Option<CoreError> = None;
         slab.clear();
+        let mut spare_slab: Option<Vec<u8>> = None;
+        let mut in_flight_write: Option<tokio::task::JoinHandle<Result<(Vec<u8>, usize), CoreError>>> =
+            None;
+        let mut in_flight_bytes: u64 = 0;
 
         loop {
             let next_item = tokio::select! {
                 _ = cancel.cancelled() => {
+                    let _ = finish_in_flight_write(
+                        &mut in_flight_write,
+                        &mut in_flight_bytes,
+                        &mut spare_slab,
+                        seg,
+                    )
+                    .await;
                     if !slab.is_empty() {
                         let _ = flush_slab_async(file, seg, slab).await;
                     }
                     return Err(WorkerErr::Core(CoreError::Cancelled));
                 }
-                item = stream.next() => item,
+                timed = tokio::time::timeout(STREAM_STALL_TIMEOUT, stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            stream_error = Some(CoreError::Network(
+                                "segment stream stalled for 12s; reconnecting".to_string(),
+                            ));
+                            break;
+                        }
+                    }
+                }
             };
 
             match next_item {
@@ -1844,7 +2153,7 @@ async fn run_segment_worker(
                         // range byte without hitting this branch, preserving HTTP/1.1 keep-alive.
                         let remaining_allowed = seg
                             .current_end()
-                            .saturating_sub(seg.current_committed() + slab.len() as u64);
+                            .saturating_sub(seg.current_committed() + in_flight_bytes + slab.len() as u64);
                         if remaining_allowed == 0 {
                             break;
                         }
@@ -1858,10 +2167,23 @@ async fn run_segment_worker(
                             slab.extend_from_slice(&src[..copy_len]);
                             src = &src[copy_len..];
                             if slab.len() >= WRITE_SLAB_BYTES {
-                                flush_slab_async(file, seg, slab)
-                                    .await
-                                    .map_err(WorkerErr::Core)?;
+                                finish_in_flight_write(
+                                    &mut in_flight_write,
+                                    &mut in_flight_bytes,
+                                    &mut spare_slab,
+                                    seg,
+                                )
+                                .await
+                                .map_err(WorkerErr::Core)?;
                                 if seg.current_end() < req_end && seg.is_complete() {
+                                    stolen_done = true;
+                                    break;
+                                }
+                                let (handle_opt, reserved_bytes) =
+                                    submit_slab_write(file, seg, slab, &mut spare_slab);
+                                in_flight_write = handle_opt;
+                                in_flight_bytes = reserved_bytes;
+                                if in_flight_bytes == 0 && seg.current_end() < req_end && seg.is_complete() {
                                     stolen_done = true;
                                     break;
                                 }
@@ -1880,6 +2202,15 @@ async fn run_segment_worker(
                 None => break,
             }
         }
+
+        finish_in_flight_write(
+            &mut in_flight_write,
+            &mut in_flight_bytes,
+            &mut spare_slab,
+            seg,
+        )
+        .await
+        .map_err(WorkerErr::Core)?;
 
         if !slab.is_empty() {
             flush_slab_async(file, seg, slab)
@@ -1918,6 +2249,64 @@ async fn run_segment_worker(
         return Err(WorkerErr::Core(CoreError::Network(
             "remote stream ended prematurely before segment completion".to_string(),
         )));
+    }
+}
+
+fn submit_slab_write(
+    file: &Arc<std::fs::File>,
+    seg: &ActiveSegment,
+    slab: &mut Vec<u8>,
+    spare_slab: &mut Option<Vec<u8>>,
+) -> (
+    Option<tokio::task::JoinHandle<Result<(Vec<u8>, usize), CoreError>>>,
+    u64,
+) {
+    if slab.is_empty() {
+        return (None, 0);
+    }
+    let Some((offset, allowed)) = seg.reserve_write(slab.len()) else {
+        slab.clear();
+        return (None, 0);
+    };
+    let next_buf = spare_slab
+        .take()
+        .unwrap_or_else(|| Vec::with_capacity(WRITE_SLAB_BYTES));
+    let buf = std::mem::replace(slab, next_buf);
+    let file_clone = file.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        write_all_at(&file_clone, offset, &buf[..allowed]).map_err(CoreError::Io)?;
+        Ok((buf, allowed))
+    });
+    (Some(handle), allowed as u64)
+}
+
+async fn finish_in_flight_write(
+    in_flight_write: &mut Option<tokio::task::JoinHandle<Result<(Vec<u8>, usize), CoreError>>>,
+    in_flight_bytes: &mut u64,
+    spare_slab: &mut Option<Vec<u8>>,
+    seg: &ActiveSegment,
+) -> Result<(), CoreError> {
+    let Some(handle) = in_flight_write.take() else {
+        return Ok(());
+    };
+    *in_flight_bytes = 0;
+    match handle.await {
+        Ok(Ok((mut recycled, allowed))) => {
+            recycled.clear();
+            if spare_slab.is_none() {
+                *spare_slab = Some(recycled);
+            }
+            seg.commit_write(allowed);
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            seg.rollback_reserved();
+            Err(err)
+        }
+        Err(join_err) => {
+            seg.rollback_reserved();
+            Err(CoreError::Internal(join_err.to_string()))
+        }
     }
 }
 
@@ -1989,6 +2378,7 @@ async fn run_single_stream_transfer(
     telemetry: &Arc<ActiveTelemetry>,
     cancel: &CancellationToken,
     cfg: &SupervisorConfig,
+    mut initial_response: Option<reqwest::Response>,
 ) -> Result<(), CoreError> {
     struct ActiveConnGuard<'a>(&'a ActiveTelemetry);
     impl Drop for ActiveConnGuard<'_> {
@@ -2006,10 +2396,11 @@ async fn run_single_stream_transfer(
             break Err(CoreError::Cancelled);
         }
 
-        let headers = apply_request_headers(HeaderMap::new(), &rec.headers, &rec.cookies, &url);
-        let resp =
-            match send_http_with_auth(client, Method::GET, &url, headers, proxy, Some(vault)).await
-            {
+        let resp = if let Some(warm_resp) = initial_response.take() {
+            warm_resp
+        } else {
+            let headers = apply_request_headers(HeaderMap::new(), &rec.headers, &rec.cookies, &url);
+            match send_http_with_auth(client, Method::GET, &url, headers, proxy, Some(vault)).await {
                 Ok(r) => r,
                 Err(err) => {
                     if err.is_retryable() && attempt < cfg.max_retries {
@@ -2019,7 +2410,8 @@ async fn run_single_stream_transfer(
                     }
                     break Err(err);
                 }
-            };
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -2275,4 +2667,27 @@ async fn adopt_media_scratch_dir(prior_scratch: &Path, new_scratch: &Path) -> Re
     }
     let _ = tokio::fs::remove_dir_all(&prior_eff).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_retry_after_delta_and_http_date() {
+        assert_eq!(
+            parse_retry_after(Some(&HeaderValue::from_static("0"))),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            parse_retry_after(Some(&HeaderValue::from_static("5"))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after(Some(&HeaderValue::from_static("120"))),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parse_retry_after(Some(&HeaderValue::from_static("bogus"))), None);
+        assert_eq!(parse_retry_after(None), None);
+    }
 }

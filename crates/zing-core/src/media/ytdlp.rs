@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -45,6 +46,158 @@ const MAX_YTDLP_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_YTDLP_STDERR_BYTES: usize = 8192;
 /// Maximum playlist items surfaced by `media.probe_playlist`.
 const MAX_PLAYLIST_ENTRIES: usize = 200;
+/// Maximum number of cached `--dump-single-json` blobs kept for `--load-info-json` reuse.
+const YTDLP_INFO_CACHE_MAX_ENTRIES: usize = 8;
+/// Maximum age of a cached `yt-dlp` info-json entry before re-extraction is required.
+const YTDLP_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Maximum size of a single cached `yt-dlp` info-json blob (8 MiB).
+const YTDLP_INFO_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Fixed HTTP range chunk size passed to `yt-dlp` to bypass single-stream YouTube throttling.
+const YTDLP_HTTP_CHUNK_SIZE: &str = "10M";
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct YtDlpInfoCacheKey {
+    url: String,
+    context_hash: String,
+}
+
+struct YtDlpCachedInfo {
+    json_bytes: Arc<Vec<u8>>,
+    inserted_at: Instant,
+}
+
+static YTDLP_INFO_CACHE: LazyLock<Mutex<HashMap<YtDlpInfoCacheKey, YtDlpCachedInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn ytdlp_info_cache_key(
+    url: &str,
+    proxy: Option<&ProxyConfig>,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+) -> YtDlpInfoCacheKey {
+    let mut ctx = String::new();
+    if let Some(p) = proxy {
+        ctx.push_str(&format!(
+            "p={:?}:{}:{}:{};",
+            p.kind,
+            p.host,
+            p.port,
+            p.username.as_deref().unwrap_or("")
+        ));
+    }
+    let mut sorted_hdrs: Vec<(&str, &str)> = headers
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "referer" | "origin" | "user-agent" | "accept-language"
+            )
+        })
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    sorted_hdrs.sort_unstable();
+    for (k, v) in sorted_hdrs {
+        ctx.push_str(&format!("h={}={};", k.to_ascii_lowercase(), v));
+    }
+    let mut sorted_cookies: Vec<(&str, &str, &str, &str)> = cookies
+        .iter()
+        .map(|c| (c.domain.as_str(), c.path.as_str(), c.name.as_str(), c.value.as_str()))
+        .collect();
+    sorted_cookies.sort_unstable();
+    for (d, p, n, v) in sorted_cookies {
+        ctx.push_str(&format!("c={d}:{p}:{n}={v};"));
+    }
+    YtDlpInfoCacheKey {
+        url: url.to_string(),
+        context_hash: compute_stream_key(&ctx),
+    }
+}
+
+fn cache_ytdlp_info_json(key: YtDlpInfoCacheKey, json_bytes: Vec<u8>) {
+    if json_bytes.len() > YTDLP_INFO_CACHE_MAX_BYTES {
+        return;
+    }
+    let Ok(mut cache) = YTDLP_INFO_CACHE.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.inserted_at) < YTDLP_INFO_CACHE_TTL);
+    if cache.len() >= YTDLP_INFO_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.inserted_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        key,
+        YtDlpCachedInfo {
+            json_bytes: Arc::new(json_bytes),
+            inserted_at: now,
+        },
+    );
+}
+
+fn get_cached_ytdlp_info_json(key: &YtDlpInfoCacheKey) -> Option<Arc<Vec<u8>>> {
+    let Ok(mut cache) = YTDLP_INFO_CACHE.lock() else {
+        return None;
+    };
+    let now = Instant::now();
+    if let Some(entry) = cache.get(key) {
+        if now.duration_since(entry.inserted_at) < YTDLP_INFO_CACHE_TTL {
+            return Some(entry.json_bytes.clone());
+        }
+        cache.remove(key);
+    }
+    None
+}
+
+fn invalidate_cached_ytdlp_info_json(key: &YtDlpInfoCacheKey) {
+    if let Ok(mut cache) = YTDLP_INFO_CACHE.lock() {
+        cache.remove(key);
+    }
+}
+
+/// RAII temporary `yt-dlp` `--load-info-json` file stored with restricted owner-only ACLs.
+struct TempInfoJsonFile {
+    path: PathBuf,
+}
+
+impl TempInfoJsonFile {
+    fn create(dir: &Path, json_bytes: &[u8]) -> Result<Self, CoreError> {
+        let eff_dir = to_windows_extended_path(dir);
+        std::fs::create_dir_all(&eff_dir)?;
+        let path = dir.join(format!(".zing_info_{}.json", uuid::Uuid::now_v7()));
+        let eff_path = to_windows_extended_path(&path);
+        let mut file = create_restricted_file(&eff_path)?;
+        file.write_all(json_bytes)?;
+        file.sync_data()?;
+        drop(file);
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempInfoJsonFile {
+    fn drop(&mut self) {
+        let eff = to_windows_extended_path(&self.path);
+        for attempt in 0..6u32 {
+            match std::fs::remove_file(&eff) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 5 => {
+                    std::thread::sleep(Duration::from_millis(15 * u64::from(attempt + 1)));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
 
 /// Live hierarchical rate budget shared across concurrent `yt-dlp` downloads.
 #[derive(Debug, Clone)]
@@ -1036,9 +1189,17 @@ pub async fn extract_ytdlp_manifest(
 
     let raw: YtDlpManifestRaw = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| CoreError::Media(format!("invalid JSON from yt-dlp: {e}")))?;
-    drop(stdout_bytes);
 
+    // Cache only real extractor payloads (containing `webpage_url` and direct HTTP stream URLs)
+    // and skip caching during ephemeral sessions so `--load-info-json` avoids a duplicate extract.
+    let cacheable = !ephemeral_session && is_cacheable_ytdlp_manifest(&raw, stdout_bytes.len());
     let summary = parse_ytdlp_manifest_raw(raw, &safe_url, title_hint)?;
+    if cacheable {
+        let key = ytdlp_info_cache_key(parsed_url.as_str(), proxy, headers, cookies);
+        cache_ytdlp_info_json(key, stdout_bytes);
+    } else {
+        drop(stdout_bytes);
+    }
     if !summary.drm_protected
         && summary.video_variants.is_empty()
         && summary.audio_tracks.is_empty()
@@ -1348,10 +1509,14 @@ struct YtDlpFormatRaw {
     language: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     format_note: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct YtDlpManifestRaw {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    webpage_url: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     title: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -1380,6 +1545,19 @@ pub fn parse_ytdlp_manifest_slice(
     let raw: YtDlpManifestRaw = serde_json::from_slice(bytes)
         .map_err(|e| CoreError::Media(format!("invalid JSON from yt-dlp: {e}")))?;
     parse_ytdlp_manifest_raw(raw, safe_url, title_hint)
+}
+
+fn is_cacheable_ytdlp_manifest(raw: &YtDlpManifestRaw, byte_len: usize) -> bool {
+    byte_len <= YTDLP_INFO_CACHE_MAX_BYTES
+        && raw
+            .webpage_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && raw.formats.iter().any(|f| {
+            f.url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+        })
 }
 
 /// Pure JSON parser converting `yt-dlp --dump-single-json` output into `MediaManifestSummary`.
@@ -1954,6 +2132,7 @@ pub async fn run_ytdlp_download(
     cookies: &[CookieSpec],
     ephemeral_session: bool,
     rate_budget: &YtDlpRateBudget,
+    max_connections_live: &Arc<AtomicU32>,
     db: &StateDb,
     checkpoint_interval_ms: u64,
     telemetry: &Arc<ActiveTelemetry>,
@@ -2039,16 +2218,26 @@ pub async fn run_ytdlp_download(
         resolve_ffmpeg_binary_in(ffmpeg_path_cfg, managed_dir).map(|(p, _)| p),
     )?;
 
-    let mut final_output_path: Option<PathBuf> = None;
+    let mut final_output_path: Option<PathBuf>;
     let mut current_state = DownloadState::Downloading;
     let mut last_checkpoint = Instant::now();
     let checkpoint_dur = Duration::from_millis(checkpoint_interval_ms.max(200));
     let final_nonce = generate_ytdlp_final_nonce();
     let final_print_tpl = format!("after_move:ZING_FINAL_{final_nonce}|%(filepath)s");
+    let info_cache_key = ytdlp_info_cache_key(parsed_url.as_str(), proxy, headers, cookies);
+    let mut cached_info_json = if ephemeral_session {
+        None
+    } else {
+        get_cached_ytdlp_info_json(&info_cache_key)
+    };
 
-    // Loop allows seamless `--continue` restart when global/queue/item speed limits change mid-download.
+    // Loop allows seamless `--continue` restart when global/queue/item speed limits change mid-download,
+    // or fallback to live `-- <url>` extraction if cached `--load-info-json` fails.
     let (status, stderr_text) = 'spawn_loop: loop {
+        final_output_path = None;
         let spawned_limit_bps = rate_budget.effective_limit_bps();
+        let frag_conns = max_connections_live.load(Ordering::Relaxed).clamp(1, 8);
+        telemetry.active_connections.store(frag_conns, Ordering::Relaxed);
 
         let mut cmd = Command::new(&ytdlp_bin);
         cmd.args([
@@ -2057,6 +2246,10 @@ pub async fn run_ytdlp_download(
             "--progress",
             "--newline",
             "--continue",
+            "--concurrent-fragments",
+            &frag_conns.to_string(),
+            "--http-chunk-size",
+            YTDLP_HTTP_CHUNK_SIZE,
             "--progress-template",
             "download:ZING_DL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
             "--progress-template",
@@ -2123,15 +2316,23 @@ pub async fn run_ytdlp_download(
             managed_dir,
         )?;
 
+        let _info_json_guard = match cached_info_json.as_deref() {
+            Some(bytes) => Some(TempInfoJsonFile::create(&private_cookie_temp_dir(), bytes)?),
+            None => None,
+        };
+        let used_info_json = _info_json_guard.is_some();
+
         cmd.current_dir(&scratch_dir)
             .arg("-P")
             .arg(format_ytdlp_home_path_arg(&scratch_dir))
             .arg("-o")
-            .arg("output.%(ext)s")
-            .arg("--")
-            .arg(parsed_url.as_str())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg("output.%(ext)s");
+        if let Some(ref info_guard) = _info_json_guard {
+            cmd.arg("--load-info-json").arg(info_guard.path());
+        } else {
+            cmd.arg("--").arg(parsed_url.as_str());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let (mut child, mut job_guard) = spawn_in_kill_on_close_job(&mut cmd).map_err(|e| {
             CoreError::Media(format!(
@@ -2375,6 +2576,20 @@ pub async fn run_ytdlp_download(
             res = child.wait() => res.map_err(|e| CoreError::Media(format!("yt-dlp wait error: {e}")))?,
         };
         let stderr_text = stderr_task.await.unwrap_or_default();
+        if !status.success()
+            && used_info_json
+            && !stderr_indicates_drm(&stderr_text)
+            && !stderr_indicates_ffmpeg_missing(&stderr_text)
+        {
+            tracing::debug!(
+                url = %redact_url_userinfo(parsed_url.as_str()),
+                exit_code = status.code().unwrap_or(-1),
+                "yt-dlp --load-info-json failed; invalidating cache and retrying live extraction"
+            );
+            invalidate_cached_ytdlp_info_json(&info_cache_key);
+            cached_info_json = None;
+            continue 'spawn_loop;
+        }
         break (status, stderr_text);
     };
     telemetry.active_connections.store(0, Ordering::Relaxed);
@@ -2849,5 +3064,60 @@ mod tests {
         assert!(summary.subtitle_tracks.iter().any(|s| s.track_id == "es"));
         assert!(summary.subtitle_tracks.iter().any(|s| s.track_id == "auto:en"));
         assert!(!summary.subtitle_tracks.iter().any(|s| s.language == "tlh-unused"));
+    }
+
+    #[test]
+    fn ytdlp_info_cache_bounds_ttl_and_live_url_gating() {
+        let mock_no_url = br#"{
+            "title": "Mock Video",
+            "formats": [
+                {"format_id": "137", "vcodec": "avc1", "acodec": "none", "ext": "mp4", "height": 1080}
+            ]
+        }"#;
+        let parsed_mock: YtDlpManifestRaw = serde_json::from_slice(mock_no_url).unwrap();
+        assert!(
+            !is_cacheable_ytdlp_manifest(&parsed_mock, mock_no_url.len()),
+            "responses without webpage_url and direct format url must not be cached"
+        );
+
+        let real_like = br#"{
+            "webpage_url": "https://www.youtube.com/watch?v=cachetest",
+            "title": "Real Video",
+            "formats": [
+                {"format_id": "137", "vcodec": "avc1", "acodec": "none", "ext": "mp4", "height": 1080, "url": "https://rr1.googlevideo.com/videoplayback?id=1"}
+            ]
+        }"#;
+        let parsed_real: YtDlpManifestRaw = serde_json::from_slice(real_like).unwrap();
+        assert!(is_cacheable_ytdlp_manifest(&parsed_real, real_like.len()));
+
+        let headers = HashMap::new();
+        let mut keys = Vec::new();
+        for idx in 0..=YTDLP_INFO_CACHE_MAX_ENTRIES {
+            let k = ytdlp_info_cache_key(
+                &format!("https://example.invalid/watch?v=unit_{idx}"),
+                None,
+                &headers,
+                &[],
+            );
+            cache_ytdlp_info_json(k.clone(), real_like.to_vec());
+            keys.push(k);
+            // Tiny sleep so timestamps strictly order eviction of the oldest entry.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(get_cached_ytdlp_info_json(&keys[0]).is_none(), "oldest entry evicted");
+        assert!(get_cached_ytdlp_info_json(&keys[1]).is_some());
+        invalidate_cached_ytdlp_info_json(&keys[1]);
+        assert!(get_cached_ytdlp_info_json(&keys[1]).is_none());
+
+        let temp_dir = std::env::temp_dir().join(format!("zing_info_test_{}", uuid::Uuid::now_v7()));
+        let guard = TempInfoJsonFile::create(&temp_dir, real_like).expect("create info json file");
+        let path = guard.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), real_like);
+        drop(guard);
+        assert!(!path.exists(), "TempInfoJsonFile must delete on drop");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        for k in keys {
+            invalidate_cached_ytdlp_info_json(&k);
+        }
     }
 }

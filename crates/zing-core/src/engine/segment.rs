@@ -26,6 +26,7 @@ pub struct ActiveSegment {
     end_atomic: AtomicU64,
     active_atomic: AtomicBool,
     recent_bps: AtomicU64,
+    last_progress_ms: AtomicU64,
     created_at: Instant,
 }
 
@@ -43,12 +44,21 @@ impl ActiveSegment {
             end_atomic: AtomicU64::new(end_byte),
             active_atomic: AtomicBool::new(false),
             recent_bps: AtomicU64::new(0),
+            last_progress_ms: AtomicU64::new(0),
             created_at: Instant::now(),
         }
     }
 
+    fn mark_progress(&self) {
+        self.last_progress_ms
+            .store(self.created_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
     pub fn set_active(&self, active: bool) {
         self.active_atomic.store(active, Ordering::Relaxed);
+        if active {
+            self.mark_progress();
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -57,6 +67,7 @@ impl ActiveSegment {
 
     pub fn update_speed_sample(&self, bps: u64) {
         self.recent_bps.store(bps, Ordering::Relaxed);
+        self.mark_progress();
     }
 
     pub fn current_committed(&self) -> u64 {
@@ -105,6 +116,7 @@ impl ActiveSegment {
             guard.committed = (guard.committed + written_len as u64).min(guard.end);
             self.committed_atomic
                 .store(guard.committed, Ordering::Release);
+            self.mark_progress();
         }
     }
 
@@ -156,8 +168,17 @@ impl ActiveSegment {
                 bps = (done as f64 / elapsed) as u64;
             }
         }
-        // Treat unknown/zero-throughput active sockets as slow so stalled segments get priority.
-        let effective_bps = bps.max(16 * 1024) as f64;
+        // Treat unknown/zero-throughput active sockets as slow, and exponentially decay apparent
+        // throughput when an active segment stalls for >= 2s so healthy workers steal its range.
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let last_ms = self.last_progress_ms.load(Ordering::Relaxed);
+        let stalled_secs = now_ms.saturating_sub(last_ms) as f64 / 1000.0;
+        let base_bps = bps.max(16 * 1024) as f64;
+        let effective_bps = if self.is_active() && stalled_secs >= 2.0 {
+            (base_bps / (1.0 + stalled_secs * 4.0)).max(1024.0)
+        } else {
+            base_bps
+        };
         Some((remaining as f64 / effective_bps, remaining))
     }
 
@@ -392,6 +413,21 @@ impl SegmentPool {
         self.try_steal_locked(&mut guard)
     }
 
+    /// Returns a segment's uncommitted range back to the front of the unclaimed queue so a
+    /// surviving worker picks it up after a worker exits (e.g. HTTP 429/503 step-down).
+    pub fn requeue_segment(&self, seg: Arc<ActiveSegment>) {
+        seg.rollback_reserved();
+        seg.set_active(false);
+        if seg.is_complete() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.unclaimed.iter().any(|s| s.index == seg.index)
+        {
+            guard.unclaimed.push_front(seg);
+        }
+    }
+
     /// Attempts to steal the upper half of the slowest remaining active segment (> 512 KiB left).
     /// Holds `self.state` across `donor.try_bisect()` and pushing the stolen twin so
     /// `snapshot_spans()` can never observe a shrunk donor without its stolen counterpart.
@@ -533,5 +569,38 @@ mod tests {
 
         stealer.join().expect("stealer thread finished");
         assert!(pool.total_segments_count() > 2);
+    }
+
+    #[test]
+    fn requeue_segment_and_zombie_stall_decay_prioritize_stalled_donor() {
+        let pool = SegmentPool::new_partitioned(8 * 1024 * 1024, 2);
+        let seg0 = pool.pop_unclaimed_segment().expect("seg0");
+        let seg1 = pool.pop_unclaimed_segment().expect("seg1");
+        seg0.set_active(true);
+        seg1.set_active(true);
+        seg0.update_speed_sample(10 * 1024 * 1024);
+        seg1.update_speed_sample(10 * 1024 * 1024);
+
+        // Simulate `seg0` stalling for > 2 seconds while `seg1` stays freshly updated.
+        seg0.last_progress_ms.store(0, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        seg1.update_speed_sample(10 * 1024 * 1024);
+
+        let (est0, _) = seg0.estimated_remaining_secs().expect("est0");
+        let (est1, _) = seg1.estimated_remaining_secs().expect("est1");
+        assert!(
+            est0 > est1 * 4.0,
+            "stalled zombie segment should have much larger estimated remaining secs ({est0} vs {est1})"
+        );
+
+        let stolen = pool.try_steal_segment().expect("steal stalled seg0");
+        assert_eq!(stolen.start_byte, 2 * 1024 * 1024);
+
+        // Requeuing a stepped-down incomplete segment returns it to unclaimed without duplication.
+        pool.requeue_segment(stolen.clone());
+        pool.requeue_segment(stolen.clone());
+        let reacquired = pool.pop_unclaimed_segment().expect("reacquire");
+        assert_eq!(reacquired.index, stolen.index);
+        assert!(pool.pop_unclaimed_segment().is_none());
     }
 }

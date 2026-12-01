@@ -444,8 +444,9 @@ pub fn run() {
         .difference(StateFlags::VISIBLE)
         .difference(StateFlags::MAXIMIZED);
 
-    // Bound Tokio worker threads (max 4) and blocking pool (max 16) so 8–24 thread CPUs
-    // do not spawn 16+ idle worker stacks & per-thread `mimalloc` arenas.
+    // Bound Tokio worker threads (max 4) and blocking pool (max 64) so 8–24 thread CPUs
+    // avoid excess worker stacks while 2–4 concurrent downloads × 16–32 workers can overlap
+    // blocking disk I/O without head-of-line queuing stalls.
     let worker_threads = 4.min(
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -453,7 +454,7 @@ pub fn run() {
     );
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
-        .max_blocking_threads(16)
+        .max_blocking_threads(64)
         .thread_keep_alive(std::time::Duration::from_secs(15))
         .thread_stack_size(1024 * 1024)
         .enable_all()

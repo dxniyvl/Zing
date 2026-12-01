@@ -289,10 +289,37 @@ pub async fn probe_url_with_context(
     proxy: Option<&ProxyConfig>,
     vault: Option<&CredentialVault>,
 ) -> Result<ProbeResult, CoreError> {
+    let (meta, _) = probe_url_with_context_and_stream(
+        client,
+        raw_url,
+        custom_headers,
+        cookies,
+        ftp_mode,
+        proxy,
+        vault,
+    )
+    .await?;
+    Ok(meta)
+}
+
+/// Full-context URL probe that also retains an open `200 OK` HTTP body stream when the server
+/// ignores `Range` during GET fallback, letting single-stream downloads start without re-handshaking.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_url_with_context_and_stream(
+    client: &Client,
+    raw_url: &str,
+    custom_headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    ftp_mode: FtpMode,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<(ProbeResult, Option<Response>), CoreError> {
     let mut parsed = parse_and_validate_url(raw_url)?;
     if matches!(parsed.scheme(), "ftp" | "ftps") {
         crate::net::auth::apply_basic_auth_header_to_ftp_url(&mut parsed, custom_headers);
-        return probe_ftp(&parsed, ftp_mode, proxy, vault).await;
+        return probe_ftp(&parsed, ftp_mode, proxy, vault)
+            .await
+            .map(|meta| (meta, None));
     }
 
     let req_headers = apply_request_headers(HeaderMap::new(), custom_headers, cookies, &parsed);
@@ -335,7 +362,7 @@ pub async fn probe_url_with_context(
     if !fallback_needed
         && let Some(meta) = head_meta
     {
-        return Ok(meta);
+        return Ok((meta, None));
     }
 
     // Fallback: GET with Range: bytes=0-0
@@ -357,7 +384,7 @@ pub async fn probe_url_with_context(
             let mut meta = extract_probe_from_response(&get_resp, false);
             meta.total_bytes = Some(0);
             meta.resumable = false;
-            return Ok(meta);
+            return Ok((meta, None));
         }
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
@@ -380,12 +407,22 @@ pub async fn probe_url_with_context(
     // We explicitly sent `Range: bytes=0-0`; if the server returned 200 OK instead of 206,
     // it ignored Range requests even if it advertised `Accept-Ranges: bytes`.
     meta.resumable = is_partial;
-    // Drain the 1-byte `206` probe body so hyper returns the warm keep-alive TCP+TLS socket to the pool.
-    if is_partial && get_resp.content_length().is_some_and(|len| len <= 64) {
-        let _ = get_resp.bytes().await;
+    // Drain the 1-byte `206` probe body so hyper returns the warm keep-alive socket to the pool,
+    // or retain the already-open `200 OK` body stream for single-stream downloads to avoid a
+    // second GET + TLS roundtrip.
+    let retained_stream = if is_partial {
+        if get_resp.content_length().is_some_and(|len| len <= 64) {
+            let _ = get_resp.bytes().await;
+        } else {
+            drop(get_resp);
+        }
+        None
+    } else if status == StatusCode::OK && (!meta.resumable || meta.total_bytes.is_none()) {
+        Some(get_resp)
     } else {
         drop(get_resp);
-    }
+        None
+    };
 
     if let Some(head) = head_meta {
         if meta.total_bytes.is_none() {
@@ -402,7 +439,7 @@ pub async fn probe_url_with_context(
         }
     }
 
-    Ok(meta)
+    Ok((meta, retained_stream))
 }
 
 fn extract_probe_from_response(resp: &Response, is_partial_206: bool) -> ProbeResult {

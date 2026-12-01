@@ -311,11 +311,10 @@ pub fn claim_target_path(
                 }
                 let candidate_part = part_path_for(&candidate_final);
                 let candidate_part_fs = to_windows_extended_path(&candidate_part);
-                match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate_part_fs)
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                crate::storage::file::apply_windows_overlapped_flag(&mut opts);
+                match opts.open(&candidate_part_fs)
                 {
                     Ok(file) => {
                         // Re-check final path after claiming `.zingpart` in case a concurrent
@@ -341,11 +340,10 @@ pub fn claim_target_path(
             let fallback_final = dir.join(format!("{}_{filename}", uuid::Uuid::now_v7()));
             let fallback_part = part_path_for(&fallback_final);
             let fallback_part_fs = to_windows_extended_path(&fallback_part);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&fallback_part_fs)?;
+            let mut fallback_opts = OpenOptions::new();
+            fallback_opts.read(true).write(true).create_new(true);
+            crate::storage::file::apply_windows_overlapped_flag(&mut fallback_opts);
+            let file = fallback_opts.open(&fallback_part_fs)?;
             Ok(ClaimedTarget {
                 final_path: fallback_final,
                 part_path: fallback_part,
@@ -364,6 +362,7 @@ pub fn claim_target_path(
                 // truncating or writing into an actively running `.zingpart`.
                 opts.share_mode(0x0000_0001);
             }
+            crate::storage::file::apply_windows_overlapped_flag(&mut opts);
             let file = opts.open(&desired_part_fs).map_err(|e| {
                 if e.raw_os_error() == Some(32) {
                     CoreError::FileConflict {
@@ -387,11 +386,10 @@ pub fn claim_target_path(
                     path: desired.to_string_lossy().into_owned(),
                 });
             }
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&desired_part_fs)
+            let mut prompt_opts = OpenOptions::new();
+            prompt_opts.read(true).write(true).create_new(true);
+            crate::storage::file::apply_windows_overlapped_flag(&mut prompt_opts);
+            match prompt_opts.open(&desired_part_fs)
             {
                 Ok(file) => {
                     if desired_fs.exists() {
@@ -423,6 +421,7 @@ pub fn claim_target_path(
                 use std::os::windows::fs::OpenOptionsExt;
                 opts.share_mode(0x0000_0001);
             }
+            crate::storage::file::apply_windows_overlapped_flag(&mut opts);
             match opts.open(&desired_part_fs) {
                 Ok(file) => {
                     let existing_part_len = file.metadata()?.len();
@@ -443,11 +442,10 @@ pub fn claim_target_path(
                             path: desired.to_string_lossy().into_owned(),
                         });
                     }
-                    match OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&desired_part_fs)
+                    let mut resume_opts = OpenOptions::new();
+                    resume_opts.read(true).write(true).create_new(true);
+                    crate::storage::file::apply_windows_overlapped_flag(&mut resume_opts);
+                    match resume_opts.open(&desired_part_fs)
                     {
                         Ok(file) => {
                             if desired_fs.exists() {

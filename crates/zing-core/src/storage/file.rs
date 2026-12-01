@@ -79,6 +79,23 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Applies Windows `FILE_FLAG_OVERLAPPED` so concurrent segment workers perform parallel
+/// positioned I/O without acquiring the kernel's per-file synchronous lock.
+pub(crate) fn apply_windows_overlapped_flag(opts: &mut OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        opts.custom_flags(FILE_FLAG_OVERLAPPED);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = opts;
+    }
+}
+
+const EXFAT_SET_LEN_GUARD_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Applies NTFS sparse mode and logical EOF pre-allocation to an already-opened `.zingpart` handle.
 pub fn configure_part_file(
     file: File,
@@ -86,11 +103,15 @@ pub fn configure_part_file(
     resume: bool,
 ) -> Result<File, CoreError> {
     #[cfg(windows)]
-    try_mark_sparse(&file);
+    let sparse_ok = try_mark_sparse(&file);
+    #[cfg(not(windows))]
+    let sparse_ok = true;
 
     if let Some(len) = total_bytes {
         let current_len = file.metadata()?.len();
-        if !resume || current_len != len {
+        if (!resume || current_len != len)
+            && (sparse_ok || len <= EXFAT_SET_LEN_GUARD_BYTES || current_len > len)
+        {
             file.set_len(len)?;
         }
     }
@@ -110,39 +131,125 @@ pub fn prepare_part_file(
         std::fs::create_dir_all(parent)?;
     }
 
-    let file = OpenOptions::new()
-        .read(true)
+    let mut opts = OpenOptions::new();
+    opts.read(true)
         .write(true)
         .create(true)
-        .truncate(!resume)
-        .open(&eff_path)?;
+        .truncate(!resume);
+    apply_windows_overlapped_flag(&mut opts);
+    let file = opts.open(&eff_path)?;
 
     configure_part_file(file, total_bytes, resume)
 }
 
 #[cfg(windows)]
-fn try_mark_sparse(file: &File) {
+struct OverlappedEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OverlappedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateEventW` and is owned exclusively by this wrapper.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn with_thread_local_overlapped<F, R>(offset: u64, f: F) -> R
+where
+    F: FnOnce(&mut windows_sys::Win32::System::IO::OVERLAPPED) -> R,
+{
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
+
+    std::thread_local! {
+        static THREAD_OV_EVENT: OverlappedEvent = OverlappedEvent({
+            // SAFETY: Creating an unnamed manual-reset initially-unsignaled Win32 event is FFI-safe.
+            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+        });
+    }
+
+    THREAD_OV_EVENT.with(|ev| {
+        if !ev.0.is_null() {
+            // SAFETY: `ev.0` is a valid manual-reset event handle owned by this thread.
+            unsafe {
+                ResetEvent(ev.0);
+            }
+        }
+        // SAFETY: Zero-initializing `OVERLAPPED` is valid for Win32 overlapped I/O.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.Anonymous.Anonymous.Offset = offset as u32;
+        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        ov.hEvent = ev.0;
+        f(&mut ov)
+    })
+}
+
+#[cfg(windows)]
+fn set_sparse_state(file: &File, enable: bool) -> bool {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, HANDLE};
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult};
 
     // Standard WinIoCtl value: CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[repr(C)]
+    struct FileSetSparseBuffer {
+        set_sparse: u8,
+    }
+
+    let buf = FileSetSparseBuffer {
+        set_sparse: u8::from(enable),
+    };
     let mut bytes_returned: u32 = 0;
 
-    // SAFETY: `file.as_raw_handle()` is a valid open file handle for the duration of the call,
-    // and `FSCTL_SET_SPARSE` takes no input/output buffers. Failure is non-fatal (e.g. FAT32/exFAT).
-    unsafe {
-        let _ = DeviceIoControl(
-            file.as_raw_handle() as HANDLE,
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        );
+    with_thread_local_overlapped(0, |ov| {
+        // SAFETY: `file.as_raw_handle()` is valid, `buf` is POD for `FSCTL_SET_SPARSE`, and
+        // passing `OVERLAPPED` supports both synchronous and `FILE_FLAG_OVERLAPPED` handles.
+        unsafe {
+            let ok = DeviceIoControl(
+                file.as_raw_handle() as HANDLE,
+                FSCTL_SET_SPARSE,
+                (&buf as *const FileSetSparseBuffer).cast(),
+                std::mem::size_of::<FileSetSparseBuffer>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                ov,
+            );
+            if ok != 0 {
+                return true;
+            }
+            if GetLastError() == ERROR_IO_PENDING {
+                return GetOverlappedResult(
+                    file.as_raw_handle() as HANDLE,
+                    ov,
+                    &mut bytes_returned,
+                    1,
+                ) != 0;
+            }
+            false
+        }
+    })
+}
+
+#[cfg(windows)]
+fn try_mark_sparse(file: &File) -> bool {
+    set_sparse_state(file, true)
+}
+
+/// Clears the NTFS sparse file attribute once all byte ranges have been written cleanly.
+pub fn clear_sparse_flag(file: &File) {
+    #[cfg(windows)]
+    {
+        let _ = set_sparse_state(file, false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
     }
 }
 
@@ -150,17 +257,51 @@ fn try_mark_sparse(file: &File) {
 pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, HANDLE};
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+        let handle = file.as_raw_handle() as HANDLE;
         while !data.is_empty() {
-            let written = file.seek_write(data, offset)?;
-            if written == 0 {
+            let chunk_len = data.len().min(u32::MAX as usize) as u32;
+            let mut written: u32 = 0;
+            let res: std::io::Result<u32> = with_thread_local_overlapped(offset, |ov| {
+                // SAFETY: `handle` is open and `data` remains valid until synchronous or overlapped completion.
+                unsafe {
+                    let ok = WriteFile(
+                        handle,
+                        data.as_ptr(),
+                        chunk_len,
+                        &mut written,
+                        ov,
+                    );
+                    if ok != 0 {
+                        Ok(written)
+                    } else {
+                        let err = GetLastError();
+                        if err == ERROR_IO_PENDING {
+                            let wait_ok = GetOverlappedResult(handle, ov, &mut written, 1);
+                            if wait_ok != 0 {
+                                Ok(written)
+                            } else {
+                                Err(std::io::Error::last_os_error())
+                            }
+                        } else {
+                            Err(std::io::Error::from_raw_os_error(err as i32))
+                        }
+                    }
+                }
+            });
+            let n = res? as usize;
+            if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "failed to write whole buffer at offset",
                 ));
             }
-            data = &data[written..];
-            offset += written as u64;
+            data = &data[n..];
+            offset += n as u64;
         }
         Ok(())
     }
@@ -176,8 +317,51 @@ pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::R
 pub fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt;
-        file.seek_read(buf, offset)
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let handle = file.as_raw_handle() as HANDLE;
+        let read_len = buf.len().min(u32::MAX as usize) as u32;
+        let mut bytes_read: u32 = 0;
+
+        with_thread_local_overlapped(offset, |ov| {
+            // SAFETY: `handle` is open and `buf` remains exclusively borrowed until completion.
+            unsafe {
+                let ok = ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    read_len,
+                    &mut bytes_read,
+                    ov,
+                );
+                if ok != 0 {
+                    return Ok(bytes_read as usize);
+                }
+                let err = GetLastError();
+                if err == ERROR_HANDLE_EOF {
+                    return Ok(0);
+                }
+                if err == ERROR_IO_PENDING {
+                    let wait_ok = GetOverlappedResult(handle, ov, &mut bytes_read, 1);
+                    if wait_ok != 0 {
+                        return Ok(bytes_read as usize);
+                    }
+                    let wait_err = GetLastError();
+                    if wait_err == ERROR_HANDLE_EOF {
+                        return Ok(0);
+                    }
+                    return Err(std::io::Error::from_raw_os_error(wait_err as i32));
+                }
+                Err(std::io::Error::from_raw_os_error(err as i32))
+            }
+        })
     }
 
     #[cfg(unix)]
@@ -442,5 +626,61 @@ mod tests {
             std::fs::read(&final_path).expect("read replaced"),
             b"new-content"
         );
+    }
+
+    #[test]
+    fn concurrent_overlapped_write_and_read_at_exact_offsets() {
+        let tmp = TempDir::new().expect("tmp");
+        let part_path = tmp.path().join("concurrent.bin.zingpart");
+        let total = 8 * 256 * 1024u64;
+        let file = prepare_part_file(&part_path, Some(total), false).expect("prepare part");
+
+        std::thread::scope(|s| {
+            for idx in 0..8usize {
+                let f = file.try_clone().expect("clone handle");
+                s.spawn(move || {
+                    let payload = vec![(idx as u8).wrapping_add(17); 256 * 1024];
+                    write_all_at(&f, (idx as u64) * 256 * 1024, &payload).expect("write_all_at");
+                });
+            }
+        });
+        file.sync_data().expect("sync_data");
+
+        for idx in 0..8usize {
+            let mut buf = vec![0u8; 256 * 1024];
+            let n = read_at(&file, (idx as u64) * 256 * 1024, &mut buf).expect("read_at");
+            assert_eq!(n, 256 * 1024);
+            let expected = (idx as u8).wrapping_add(17);
+            assert!(buf.iter().all(|&b| b == expected));
+        }
+
+        // EOF read past end returns Ok(0) cleanly without erroring.
+        let mut eof_buf = [0u8; 64];
+        assert_eq!(read_at(&file, total, &mut eof_buf).expect("eof read"), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn marks_and_clears_ntfs_sparse_attribute_on_completion() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0000_0200;
+
+        let tmp = TempDir::new().expect("tmp");
+        let part_path = tmp.path().join("sparse_clear.bin.zingpart");
+        let len = 1024 * 1024u64;
+        let file = prepare_part_file(&part_path, Some(len), false).expect("prepare part");
+        let attrs_before = file.metadata().expect("meta before").file_attributes();
+        if (attrs_before & FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+            let full = vec![0xA5u8; len as usize];
+            write_all_at(&file, 0, &full).expect("write full payload");
+            clear_sparse_flag(&file);
+            file.sync_data().expect("sync");
+            let attrs_after = file.metadata().expect("meta after").file_attributes();
+            assert_eq!(
+                attrs_after & FILE_ATTRIBUTE_SPARSE_FILE,
+                0,
+                "sparse flag should clear cleanly after writing all bytes"
+            );
+        }
     }
 }

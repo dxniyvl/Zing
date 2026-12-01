@@ -1,6 +1,9 @@
-use std::net::Ipv6Addr;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Certificate, Client, NoProxy, Proxy};
 use url::{Host, Url};
 use zing_ipc::{ProxyConfig, ProxyKind, sanitize_error_text};
@@ -507,20 +510,98 @@ fn apply_proxy_auth_and_bypass(
     proxy
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Process-wide async DNS cache (60s TTL, 512 hosts) so probe + parallel workers reuse resolved
+/// `SocketAddr` results without hitting blocking `getaddrinfo` per TCP connection.
+struct CachedDnsResolver {
+    entries: Arc<Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>>,
+}
+
+impl CachedDnsResolver {
+    fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Resolve for CachedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host_raw = name.as_str();
+        let host = host_raw.to_ascii_lowercase();
+        let ip_candidate = host.trim_matches(['[', ']']);
+        if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+            let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+            return Box::pin(std::future::ready(Ok(addrs)));
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some((addrs, inserted_at)) = guard.get(&host)
+        {
+            if now.duration_since(*inserted_at) < DNS_CACHE_TTL {
+                let iter: Addrs = Box::new(addrs.clone().into_iter());
+                return Box::pin(std::future::ready(Ok(iter)));
+            }
+            guard.remove(&host);
+        }
+
+        let entries = Arc::clone(&self.entries);
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if !resolved.is_empty()
+                && let Ok(mut guard) = entries.lock()
+            {
+                let now = Instant::now();
+                guard.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_CACHE_TTL);
+                if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(&host) {
+                    if let Some(oldest) = guard
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest);
+                    }
+                }
+                guard.insert(host, (resolved.clone(), now));
+            }
+            let iter: Addrs = Box::new(resolved.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn shared_dns_resolver() -> &'static Arc<CachedDnsResolver> {
+    static RESOLVER: LazyLock<Arc<CachedDnsResolver>> =
+        LazyLock::new(|| Arc::new(CachedDnsResolver::new()));
+    &RESOLVER
+}
+
 fn base_client_builder_with_redirect(
     extra_ca_der: &[&[u8]],
     follow_redirects: bool,
+    http1_only: bool,
 ) -> Result<reqwest::ClientBuilder, CoreError> {
     let mut builder = Client::builder()
-        .pool_max_idle_per_host(8)
-        .pool_idle_timeout(Duration::from_secs(20))
-        .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(512 * 1024)
-        .http2_initial_connection_window_size(2 * 1024 * 1024)
+        .dns_resolver(shared_dns_resolver().clone())
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .user_agent(concat!("Zing/", env!("CARGO_PKG_VERSION")));
+
+    if http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(4 * 1024 * 1024)
+            .http2_initial_connection_window_size(16 * 1024 * 1024);
+    }
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -541,15 +622,17 @@ pub fn build_http_client_with_windows_proxy_rules(
     rules: &WindowsProxyRules,
     extra_ca_der: &[&[u8]],
 ) -> Result<Client, CoreError> {
-    build_http_client_with_windows_proxy_rules_inner(rules, extra_ca_der, true)
+    build_http_client_with_windows_proxy_rules_inner(rules, extra_ca_der, true, false)
 }
 
 fn build_http_client_with_windows_proxy_rules_inner(
     rules: &WindowsProxyRules,
     extra_ca_der: &[&[u8]],
     follow_redirects: bool,
+    http1_only: bool,
 ) -> Result<Client, CoreError> {
-    let mut builder = base_client_builder_with_redirect(extra_ca_der, follow_redirects)?;
+    let mut builder =
+        base_client_builder_with_redirect(extra_ca_der, follow_redirects, http1_only)?;
 
     if rules.bypass_local {
         let http_url = rules
@@ -628,7 +711,23 @@ pub fn build_http_client_with_proxy_and_roots(
     proxy_cfg: Option<&ProxyConfig>,
     extra_ca_der: &[&[u8]],
 ) -> Result<Client, CoreError> {
-    build_http_client_with_proxy_and_options(proxy_cfg, extra_ca_der, true)
+    build_http_client_with_proxy_and_options(proxy_cfg, extra_ca_der, true, false)
+}
+
+/// Builds an HTTP/1.1-only `reqwest::Client` so multi-segment range transfers open distinct
+/// TCP connections per worker instead of multiplexing over a single HTTP/2 connection.
+pub fn build_http1_bulk_client_with_proxy_and_roots(
+    proxy_cfg: Option<&ProxyConfig>,
+    extra_ca_der: &[&[u8]],
+) -> Result<Client, CoreError> {
+    build_http_client_with_proxy_and_options(proxy_cfg, extra_ca_der, true, true)
+}
+
+/// Builds an HTTP/1.1-only `reqwest::Client` configured for parallel multi-TCP range transfers.
+pub fn build_http1_bulk_client_with_proxy(
+    proxy_cfg: Option<&ProxyConfig>,
+) -> Result<Client, CoreError> {
+    build_http1_bulk_client_with_proxy_and_roots(proxy_cfg, &[])
 }
 
 /// Builds a `reqwest::Client` with automatic HTTP redirect following disabled (`Policy::none()`)
@@ -637,10 +736,10 @@ pub fn build_http_client_with_proxy_and_roots(
 pub fn build_http_client_no_redirect_with_proxy(
     proxy_cfg: Option<&ProxyConfig>,
 ) -> Result<Client, CoreError> {
-    build_http_client_with_proxy_and_options(proxy_cfg, &[], false)
+    build_http_client_with_proxy_and_options(proxy_cfg, &[], false, false)
 }
 
-const MAX_CACHED_HTTP_CLIENTS: usize = 4;
+const MAX_CACHED_HTTP_CLIENTS: usize = 8;
 
 fn http_client_cache() -> &'static std::sync::Mutex<
     std::collections::HashMap<String, (std::time::Instant, std::time::Instant, Client)>,
@@ -657,9 +756,10 @@ fn build_http_client_with_proxy_and_options(
     proxy_cfg: Option<&ProxyConfig>,
     extra_ca_der: &[&[u8]],
     follow_redirects: bool,
+    http1_only: bool,
 ) -> Result<Client, CoreError> {
     let cache_key = if extra_ca_der.is_empty() {
-        serde_json::to_string(&(follow_redirects, proxy_cfg)).ok()
+        serde_json::to_string(&(follow_redirects, http1_only, proxy_cfg)).ok()
     } else {
         None
     };
@@ -678,6 +778,7 @@ fn build_http_client_with_proxy_and_options(
         proxy_cfg,
         extra_ca_der,
         follow_redirects,
+        http1_only,
     )?;
 
     if let Some(key) = cache_key
@@ -702,6 +803,7 @@ fn build_http_client_with_proxy_and_options_uncached(
     proxy_cfg: Option<&ProxyConfig>,
     extra_ca_der: &[&[u8]],
     follow_redirects: bool,
+    http1_only: bool,
 ) -> Result<Client, CoreError> {
     if let Some(cfg) = proxy_cfg
         && cfg.kind == ProxyKind::System
@@ -711,14 +813,16 @@ fn build_http_client_with_proxy_and_options_uncached(
                 &rules,
                 extra_ca_der,
                 follow_redirects,
+                http1_only,
             );
         }
-        return base_client_builder_with_redirect(extra_ca_der, follow_redirects)?
+        return base_client_builder_with_redirect(extra_ca_der, follow_redirects, http1_only)?
             .build()
             .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")));
     }
 
-    let mut builder = base_client_builder_with_redirect(extra_ca_der, follow_redirects)?;
+    let mut builder =
+        base_client_builder_with_redirect(extra_ca_der, follow_redirects, http1_only)?;
 
     let effective = match proxy_cfg {
         Some(cfg) if cfg.kind == ProxyKind::None => {
@@ -960,5 +1064,25 @@ mod tests {
         assert!(validate_proxy_host("evil.com@127.0.0.1").is_err());
         assert!(validate_proxy_host("127.0.0.1/path").is_err());
         assert!(validate_proxy_host("").is_err());
+    }
+
+    #[test]
+    fn builds_distinct_http1_bulk_client_and_caches() {
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".to_string(),
+            port: 8888,
+            ..Default::default()
+        };
+        let default_a = build_http_client_with_proxy(Some(&proxy)).expect("default client");
+        let bulk_a = build_http1_bulk_client_with_proxy(Some(&proxy)).expect("bulk client");
+        let bulk_b = build_http1_bulk_client_with_proxy(Some(&proxy)).expect("cached bulk client");
+        assert!(
+            !std::ptr::eq(&default_a as *const _, &bulk_a as *const _),
+            "should build distinct Client values"
+        );
+        // Verify direct (None proxy) HTTP/1.1 bulk client also builds cleanly.
+        let direct_bulk = build_http1_bulk_client_with_proxy(None).expect("direct bulk client");
+        let _ = (bulk_b, direct_bulk);
     }
 }

@@ -36,11 +36,14 @@ use crate::link_refresh::{
     DEFAULT_REFRESH_TTL_MS, RefreshCandidate, score_refresh_candidate, verify_canary_integrity,
 };
 use crate::net::auth::build_basic_header;
-use crate::net::build_http_client;
+use crate::net::{build_http_client, build_http1_bulk_client};
 use crate::net::probe::{
     infer_category, percent_decode, probe_url_with_context, sanitize_windows_filename,
 };
-use crate::net::proxy::build_http_client_with_proxy;
+use crate::net::proxy::{
+    build_http_client_with_proxy, build_http_client_with_proxy_and_roots,
+    build_http1_bulk_client_with_proxy_and_roots,
+};
 use crate::scheduler::{
     PowerActionExecutor, ScheduleDecision, WindowsPowerExecutor, active_window_key,
     disarm_one_shot, evaluate_schedule_window,
@@ -72,6 +75,8 @@ pub struct EngineConfig {
     pub managed_tools_dir: Option<PathBuf>,
     /// Optional override for upstream managed tool endpoints (used in deterministic tests).
     pub tool_endpoints: Option<crate::media::ToolEndpoints>,
+    /// Optional extra DER root CA certificates trusted by HTTP clients (used in tests/private CAs).
+    pub extra_ca_der: Vec<Vec<u8>>,
 }
 
 impl EngineConfig {
@@ -92,6 +97,7 @@ impl EngineConfig {
             power_executor: WindowsPowerExecutor::arc(),
             managed_tools_dir: None,
             tool_endpoints: None,
+            extra_ca_der: Vec::new(),
         }
     }
 }
@@ -184,6 +190,7 @@ struct EngineInner {
     deno_status: Mutex<YtDlpStatusCache>,
     tools_manager: Arc<crate::media::ToolsManager>,
     client: Client,
+    bulk_client: Client,
     /// Declared BEFORE `_instance_guard` so SQLite connections close before releasing the OS mutex.
     db: StateDb,
     #[cfg(windows)]
@@ -264,7 +271,17 @@ impl DownloadEngine {
         }
 
         crate::media::ytdlp::cleanup_stale_temp_cookie_files();
-        let client = build_http_client()?;
+        let extra_ca_refs: Vec<&[u8]> = cfg.extra_ca_der.iter().map(Vec::as_slice).collect();
+        let client = if extra_ca_refs.is_empty() {
+            build_http_client()?
+        } else {
+            build_http_client_with_proxy_and_roots(None, &extra_ca_refs)?
+        };
+        let bulk_client = if extra_ca_refs.is_empty() {
+            build_http1_bulk_client()?
+        } else {
+            build_http1_bulk_client_with_proxy_and_roots(None, &extra_ca_refs)?
+        };
         let db = StateDb::open_with_save_dir(&cfg.db_path, &cfg.default_save_dir)?;
         db.recover_interrupted_on_startup()?;
         let initial_queued = db.count_queued_downloads().unwrap_or(0);
@@ -354,6 +371,7 @@ impl DownloadEngine {
             deno_status: Mutex::new(YtDlpStatusCache::default()),
             tools_manager,
             client,
+            bulk_client,
             db,
             #[cfg(windows)]
             _instance_guard: instance_guard,
@@ -3291,6 +3309,7 @@ impl EngineInner {
         ));
 
         let client = self.client.clone();
+        let bulk_client = self.bulk_client.clone();
         let default_proxy = self.default_proxy();
         let db = self.db.clone();
         let vault = self.db.vault()?;
@@ -3326,6 +3345,8 @@ impl EngineInner {
             active_ytdlp_global: self.active_ytdlp_global.clone(),
             active_ytdlp_queue,
             pending_sync_commits: self.pending_sync_commits.clone(),
+            bulk_client: Some(bulk_client),
+            extra_ca_der: self.cfg.extra_ca_der.clone(),
         };
 
         // Hold `self.running` across `tokio::spawn` and `guard.insert(id, ...)` so a fast-failing
