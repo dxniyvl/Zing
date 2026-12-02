@@ -2,7 +2,7 @@
 
 <img src="docs/assets/hero-banner.gif" alt="Zing — Native Windows download manager" width="100%" />
 
-# Zing
+# Zing Download Manager
 
 **A fast, modern Windows download manager built with Rust, Tauri v2, and SQLite.**
 
