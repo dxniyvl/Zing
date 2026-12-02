@@ -697,8 +697,14 @@ where
             return Err(CoreError::Cancelled);
         }
 
+        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
+        let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
+            Some(vault)
+        } else {
+            None
+        };
         let mut req_headers = apply_request_headers(
             reqwest::header::HeaderMap::new(),
             &scoped_hdrs,
@@ -725,7 +731,7 @@ where
                 &parsed_url,
                 req_headers,
                 proxy,
-                Some(vault),
+                scoped_vault,
             )
             .await?;
             let status = resp.status();
@@ -1162,7 +1168,7 @@ async fn run_streaming_prefix_merger(
     mut next_idx: usize,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
 ) -> Result<usize, CoreError> {
-    let total_segs = seg_paths.len();
+    let _total_segs = seg_paths.len();
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<std::io::BufWriter<std::fs::File>> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -1242,9 +1248,10 @@ async fn run_streaming_prefix_merger(
         .map_err(|e| CoreError::Internal(format!("prefix merge flush panicked: {e}")))??;
     }
 
-    if next_idx >= total_segs {
-        let _ = tokio::fs::remove_file(&merged_idx_eff).await;
-    }
+    // Keep `.merged_idx` on disk (already updated to `total_segs` after flushing the final batch)
+    // until `run_hls_dash_download` deletes the entire scratch directory after `mux_media_streams`
+    // succeeds, so a failure/pause on a concurrent audio/subtitle track or during muxing never
+    // discards an already-finished track on resume.
     Ok(next_idx)
 }
 
@@ -1353,6 +1360,9 @@ async fn download_segment_list(
         telemetry.add_cached_bytes(meta.len());
         let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
         telemetry.set_downloaded_bytes(total);
+    }
+    if stream_prefix_merge && resume_merged_idx == tasks.len() && combined_eff.exists() {
+        return Ok(());
     }
 
     let key_cache: Arc<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<[u8; 16]>>>>> =
@@ -2189,11 +2199,7 @@ pub async fn run_hls_dash_download(
             let _ = db
                 .update_download_state_async(summary.id, DownloadState::Downloading, None, None)
                 .await;
-            let _ = events_tx.send(ServerEvent::StateChanged {
-                id: summary.id,
-                prev_state: prev,
-                item: summary.clone(),
-            });
+            crate::engine::emit_state_changed(events_tx, summary.id, prev, summary);
         }
 
         let shared_gate = &shared_gate;
@@ -2445,11 +2451,7 @@ pub async fn run_hls_dash_download(
             let _ = db
                 .update_download_state_async(summary.id, DownloadState::Downloading, None, None)
                 .await;
-            let _ = events_tx.send(ServerEvent::StateChanged {
-                id: summary.id,
-                prev_state: prev,
-                item: summary.clone(),
-            });
+            crate::engine::emit_state_changed(events_tx, summary.id, prev, summary);
         }
 
         let shared_gate = &shared_gate;
@@ -2629,11 +2631,7 @@ pub async fn run_hls_dash_download(
     let _ = db
         .update_download_state_async(summary.id, DownloadState::Merging, None, None)
         .await;
-    let _ = events_tx.send(ServerEvent::StateChanged {
-        id: summary.id,
-        prev_state: prev,
-        item: summary.clone(),
-    });
+    crate::engine::emit_state_changed(events_tx, summary.id, prev, summary);
 
     let telemetry_mux = telemetry.clone();
     mux_media_streams(
@@ -2687,4 +2685,285 @@ fn hls_segments_to_tasks(
             out_path: scratch_dir.join(format!("{prefix}_seg_{idx:06}.bin")),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod p0_4_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn p0_4_aes128_blocks_ssrf_and_scopes_vault_and_empty_domain_cookies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::storage::db::StateDb::open_with_save_dir(
+            &tmp.path().join("db.sqlite"),
+            tmp.path(),
+        )
+        .unwrap();
+        let client = crate::net::build_http_client().unwrap();
+        let vault = db.vault().unwrap();
+        let limiter = HierarchicalLimiter::new(
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+        );
+        let cancel = CancellationToken::new();
+
+        // 1. Public manifest trying to fetch AES-128 segment from loopback must fail SSRF guard.
+        let public_origin = Url::parse("https://cdn.example.invalid/master.m3u8").unwrap();
+        let ssrf_err = fetch_and_decrypt_aes128_to_file_with_retry(
+            &client,
+            "http://127.0.0.1:9/secret.ts",
+            &public_origin,
+            None,
+            None,
+            1024 * 1024,
+            [0x11; 16],
+            [0x22; 16],
+            &tmp.path().join("ssrf.bin"),
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect_err("AES-128 fetch from public manifest to loopback must fail SSRF");
+        assert!(
+            matches!(ssrf_err, CoreError::InvalidUrl(_)),
+            "expected InvalidUrl SSRF block, got {ssrf_err:?}"
+        );
+
+        // 2. Cross-origin AES-128 segment must NOT receive Authorization, X-API-Key,
+        //    empty-domain host-only cookies, or CredentialVault basic auth!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_foreign = listener.local_addr().unwrap();
+        let foreign_origin = format!("http://{addr_foreign}/seg.ts");
+        let saw_secret = Arc::new(std::sync::Mutex::new(None::<String>));
+        let saw_secret_srv = Arc::clone(&saw_secret);
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            *saw_secret_srv.lock().unwrap() = Some(req);
+            // Return 401 so if vault WERE passed it would retry with Basic auth!
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"foreign\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let origin_a = Url::parse("http://127.0.0.1:1/manifest.m3u8").unwrap();
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer top-secret".to_string());
+        hdrs.insert("X-API-Key".to_string(), "api-secret".to_string());
+        let cookies = vec![CookieSpec {
+            name: "host_only".to_string(),
+            value: "cookie-secret".to_string(),
+            domain: String::new(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: true,
+            expires_at_ms: None,
+        }];
+        vault
+            .save(&crate::storage::vault::CredentialEntry {
+                scope: crate::storage::vault::CredentialScope::Site,
+                host: addr_foreign.ip().to_string(),
+                realm: "foreign".to_string(),
+                scheme: Some(zing_ipc::AuthScheme::Basic),
+                domain: Some(format!("http://{addr_foreign}")),
+                username: "vault_user".to_string(),
+                password: "vault_password".to_string(),
+            })
+            .unwrap();
+
+        let err = fetch_and_decrypt_aes128_to_file_with_retry(
+            &client,
+            &foreign_origin,
+            &origin_a,
+            None,
+            None,
+            1024 * 1024,
+            [0x11; 16],
+            [0x22; 16],
+            &tmp.path().join("foreign.bin"),
+            &hdrs,
+            &cookies,
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect_err("expected 401 since cross-origin vault must be withheld");
+        assert!(
+            matches!(err, CoreError::HttpStatus { status: 401, .. }),
+            "expected HttpStatus 401 without vault auto-auth, got {err:?}"
+        );
+        let _ = srv.await;
+        let raw_req = saw_secret.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        assert!(!raw_req.contains("top-secret"), "Authorization leaked: {raw_req}");
+        assert!(!raw_req.contains("api-secret"), "X-API-Key leaked: {raw_req}");
+        assert!(!raw_req.contains("cookie-secret"), "empty-domain cookie leaked: {raw_req}");
+    }
+
+    #[tokio::test]
+    async fn p1_1_prefix_merge_retains_merged_idx_and_skips_completed_track_on_resume() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::storage::db::StateDb::open_with_save_dir(
+            &tmp.path().join("db.sqlite"),
+            tmp.path(),
+        )
+        .unwrap();
+        let client = crate::net::build_http_client().unwrap();
+        let vault = db.vault().unwrap();
+        let limiter = HierarchicalLimiter::new(
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+        );
+        let cancel = CancellationToken::new();
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = b"segment-payload-bytes";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let combined = scratch.join("video.bin");
+        let tasks = vec![
+            SegmentFetchTask {
+                url: format!("http://{addr}/v0.ts"),
+                byte_range: None,
+                key: None,
+                sequence: 0,
+                init_map: None,
+                init_map_key: None,
+                discontinuity_before: false,
+                out_path: scratch.join("v_seg_000000.bin"),
+            },
+            SegmentFetchTask {
+                url: format!("http://{addr}/v1.ts"),
+                byte_range: None,
+                key: None,
+                sequence: 1,
+                init_map: None,
+                init_map_key: None,
+                discontinuity_before: false,
+                out_path: scratch.join("v_seg_000001.bin"),
+            },
+        ];
+        let manifest_origin = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+        let max_conns = Arc::new(std::sync::atomic::AtomicU32::new(2));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let gate = MediaConcurrencyGate::new();
+        let dl_id = uuid::Uuid::now_v7();
+        let telemetry = Arc::new(ActiveTelemetry::new(
+            dl_id,
+            None,
+            0,
+            zing_ipc::DownloadState::Downloading,
+        ));
+        let dl_acc = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // Attempt 1: downloads both segments and merges into `video.bin`.
+        download_segment_list(
+            tasks.clone(),
+            TrackMergeMode::Media,
+            None,
+            &manifest_origin,
+            None,
+            &combined,
+            dl_id,
+            &db,
+            1000,
+            &client,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &max_conns,
+            &notify,
+            &gate,
+            &telemetry,
+            &dl_acc,
+            &cancel,
+            0,
+            10,
+        )
+        .await
+        .expect("attempt 1 completes");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let merged_idx_file = PathBuf::from(format!("{}.merged_idx", combined.display()));
+        assert!(merged_idx_file.exists(), ".merged_idx must remain in scratch until mux succeeds");
+        assert_eq!(std::fs::read_to_string(&merged_idx_file).unwrap().trim(), "2");
+
+        // Attempt 2 (resume after sibling audio track failure): 0 HTTP requests for video!
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        download_segment_list(
+            tasks,
+            TrackMergeMode::Media,
+            None,
+            &manifest_origin,
+            None,
+            &combined,
+            dl_id,
+            &db,
+            1000,
+            &client,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &max_conns,
+            &notify,
+            &gate,
+            &telemetry,
+            &dl_acc,
+            &cancel,
+            0,
+            10,
+        )
+        .await
+        .expect("attempt 2 fast-paths completed video track");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "completed video track must issue 0 HTTP requests on resume"
+        );
+        assert_eq!(
+            std::fs::read(&combined).unwrap(),
+            b"segment-payload-bytessegment-payload-bytes"
+        );
+
+        srv.abort();
+    }
 }

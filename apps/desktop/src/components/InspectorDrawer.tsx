@@ -2,15 +2,19 @@ import React, { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   Activity,
+  ArrowUp,
   CheckCircle2,
   ExternalLink,
   FolderOpen,
   Gauge,
   Layers,
+  Lock,
+  Magnet,
   Pause,
   Play,
   Power,
   ShieldCheck,
+  Square,
   Terminal,
   X,
 } from "lucide-react";
@@ -19,19 +23,33 @@ import type {
   DownloadSummary,
   PostQueueAction,
   QueueConfig,
+  SeedingMode,
+  SeedingPolicy,
   SegmentSpan,
 } from "@zing/protocol";
-import { computeLerpAlpha, formatBytes, formatEta, formatPercent, formatSpeed } from "../lib/format";
+import {
+  computeLerpAlpha,
+  formatBytes,
+  formatEta,
+  formatInfoHashShort,
+  formatPercent,
+  formatRatio,
+  formatSpeed,
+} from "../lib/format";
 import { api } from "../lib/ipc";
 import { telemetryStore } from "../lib/telemetryStore";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 
-type InspectorTab = "segments" | "limiter" | "completion" | "headers";
+type HttpInspectorTab = "segments" | "limiter" | "completion" | "headers";
+type TorrentInspectorTab = "pieces" | "files" | "peers" | "seeding";
+type InspectorTab = HttpInspectorTab | TorrentInspectorTab;
 
 interface InspectorDrawerProps {
   item: DownloadSummary;
   queue: QueueConfig | undefined;
+  queues?: QueueConfig[];
+  globalUploadLimitBps?: number | null;
   reducedMotion: string;
   onClose: () => void;
   onPause: () => void;
@@ -39,6 +57,9 @@ interface InspectorDrawerProps {
   onOpenFile: () => void;
   onOpenFolder: () => void;
   onUpdateQueuePostAction: (queue: QueueConfig, action: PostQueueAction) => void;
+  onMoveToQueue?: (queueId: string) => void;
+  onStartSeeding?: (policy?: SeedingPolicy) => void | Promise<void>;
+  onStopSeeding?: () => void | Promise<void>;
 }
 
 /**
@@ -344,9 +365,125 @@ const SpeedSparkline: React.FC<{ itemId: string }> = ({ itemId }) => {
   return <canvas ref={canvasRef} className="h-[34px] w-[160px] shrink-0 rounded" />;
 };
 
+/**
+ * HiDPI `<canvas>` strip visualizing BitTorrent piece states (`0` = missing, `1` = partial, `2` = have).
+ */
+const TorrentPiecesCanvas: React.FC<{
+  pieceStates: number[];
+  completed: boolean;
+  progressRatio: number;
+  heightClass?: string;
+}> = ({ pieceStates, completed, progressRatio, heightClass = "h-[14px]" }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const readPalette = () => {
+      const cs = getComputedStyle(document.documentElement);
+      return {
+        accent: cs.getPropertyValue("--accent").trim() || "#A1A1AA",
+        completedColor: cs.getPropertyValue("--state-completed").trim() || "#22C55E",
+        trackBg: cs.getPropertyValue("--border-subtle").trim() || "rgba(255,255,255,0.08)",
+      };
+    };
+
+    let palette = readPalette();
+
+    const draw = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, rect.width, rect.height);
+
+      const radius = Math.min(4, rect.height / 2);
+      ctx.beginPath();
+      ctx.roundRect(0, 0, rect.width, rect.height, radius);
+      ctx.clip();
+
+      ctx.fillStyle = palette.trackBg;
+      ctx.fillRect(0, 0, rect.width, rect.height);
+
+      const total = pieceStates.length;
+      if (completed) {
+        ctx.fillStyle = palette.completedColor;
+        ctx.fillRect(0, 0, rect.width, rect.height);
+      } else if (total > 0) {
+        const hasAnyPiece = pieceStates.some((v) => v > 0);
+        if (!hasAnyPiece && progressRatio > 0) {
+          ctx.fillStyle = palette.accent;
+          ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, progressRatio)), rect.height);
+        } else {
+          // Downsample into pixel columns when piece count exceeds CSS width so every column stays crisp.
+          const cols = Math.min(total, Math.max(1, Math.floor(rect.width)));
+          const colW = rect.width / cols;
+          for (let c = 0; c < cols; c++) {
+            const startIdx = Math.floor((c * total) / cols);
+            const endIdx = Math.max(startIdx + 1, Math.floor(((c + 1) * total) / cols));
+            let have = 0;
+            let partial = 0;
+            for (let p = startIdx; p < endIdx; p++) {
+              const v = pieceStates[p] ?? 0;
+              if (v >= 2) have++;
+              else if (v === 1) partial++;
+            }
+            const bucketLen = endIdx - startIdx;
+            if (have === bucketLen) {
+              ctx.fillStyle = palette.completedColor;
+              ctx.fillRect(c * colW, 0, Math.ceil(colW), rect.height);
+            } else if (have > 0 || partial > 0) {
+              ctx.fillStyle = palette.accent;
+              ctx.fillRect(c * colW, 0, Math.ceil(colW), rect.height);
+            }
+          }
+        }
+      } else if (progressRatio > 0) {
+        ctx.fillStyle = palette.accent;
+        ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, progressRatio)), rect.height);
+      }
+
+      ctx.restore();
+    };
+
+    const themeObs = new MutationObserver(() => {
+      palette = readPalette();
+      draw();
+    });
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "style"],
+    });
+
+    const resizeObs = new ResizeObserver(draw);
+    resizeObs.observe(canvas);
+    draw();
+
+    return () => {
+      themeObs.disconnect();
+      resizeObs.disconnect();
+    };
+  }, [pieceStates, completed, progressRatio]);
+
+  return <canvas ref={canvasRef} className={`w-full rounded ${heightClass}`} />;
+};
+
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   item,
   queue,
+  queues = [],
+  globalUploadLimitBps = null,
   reducedMotion,
   onClose,
   onPause,
@@ -354,15 +491,29 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onOpenFile,
   onOpenFolder,
   onUpdateQueuePostAction,
+  onMoveToQueue,
+  onStartSeeding,
+  onStopSeeding,
 }) => {
+  const isTorrent = item.source_kind === "torrent";
   const { t } = useI18n();
   const { snappy, silk, exit, reduced } = useZingMotion(reducedMotion);
-  const [tab, setTab] = useState<InspectorTab>("segments");
+  const [tab, setTab] = useState<InspectorTab>(() => (isTorrent ? "pieces" : "segments"));
   const tabRef = useRef<InspectorTab>(tab);
   tabRef.current = tab;
   const [detail, setDetail] = useState<DownloadInspectorDetail | null>(null);
   const [liveSpans, setLiveSpans] = useState<SegmentSpan[]>([]);
   const [liveMetrics, setLiveMetrics] = useState(() => telemetryStore.getItem(item.id));
+  const [fileSelectionError, setFileSelectionError] = useState<string | null>(null);
+  const [fileSelectionBusy, setFileSelectionBusy] = useState(false);
+
+  const defaultPolicy: SeedingPolicy = item.torrent?.seeding_policy ?? {
+    mode: "seed_until_ratio",
+    ratio_limit_percent: 100,
+    time_limit_secs: 3600,
+  };
+  const [seedingPolicy, setSeedingPolicy] = useState<SeedingPolicy>(defaultPolicy);
+  const [seedingBusy, setSeedingBusy] = useState(false);
 
   // Live speed limiter & connections state
   const [limitKbps, setLimitKbps] = useState(
@@ -374,6 +525,18 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setLimitKbps(item.speed_limit_bps ? String(Math.round(item.speed_limit_bps / 1024)) : "");
     setMaxConns(item.max_connections);
   }, [item.id, item.speed_limit_bps, item.max_connections]);
+
+  useEffect(() => {
+    setTab(item.source_kind === "torrent" ? "pieces" : "segments");
+    setFileSelectionError(null);
+  }, [item.id, item.source_kind]);
+
+  useEffect(() => {
+    const pol = detail?.torrent?.seeding_policy ?? item.torrent?.seeding_policy;
+    if (pol) {
+      setSeedingPolicy(pol);
+    }
+  }, [item.id, detail?.torrent?.seeding_policy, item.torrent?.seeding_policy]);
 
   // Fetch initial full inspector snapshot; throttle React text/card re-renders to ~8 Hz
   // while canvases paint at full frame rate directly from `telemetryStore`.
@@ -445,12 +608,45 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     item.state === "merging" ||
     item.state === "scanning";
 
+  const isSeeding =
+    isTorrent &&
+    item.state === "completed" &&
+    (liveMetrics?.seeding ?? item.torrent?.seeding ?? false);
+
+  // Periodically refresh peer/tracker/piece snapshots while a torrent is active or seeding.
+  useEffect(() => {
+    if (!isTorrent || (!isActive && !isSeeding)) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      api
+        .inspectDownload(item.id)
+        .then((d) => {
+          if (active) setDetail(d);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isTorrent, isActive, isSeeding, item.id]);
+
   const dlBytes = isActive && liveMetrics ? liveMetrics.dlBytes : item.downloaded_bytes;
   const totalBytes =
     isActive && liveMetrics?.totalBytes != null ? liveMetrics.totalBytes : item.total_bytes;
   const bps = isActive ? (liveMetrics?.displayBps ?? item.speed_bps) : 0;
   const etaS = isActive ? (liveMetrics ? liveMetrics.displayEtaS : item.eta_seconds) : null;
   const activeConns = isActive ? (liveMetrics?.conn ?? item.active_connections) : 0;
+
+  const torrentMeta = detail?.torrent;
+  const upBps = liveMetrics?.upBps ?? torrentMeta?.upload_bps ?? item.torrent?.upload_bps ?? 0;
+  const uploadedBytes =
+    liveMetrics?.uploadedBytes ?? torrentMeta?.uploaded_bytes ?? item.torrent?.uploaded_bytes ?? 0;
+  const peerCount = liveMetrics?.peers ?? torrentMeta?.peers.length ?? item.torrent?.peers ?? 0;
+  const seedCount = liveMetrics?.seeds ?? item.torrent?.seeds ?? 0;
+  const ratioBasis = totalBytes && totalBytes > 0 ? totalBytes : dlBytes;
+  const shareRatioPercent =
+    ratioBasis > 0 ? Math.round((uploadedBytes * 100) / ratioBasis) : 0;
 
   const applyPerItemLimit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -463,6 +659,86 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setMaxConns(val);
     await api.setConnections(item.id, val);
   };
+
+  const toggleTorrentFile = async (fileIndex: number) => {
+    const files = detail?.torrent?.files ?? [];
+    if (files.length === 0 || fileSelectionBusy) return;
+    const currentlySelected = new Set(files.filter((f) => f.selected).map((f) => f.index));
+    if (currentlySelected.has(fileIndex)) {
+      currentlySelected.delete(fileIndex);
+    } else {
+      currentlySelected.add(fileIndex);
+    }
+    if (currentlySelected.size === 0) {
+      setFileSelectionError(t("torrent.applySelectionError"));
+      return;
+    }
+    setFileSelectionError(null);
+    const nextIndices = Array.from(currentlySelected).sort((a, b) => a - b);
+    setFileSelectionBusy(true);
+    setDetail((prev) =>
+      prev?.torrent
+        ? {
+            ...prev,
+            torrent: {
+              ...prev.torrent,
+              files: prev.torrent.files.map((f) => ({
+                ...f,
+                selected: currentlySelected.has(f.index),
+              })),
+            },
+          }
+        : prev
+    );
+    try {
+      await api.setTorrentFileSelection(item.id, nextIndices);
+      const refreshed = await api.inspectDownload(item.id).catch(() => null);
+      if (refreshed) setDetail(refreshed);
+    } catch (err) {
+      setFileSelectionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFileSelectionBusy(false);
+    }
+  };
+
+  const handleToggleSeeding = async () => {
+    if (seedingBusy) return;
+    setSeedingBusy(true);
+    try {
+      if (isSeeding) {
+        if (onStopSeeding) {
+          await onStopSeeding();
+        } else {
+          await api.stopSeeding(item.id);
+        }
+      } else {
+        if (onStartSeeding) {
+          await onStartSeeding(seedingPolicy);
+        } else {
+          await api.startSeeding(item.id, seedingPolicy);
+        }
+      }
+      const refreshed = await api.inspectDownload(item.id).catch(() => null);
+      if (refreshed) setDetail(refreshed);
+    } catch {
+    } finally {
+      setSeedingBusy(false);
+    }
+  };
+
+  const tabItems = isTorrent
+    ? ([
+        { id: "pieces", label: t("torrent.tabPieces"), Icon: Layers },
+        { id: "files", label: t("torrent.tabFiles"), Icon: FolderOpen },
+        { id: "peers", label: t("torrent.tabPeersTrackers"), Icon: Activity },
+        { id: "seeding", label: t("torrent.tabLimitsSeeding"), Icon: Gauge },
+      ] as const)
+    : ([
+        { id: "segments", label: t("inspector.tabSegments"), Icon: Layers },
+        { id: "limiter", label: t("inspector.tabLimiter"), Icon: Gauge },
+        { id: "completion", label: t("inspector.tabCompletion"), Icon: Power },
+        { id: "headers", label: t("inspector.tabHeaders"), Icon: Terminal },
+      ] as const);
 
   return (
     <motion.section
@@ -480,25 +756,53 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
               {item.filename}
             </span>
-            <span
-              className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
-                item.resumable
-                  ? "bg-[var(--state-completed)]/15 text-[var(--state-completed)]"
-                  : "bg-[var(--border-subtle)] text-[var(--text-muted)]"
-              }`}
-            >
-              {item.resumable ? t("addModal.resumable") : t("addModal.singleStream")}
-            </span>
+            {isTorrent ? (
+              <>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                  <Magnet className="h-3 w-3" />
+                  {t("torrent.magnetBadge")}
+                </span>
+                {item.torrent?.private_torrent && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--state-warning)]/15 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--state-warning)]">
+                    <Lock className="h-3 w-3" />
+                    {t("torrent.privateBadge")}
+                  </span>
+                )}
+                {item.torrent?.info_hash === "ephemeral" && (
+                  <span className="shrink-0 rounded bg-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    {t("torrent.incognitoBadge")}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                  item.resumable
+                    ? "bg-[var(--state-completed)]/15 text-[var(--state-completed)]"
+                    : "bg-[var(--border-subtle)] text-[var(--text-muted)]"
+                }`}
+              >
+                {item.resumable ? t("addModal.resumable") : t("addModal.singleStream")}
+              </span>
+            )}
           </div>
           <div className="mt-1.5">
-            <MultiSegmentCanvas
-              itemId={item.id}
-              initialSpans={liveSpans}
-              totalBytes={totalBytes}
-              completed={item.state === "completed"}
-              isActive={isActive}
-              reduced={reduced}
-            />
+            {isTorrent ? (
+              <TorrentPiecesCanvas
+                pieceStates={torrentMeta?.piece_states ?? []}
+                completed={item.state === "completed"}
+                progressRatio={totalBytes && totalBytes > 0 ? dlBytes / totalBytes : 0}
+              />
+            ) : (
+              <MultiSegmentCanvas
+                itemId={item.id}
+                initialSpans={liveSpans}
+                totalBytes={totalBytes}
+                completed={item.state === "completed"}
+                isActive={isActive}
+                reduced={reduced}
+              />
+            )}
           </div>
         </div>
 
@@ -507,19 +811,52 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           <SpeedSparkline itemId={item.id} />
           <div className="font-telemetry text-right">
             <div className="text-[16px] font-semibold leading-tight text-[var(--text-primary)]">
-              {formatPercent(dlBytes, totalBytes)}
+              {isSeeding ? t("status.seeding") : formatPercent(dlBytes, totalBytes)}
             </div>
             <div className="text-[11px] text-[var(--text-secondary)]">
-              {formatSpeed(bps)} · {formatEta(etaS)}
+              {isTorrent ? (
+                <>
+                  ↓ {formatSpeed(bps)} · ↑ {formatSpeed(upBps)}
+                  {!isSeeding ? ` · ${formatEta(etaS)}` : ""}
+                </>
+              ) : (
+                <>
+                  {formatSpeed(bps)} · {formatEta(etaS)}
+                </>
+              )}
             </div>
             <div className="text-[10.5px] text-[var(--text-muted)]">
-              {formatBytes(dlBytes)} / {formatBytes(totalBytes)} · {activeConns}/{maxConns}
+              {isTorrent
+                ? `${formatBytes(dlBytes)} / ${formatBytes(totalBytes)} · ${peerCount}p (${seedCount}s) · ${formatRatio(shareRatioPercent)}`
+                : `${formatBytes(dlBytes)} / ${formatBytes(totalBytes)} · ${activeConns}/${maxConns}`}
             </div>
           </div>
 
           <div className="flex items-center gap-1">
             {item.state === "completed" ? (
               <>
+                {isTorrent && (
+                  <button
+                    type="button"
+                    disabled={seedingBusy}
+                    onClick={handleToggleSeeding}
+                    title={isSeeding ? t("context.stopSeeding") : t("context.startSeeding")}
+                    className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                      isSeeding
+                        ? "border-[var(--state-completed)]/40 bg-[var(--state-completed)]/15 text-[var(--state-completed)] hover:bg-[var(--state-completed)]/25"
+                        : "border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1">
+                      {isSeeding ? (
+                        <Square className="h-3 w-3" strokeWidth={1.75} />
+                      ) : (
+                        <ArrowUp className="h-3 w-3" strokeWidth={1.75} />
+                      )}
+                      {isSeeding ? t("context.stopSeeding") : t("context.startSeeding")}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onOpenFile}
@@ -570,14 +907,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
       {/* Inspector Tabs with layoutId indicator */}
       <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] px-4">
-        {(
-          [
-            { id: "segments", label: t("inspector.tabSegments"), Icon: Layers },
-            { id: "limiter", label: t("inspector.tabLimiter"), Icon: Gauge },
-            { id: "completion", label: t("inspector.tabCompletion"), Icon: Power },
-            { id: "headers", label: t("inspector.tabHeaders"), Icon: Terminal },
-          ] as const
-        ).map(({ id, label, Icon }) => {
+        {tabItems.map(({ id, label, Icon }) => {
           const active = tab === id;
           return (
             <button
@@ -606,7 +936,330 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
       {/* Tab Content */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2.5 text-[12px]">
-        {tab === "segments" && (
+        {isTorrent && tab === "pieces" && (
+          <div className="space-y-3">
+            <TorrentPiecesCanvas
+              pieceStates={torrentMeta?.piece_states ?? []}
+              completed={item.state === "completed"}
+              progressRatio={totalBytes && totalBytes > 0 ? dlBytes / totalBytes : 0}
+              heightClass="h-[18px]"
+            />
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5">
+                <div className="text-[10.5px] text-[var(--text-muted)]">{t("torrent.pieceCount")}</div>
+                <div className="font-telemetry text-[12px] font-semibold text-[var(--text-primary)]">
+                  {torrentMeta ? torrentMeta.piece_count.toLocaleString() : "—"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5">
+                <div className="text-[10.5px] text-[var(--text-muted)]">{t("torrent.pieceSize")}</div>
+                <div className="font-telemetry text-[12px] font-semibold text-[var(--text-primary)]">
+                  {torrentMeta ? formatBytes(torrentMeta.piece_length) : "—"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5">
+                <div className="text-[10.5px] text-[var(--text-muted)]">{t("torrent.uploaded")}</div>
+                <div className="font-telemetry text-[12px] font-semibold text-[var(--text-primary)]">
+                  {formatBytes(uploadedBytes)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5">
+                <div className="text-[10.5px] text-[var(--text-muted)]">{t("torrent.ratio")}</div>
+                <div className="font-telemetry text-[12px] font-semibold text-[var(--text-primary)]">
+                  {formatRatio(shareRatioPercent)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5">
+                <div className="text-[10.5px] text-[var(--text-muted)]">{t("torrent.infoHash")}</div>
+                <div
+                  className="font-telemetry selectable truncate text-[12px] font-semibold text-[var(--text-primary)]"
+                  title={torrentMeta?.info_hash ?? item.torrent?.info_hash ?? ""}
+                >
+                  {formatInfoHashShort(torrentMeta?.info_hash ?? item.torrent?.info_hash ?? "")}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isTorrent && tab === "files" && (
+          <div className="space-y-2">
+            {fileSelectionError && (
+              <div className="rounded-md border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-2.5 py-1 text-[11px] text-[var(--state-error)]">
+                {fileSelectionError}
+              </div>
+            )}
+            <div className="divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)]">
+              {(torrentMeta?.files ?? []).map((f) => {
+                const filePct =
+                  f.size_bytes > 0 ? Math.min(100, (f.downloaded_bytes / f.size_bytes) * 100) : 0;
+                return (
+                  <label
+                    key={f.index}
+                    className="flex cursor-pointer items-center justify-between gap-3 px-2.5 py-1.5 hover:bg-[var(--surface-row-hover)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={f.selected}
+                        disabled={fileSelectionBusy}
+                        onChange={() => toggleTorrentFile(f.index)}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span className="truncate text-[11.5px] text-[var(--text-primary)]" title={f.path}>
+                        {f.path}
+                      </span>
+                    </span>
+                    <span className="font-telemetry shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {formatBytes(f.downloaded_bytes)} / {formatBytes(f.size_bytes)} ({filePct.toFixed(0)}%)
+                    </span>
+                  </label>
+                );
+              })}
+              {(!torrentMeta || torrentMeta.files.length === 0) && (
+                <div className="px-3 py-3 text-[11px] text-[var(--text-muted)]">
+                  {t("torrent.resolving")}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isTorrent && tab === "peers" && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  {t("torrent.peersTitle")} ({torrentMeta?.peers.length ?? 0})
+                </span>
+                <div className="flex items-center gap-1.5 text-[10px] font-medium">
+                  <span
+                    className={`rounded px-1.5 py-0.5 ${
+                      torrentMeta?.dht_enabled
+                        ? "bg-[var(--state-completed)]/15 text-[var(--state-completed)]"
+                        : "bg-[var(--border-subtle)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {t("torrent.dhtEnabled")}
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 ${
+                      torrentMeta?.pex_enabled
+                        ? "bg-[var(--state-completed)]/15 text-[var(--state-completed)]"
+                        : "bg-[var(--border-subtle)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {t("torrent.pexEnabled")}
+                  </span>
+                </div>
+              </div>
+              {torrentMeta && torrentMeta.peers.length > 0 ? (
+                <div className="divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)]">
+                  {torrentMeta.peers.map((p, idx) => (
+                    <div
+                      key={`${p.addr}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-telemetry truncate text-[var(--text-primary)]">{p.addr}</div>
+                        <div className="truncate text-[10px] text-[var(--text-muted)]">
+                          {p.client || "BitTorrent"} {p.flags ? `· ${p.flags}` : ""}
+                        </div>
+                      </div>
+                      <div className="font-telemetry shrink-0 text-right text-[10.5px] text-[var(--text-secondary)]">
+                        <div>
+                          ↓ {formatSpeed(p.dl_bps)} · ↑ {formatSpeed(p.up_bps)}
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {p.progress_percent.toFixed(0)}%
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-[var(--text-muted)]">{t("torrent.noPeers")}</div>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                {t("torrent.trackersTitle")} ({torrentMeta?.trackers.length ?? 0})
+              </div>
+              {torrentMeta && torrentMeta.trackers.length > 0 ? (
+                <div className="divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)]">
+                  {torrentMeta.trackers.map((tr) => (
+                    <div key={tr.url} className="px-2.5 py-1 text-[11px]">
+                      <div className="font-telemetry truncate text-[var(--text-primary)]" title={tr.url}>
+                        {tr.url}
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                        <span>{tr.status}</span>
+                        <span className="font-telemetry">
+                          {tr.seeds != null ? `${tr.seeds}s` : ""}
+                          {tr.next_announce_secs != null ? ` · ${tr.next_announce_secs}s` : ""}
+                        </span>
+                      </div>
+                      {tr.last_error && (
+                        <div className="truncate text-[10px] text-[var(--state-error)]">{tr.last_error}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-[var(--text-muted)]">{t("torrent.noTrackers")}</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isTorrent && tab === "seeding" && (
+          <div className="grid max-w-4xl grid-cols-1 gap-4 md:grid-cols-3">
+            <div className="space-y-2">
+              <form onSubmit={applyPerItemLimit} className="space-y-1.5">
+                <label className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {t("inspector.perItemLimit")} (KB/s)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    value={limitKbps}
+                    onChange={(e) => setLimitKbps(e.target.value)}
+                    placeholder={t("titlebar.unlimited")}
+                    className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-contrast)]"
+                  >
+                    {t("inspector.apply")}
+                  </button>
+                </div>
+              </form>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {t("torrent.globalUploadLimit")}:{" "}
+                <span className="font-telemetry text-[var(--text-secondary)]">
+                  {globalUploadLimitBps ? formatSpeed(globalUploadLimitBps) : t("titlebar.unlimited")}
+                </span>
+              </div>
+              {queues.length > 0 && onMoveToQueue && (
+                <label className="block space-y-1">
+                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("addModal.queue")}
+                  </span>
+                  <select
+                    value={item.queue_id}
+                    onChange={(e) => onMoveToQueue(e.target.value)}
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
+                  >
+                    {queues.map((q) => (
+                      <option key={q.id} value={q.id}>
+                        {q.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+
+            <div className="space-y-2 md:col-span-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    {t("torrent.seedingPolicy")}
+                  </span>
+                  <select
+                    value={seedingPolicy.mode}
+                    onChange={(e) =>
+                      setSeedingPolicy((p) => ({
+                        ...p,
+                        mode: e.target.value as SeedingMode,
+                      }))
+                    }
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
+                  >
+                    <option value="stop_at100">{t("torrent.seedingStopAt100")}</option>
+                    <option value="seed_until_ratio">{t("torrent.seedingUntilRatio")}</option>
+                    <option value="seed_until_time">{t("torrent.seedingUntilTime")}</option>
+                    <option value="unlimited">{t("torrent.seedingUnlimited")}</option>
+                  </select>
+                </label>
+
+                {seedingPolicy.mode === "seed_until_ratio" && (
+                  <label className="block space-y-1">
+                    <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      {t("torrent.ratioLimit")} (x)
+                    </span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={100}
+                      step={0.1}
+                      value={(seedingPolicy.ratio_limit_percent / 100).toFixed(2)}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val) && val > 0) {
+                          setSeedingPolicy((p) => ({
+                            ...p,
+                            ratio_limit_percent: Math.round(val * 100),
+                          }));
+                        }
+                      }}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
+                    />
+                  </label>
+                )}
+
+                {seedingPolicy.mode === "seed_until_time" && (
+                  <label className="block space-y-1">
+                    <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      {t("torrent.timeLimitSecs")}
+                    </span>
+                    <input
+                      type="number"
+                      min={60}
+                      step={60}
+                      value={seedingPolicy.time_limit_secs}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val) && val >= 60) {
+                          setSeedingPolicy((p) => ({
+                            ...p,
+                            time_limit_secs: Math.round(val),
+                          }));
+                        }
+                      }}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
+                    />
+                  </label>
+                )}
+              </div>
+
+              {item.state === "completed" && (
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={seedingBusy}
+                    onClick={handleToggleSeeding}
+                    className={`rounded-md px-3 py-1.5 text-[12px] font-medium ${
+                      isSeeding
+                        ? "border border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+                        : "bg-[var(--accent)] text-[var(--accent-contrast)]"
+                    }`}
+                  >
+                    {isSeeding ? t("context.stopSeeding") : t("context.startSeeding")}
+                  </button>
+                  <span className="font-telemetry text-[11px] text-[var(--text-muted)]">
+                    {formatBytes(uploadedBytes)} · {formatRatio(shareRatioPercent)}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {!isTorrent && tab === "segments" && (
           <div className="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-4">
             {liveSpans.length === 0 ? (
               <div className="col-span-full flex items-center gap-2 py-4 text-[var(--text-muted)]">

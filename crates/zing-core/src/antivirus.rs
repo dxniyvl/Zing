@@ -3,10 +3,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use zing_ipc::{AntivirusConfig, AntivirusScanOutcome};
 
 use crate::error::CoreError;
 use crate::media::ffmpeg::{drain_stderr_tail, spawn_in_kill_on_close_job};
+use crate::storage::file::to_windows_extended_path;
 
 const DEFENDER_EXIT_CLEAN: i32 = 0;
 const DEFENDER_EXIT_THREAT_DETECTED: i32 = 2;
@@ -168,8 +170,9 @@ fn validate_scanner_executable_single(exe: &Path) -> Result<(), CoreError> {
 /// wrapper, script interpreter, or symlink/reparse point resolving to one).
 pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
     validate_scanner_executable_single(exe)?;
-    if std::fs::symlink_metadata(exe).is_ok() {
-        let canonical = std::fs::canonicalize(exe).map_err(|e| {
+    let ext_exe = to_windows_extended_path(exe);
+    if std::fs::symlink_metadata(&ext_exe).is_ok() {
+        let canonical = std::fs::canonicalize(&ext_exe).map_err(|e| {
             CoreError::Internal(format!(
                 "failed to canonicalize antivirus scanner path {}: {e}",
                 exe.display()
@@ -218,8 +221,21 @@ pub async fn scan_file(
     config: &AntivirusConfig,
     file_path: &Path,
 ) -> Result<AntivirusScanOutcome, CoreError> {
+    scan_file_cancellable(config, file_path, &CancellationToken::new()).await
+}
+
+/// Cancellable counterpart of [`scan_file`]: immediately terminates the scanner child process
+/// (and its Win32 Kill-on-Close Job Object) if `cancel` is triggered.
+pub async fn scan_file_cancellable(
+    config: &AntivirusConfig,
+    file_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<AntivirusScanOutcome, CoreError> {
     if !config.enabled {
         return Ok(AntivirusScanOutcome::Skipped);
+    }
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
     }
 
     let exe = match &config.executable_path {
@@ -239,9 +255,10 @@ pub async fn scan_file(
     validate_scanner_executable(&exe)?;
     validate_args_template(&config.args_template)?;
 
-    let canonical_path = tokio::fs::canonicalize(file_path).await?;
+    let ext_file_path = to_windows_extended_path(file_path);
+    let canonical_path = tokio::fs::canonicalize(&ext_file_path).await?;
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(to_windows_extended_path(&exe));
     for arg in &config.args_template {
         if arg == "{file}" {
             cmd.arg(&canonical_path);
@@ -271,26 +288,38 @@ pub async fn scan_file(
     });
 
     let timeout = Duration::from_secs(config.timeout_secs.max(5));
-    let (status, stdout_raw, stderr_raw) = match tokio::time::timeout(timeout, async {
-        let st = child.wait().await.map_err(CoreError::Io)?;
-        let out = (&mut stdout_task).await.unwrap_or_default();
-        let err = (&mut stderr_task).await.unwrap_or_default();
-        Ok::<_, CoreError>((st, out, err))
-    })
-    .await
-    {
-        Ok(res) => res?,
-        Err(_) => {
+    let (status, stdout_raw, stderr_raw) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
             stdout_task.abort();
             stderr_task.abort();
             let _ = child.kill().await;
             if let Some(job) = job_guard.take() {
                 job.terminate_and_wait(Duration::from_secs(2)).await;
             }
-            return Err(CoreError::Internal(format!(
-                "antivirus scan timed out after {}s",
-                config.timeout_secs
-            )));
+            return Err(CoreError::Cancelled);
+        }
+        timed = tokio::time::timeout(timeout, async {
+            let st = child.wait().await.map_err(CoreError::Io)?;
+            let out = (&mut stdout_task).await.unwrap_or_default();
+            let err = (&mut stderr_task).await.unwrap_or_default();
+            Ok::<_, CoreError>((st, out, err))
+        }) => {
+            match timed {
+                Ok(res) => res?,
+                Err(_) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let _ = child.kill().await;
+                    if let Some(job) = job_guard.take() {
+                        job.terminate_and_wait(Duration::from_secs(2)).await;
+                    }
+                    return Err(CoreError::Internal(format!(
+                        "antivirus scan timed out after {}s",
+                        config.timeout_secs
+                    )));
+                }
+            }
         }
     };
 
@@ -310,15 +339,16 @@ pub async fn scan_file(
 
     if exit_code == DEFENDER_EXIT_THREAT_DETECTED {
         let quarantined_path = if config.quarantine_on_detect
-            && tokio::fs::try_exists(file_path).await.unwrap_or(false)
+            && tokio::fs::try_exists(&ext_file_path).await.unwrap_or(false)
         {
             let mut q_os = file_path.as_os_str().to_os_string();
             q_os.push(".zingquarantine");
             let q_path = PathBuf::from(q_os);
-            if tokio::fs::try_exists(&q_path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&q_path).await;
+            let ext_q_path = to_windows_extended_path(&q_path);
+            if tokio::fs::try_exists(&ext_q_path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&ext_q_path).await;
             }
-            tokio::fs::rename(file_path, &q_path).await?;
+            tokio::fs::rename(&ext_file_path, &ext_q_path).await?;
             Some(q_path.to_string_lossy().into_owned())
         } else {
             None

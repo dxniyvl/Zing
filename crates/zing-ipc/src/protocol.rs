@@ -132,6 +132,16 @@ pub struct ProgressDelta {
     pub eta_s: Option<u64>,
     pub conn: u32,
     pub stage_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded_bytes: Option<u64>,
 }
 
 /// Compact 4-tuple segment state `[start_byte, end_byte, downloaded_bytes, active_flag]`
@@ -173,6 +183,8 @@ pub enum ServerEvent {
     ItemRemoved { ids: Vec<Uuid> },
     #[serde(rename = "evt.queue_updated")]
     QueueUpdated { queue: QueueConfig },
+    #[serde(rename = "evt.scheduled_downloads_updated")]
+    ScheduledDownloadsUpdated { queue_id: String },
     #[serde(rename = "evt.post_queue_action_pending")]
     PostQueueActionPending {
         queue_id: String,
@@ -198,6 +210,12 @@ pub enum ServerEvent {
         total_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    #[serde(rename = "evt.torrent_prompt_requested")]
+    TorrentPromptRequested {
+        input: String,
+        source: String,
+        ephemeral_session: bool,
     },
     #[serde(rename = "evt.progress_tick")]
     ProgressTick(ProgressTick),

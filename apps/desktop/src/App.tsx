@@ -7,6 +7,7 @@ import type {
   AddDownloadParams,
   AppSettings,
   BackdropMode,
+  BrowserIntegrationStatus,
   CategoryKind,
   CategoryRule,
   DownloadSummary,
@@ -15,12 +16,19 @@ import type {
   MediaToolsStatus,
   PostQueueAction,
   QueueConfig,
+  SeedingPolicy,
   ServerEvent,
   SyncTrackedUrl,
   ThemeMode,
   ToolsInstallProgressEvent,
+  TorrentAssociationStatus,
 } from "@zing/protocol";
 import { applyAccentToDocument, DEFAULT_ACCENT_HEX } from "./lib/accent";
+import {
+  applyUiScaleToDocument,
+  DEFAULT_UI_SCALE_PERCENT,
+  effectiveBackdropForOs,
+} from "./lib/appearance";
 import {
   api,
   isTauriRuntime,
@@ -28,10 +36,17 @@ import {
   subscribeEngineEvents,
   type AppUpdateInfo,
   type AppUpdateProgress,
+  type PickedTorrentFile,
   type UnlistenFn,
 } from "./lib/ipc";
+import { isMagnetUri, isTorrentUrlOrMagnet } from "./lib/format";
 import { resolveReducedMotion } from "./lib/motion";
 import { telemetryStore } from "./lib/telemetryStore";
+import {
+  hasActiveOrSeedingDownloads,
+  mergeInitialDownloads,
+  subscribeThenHydrate,
+} from "./lib/bootSync";
 import { I18nProvider, normalizeLocale, SUPPORTED_LOCALES, type LocaleCode } from "./i18n";
 import { Titlebar } from "./components/Titlebar";
 import { Sidebar, type SidebarFilter } from "./components/Sidebar";
@@ -43,17 +58,33 @@ import {
 } from "./components/Toolbar";
 import { DownloadTable, type SortColumn, type SortDir } from "./components/DownloadTable";
 import {
+  ActionErrorToast,
   DownloadCompleteToast,
   MissingToolsBanner,
   PostActionBanner,
   UpdateAvailableBanner,
 } from "./components/Overlays";
+import {
+  BROWSER_PROMPT_OPT_OUT_KEY,
+  BrowserConnectModal,
+  shouldPromptBrowserConnect,
+} from "./components/BrowserConnectModal";
+import {
+  TORRENT_ASSOC_PROMPT_OPT_OUT_KEY,
+  TorrentAssocModal,
+  shouldPromptTorrentAssociations,
+} from "./components/TorrentAssocModal";
+
+import type { TorrentPromptRequest } from "./components/TorrentPreviewModal";
 
 const InspectorDrawer = React.lazy(() =>
   import("./components/InspectorDrawer").then((m) => ({ default: m.InspectorDrawer }))
 );
 const AddDownloadModal = React.lazy(() =>
   import("./components/AddDownloadModal").then((m) => ({ default: m.AddDownloadModal }))
+);
+const TorrentPreviewModal = React.lazy(() =>
+  import("./components/TorrentPreviewModal").then((m) => ({ default: m.TorrentPreviewModal }))
 );
 const ZipPreviewModal = React.lazy(() =>
   import("./components/ZipPreviewModal").then((m) => ({ default: m.ZipPreviewModal }))
@@ -83,6 +114,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   locale: "en",
   backdrop_mode: "auto",
   reduced_motion: "system",
+  ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
   default_save_dir: "",
   default_connections: 8,
   global_speed_limit_bps: null,
@@ -107,6 +139,21 @@ const DEFAULT_SETTINGS: AppSettings = {
   ytdlp_path: null,
   quickjs_path: null,
   ytdlp_enabled: true,
+  torrent: {
+    default_seeding_policy: {
+      mode: "seed_until_ratio",
+      ratio_limit_percent: 100,
+      time_limit_secs: 3600,
+    },
+    global_upload_limit_bps: null,
+    listen_port: null,
+    enable_dht: true,
+    enable_pex: true,
+    enable_upnp: true,
+    max_peers_per_torrent: 50,
+    clipboard_capture_magnets: true,
+    sequential_default: false,
+  },
 };
 
 function sanitizeToolbarOrder(raw: string[] | undefined): ToolbarButtonId[] {
@@ -218,6 +265,9 @@ export const App: React.FC = () => {
   const [syncItems, setSyncItems] = useState<SyncTrackedUrl[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [effectiveTheme, setEffectiveTheme] = useState<"dark" | "light">("dark");
+  const [windowsBuild, setWindowsBuild] = useState<number>(0);
+  const windowsBuildRef = useRef<number>(0);
+  const lastAppliedUiScaleRef = useRef<number>(DEFAULT_UI_SCALE_PERCENT);
   const [basketVisible, setBasketVisible] = useState(false);
 
   // Navigation & table UI state (rehydrated seamlessly across close-to-tray destroy/reopen)
@@ -246,14 +296,36 @@ export const App: React.FC = () => {
 
   // Modals & Overlays
   const [addModalUrl, setAddModalUrl] = useState<string | null>(null);
+  const [torrentPrompt, setTorrentPrompt] = useState<TorrentPromptRequest | null>(null);
   const [zipPreviewUrl, setZipPreviewUrl] = useState<string | null>(null);
   const [refreshItem, setRefreshItem] = useState<DownloadSummary | null>(null);
   const [showBatch, setShowBatch] = useState(false);
   const [showScheduler, setShowScheduler] = useState(false);
+  const [scheduledDownloadsTick, setScheduledDownloadsTick] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [showGrabberWizard, setShowGrabberWizard] = useState(false);
   const [editingGrabberProject, setEditingGrabberProject] = useState<GrabberProject | null>(null);
   const [completedToast, setCompletedToast] = useState<DownloadSummary | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const actionErrorTimerRef = useRef<number | null>(null);
+  const reportActionError = useCallback((err: unknown) => {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err
+        ? String((err as { message?: unknown }).message ?? "Operation failed")
+        : "Operation failed";
+    setActionError(msg);
+    if (actionErrorTimerRef.current !== null) {
+      window.clearTimeout(actionErrorTimerRef.current);
+    }
+    actionErrorTimerRef.current = window.setTimeout(() => {
+      setActionError(null);
+      actionErrorTimerRef.current = null;
+    }, 6000);
+  }, []);
   const [postActionAlert, setPostActionAlert] = useState<{
     queueId: string;
     action: PostQueueAction;
@@ -275,6 +347,16 @@ export const App: React.FC = () => {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [showBrowserPrompt, setShowBrowserPrompt] = useState(false);
+  const [browserPromptStatus, setBrowserPromptStatus] =
+    useState<BrowserIntegrationStatus | null>(null);
+  const [browserPromptInstalling, setBrowserPromptInstalling] = useState(false);
+  const [browserPromptError, setBrowserPromptError] = useState<string | null>(null);
+  const [showTorrentAssocPrompt, setShowTorrentAssocPrompt] = useState(false);
+  const [torrentAssocPromptStatus, setTorrentAssocPromptStatus] =
+    useState<TorrentAssociationStatus | null>(null);
+  const [torrentAssocInstalling, setTorrentAssocInstalling] = useState(false);
+  const [torrentAssocError, setTorrentAssocError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef(settings);
@@ -294,12 +376,10 @@ export const App: React.FC = () => {
           : prefersDark
           ? "dark"
           : "light";
-      let effBackdrop: string =
-        nextSettings.backdrop_mode === "solid"
-          ? "solid"
-          : nextSettings.backdrop_mode === "acrylic"
-          ? "acrylic"
-          : "mica";
+      let effBackdrop: string = effectiveBackdropForOs(
+        nextSettings.backdrop_mode,
+        windowsBuildRef.current
+      );
 
       if (invokeNative && isTauriRuntime()) {
         try {
@@ -309,6 +389,8 @@ export const App: React.FC = () => {
           );
           effTheme = res.effective_theme;
           effBackdrop = res.effective_backdrop;
+          windowsBuildRef.current = res.windows_build;
+          setWindowsBuild(res.windows_build);
         } catch {}
       }
 
@@ -316,6 +398,7 @@ export const App: React.FC = () => {
       document.documentElement.setAttribute("data-theme", effTheme);
       document.documentElement.setAttribute("data-backdrop", effBackdrop);
       applyAccentToDocument(nextSettings.accent_hex || DEFAULT_ACCENT_HEX, effTheme);
+      applyUiScaleToDocument(nextSettings.ui_scale_percent, lastAppliedUiScaleRef);
 
       const osReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const isReduced = resolveReducedMotion(nextSettings.reduced_motion, osReduced);
@@ -346,46 +429,13 @@ export const App: React.FC = () => {
     const unlisteners: Array<() => void> = [];
 
     const boot = async () => {
-      try {
-        const [dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus] =
-          await Promise.all([
-            api.listDownloads(),
-            api.listQueues(),
-            api.listCategories(),
-            api.getSettings(),
-            api.isBasketVisible(),
-            api.listGrabberProjects().catch(() => ({ projects: [] })),
-            api.listSyncItems().catch(() => ({ items: [] })),
-            api.getToolsStatus().catch(() => null),
-          ]);
-        if (cancelled) return;
-        setDownloads(dlRes.items);
-        setQueues(qRes.queues);
-        setCategories(catRes.categories);
-        setSettings(setRes);
-        setBasketVisible(basketVis);
-        setGrabberProjects(grabRes.projects);
-        setSyncItems(syncRes.items);
-        if (tStatus) setToolsStatus(tStatus);
-        await syncVisualTokens(setRes, true);
-      } catch (err) {
-        console.error("Failed to hydrate Zing desktop state:", err);
-      }
-
-      // Non-blocking, one-time-per-launch GitHub Releases check (cached across tray reopen).
-      api
-        .checkAppUpdate(false)
-        .then((res) => {
-          if (!cancelled && res.update && !res.dismissed) {
-            setAvailableUpdate(res.update);
-          }
-        })
-        .catch(() => {});
-
-      // Reliable discrete engine events
-      await subscribeEngineEvents((evt: ServerEvent) => {
+      const eventTouchedDownloads = new Set<string>();
+      const eventRemovedDownloads = new Set<string>();
+      const handleEngineEvent = (evt: ServerEvent) => {
         switch (evt.topic) {
           case "evt.item_added":
+            eventRemovedDownloads.delete(evt.payload.item.id);
+            eventTouchedDownloads.add(evt.payload.item.id);
             setDownloads((prev) => [
               evt.payload.item,
               ...prev.filter((d) => d.id !== evt.payload.item.id),
@@ -394,6 +444,8 @@ export const App: React.FC = () => {
             break;
           case "evt.state_changed": {
             const updated = evt.payload.item;
+            eventRemovedDownloads.delete(updated.id);
+            eventTouchedDownloads.add(updated.id);
             setDownloads((prev) => {
               const exists = prev.some((d) => d.id === updated.id);
               if (!exists) return [updated, ...prev];
@@ -408,7 +460,7 @@ export const App: React.FC = () => {
                 updated.total_bytes,
                 0
               );
-              if (settingsRef.current.show_complete_dialog) {
+              if (settingsRef.current.show_complete_dialog && !updated.ephemeral_session) {
                 setCompletedToast(updated);
               }
             } else if (updated.state === "paused" || updated.state === "error") {
@@ -428,7 +480,11 @@ export const App: React.FC = () => {
           }
           case "evt.item_removed": {
             const removedSet = new Set(evt.payload.ids);
-            for (const id of evt.payload.ids) telemetryStore.clearItem(id);
+            for (const id of evt.payload.ids) {
+              eventTouchedDownloads.delete(id);
+              eventRemovedDownloads.add(id);
+              telemetryStore.clearItem(id);
+            }
             setDownloads((prev) => prev.filter((d) => !removedSet.has(d.id)));
             setSelectedIds((prev) => {
               const next = new Set(prev);
@@ -445,6 +501,9 @@ export const App: React.FC = () => {
                 ? prev.map((q) => (q.id === evt.payload.queue.id ? evt.payload.queue : q))
                 : [...prev, evt.payload.queue];
             });
+            break;
+          case "evt.scheduled_downloads_updated":
+            setScheduledDownloadsTick((t) => t + 1);
             break;
           case "evt.post_queue_action_pending":
             setPostActionAlert({
@@ -473,10 +532,101 @@ export const App: React.FC = () => {
               setToolsInstallError(evt.payload.error);
             }
             break;
+          case "evt.torrent_prompt_requested":
+            if (isTorrentUrlOrMagnet(evt.payload.input)) {
+              setTorrentPrompt({
+                input: evt.payload.input,
+                ephemeral_session: evt.payload.ephemeral_session,
+              });
+            }
+            break;
           default:
             break;
         }
-      });
+      };
+
+      try {
+        const stopEvents = await subscribeThenHydrate({
+          subscribeEvents: subscribeEngineEvents,
+          fetchSnapshot: async () => {
+            const [dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus] =
+              await Promise.all([
+                api.listDownloads(),
+                api.listQueues(),
+                api.listCategories(),
+                api.getSettings(),
+                api.isBasketVisible(),
+                api.listGrabberProjects().catch(() => ({ projects: [] })),
+                api.listSyncItems().catch(() => ({ items: [] })),
+                api.getToolsStatus().catch(() => null),
+              ]);
+            return { dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus };
+          },
+          onEvent: handleEngineEvent,
+          onSnapshot: ({ dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus }) => {
+            setDownloads((prev) =>
+              mergeInitialDownloads(
+                dlRes.items,
+                prev,
+                eventTouchedDownloads,
+                eventRemovedDownloads
+              )
+            );
+            setQueues(qRes.queues);
+            setCategories(catRes.categories);
+            setSettings(setRes);
+            setBasketVisible(basketVis);
+            setGrabberProjects(grabRes.projects);
+            setSyncItems(syncRes.items);
+            if (tStatus) setToolsStatus(tStatus);
+            void syncVisualTokens(setRes, true);
+          },
+          isCancelled: () => cancelled,
+        });
+        if (stopEvents) unlisteners.push(stopEvents);
+      } catch (err) {
+        console.error("Failed to hydrate Zing desktop state:", err);
+      }
+
+      // Non-blocking, one-time-per-launch GitHub Releases check (cached across tray reopen).
+      api
+        .checkAppUpdate(false)
+        .then((res) => {
+          if (!cancelled && res.update && !res.dismissed) {
+            setAvailableUpdate(res.update);
+          }
+        })
+        .catch(() => {});
+
+      // Non-blocking first-run onboarding checks (Browser Integration first, then .torrent / magnet: associations).
+      let browserPromptOptedOut = false;
+      let torrentAssocOptedOut = false;
+      try {
+        browserPromptOptedOut = localStorage.getItem(BROWSER_PROMPT_OPT_OUT_KEY) === "1";
+        torrentAssocOptedOut = localStorage.getItem(TORRENT_ASSOC_PROMPT_OPT_OUT_KEY) === "1";
+      } catch {}
+      if (!browserPromptOptedOut || !torrentAssocOptedOut) {
+        Promise.all([
+          browserPromptOptedOut
+            ? Promise.resolve(null)
+            : api.getBrowserIntegrationStatus().catch(() => null),
+          torrentAssocOptedOut
+            ? Promise.resolve(null)
+            : api.getTorrentAssociationStatus().catch(() => null),
+        ])
+          .then(([browserStatus, assocStatus]) => {
+            if (cancelled) return;
+            if (shouldPromptBrowserConnect(browserStatus, browserPromptOptedOut)) {
+              setBrowserPromptStatus(browserStatus);
+              setShowBrowserPrompt(true);
+            }
+            if (shouldPromptTorrentAssociations(assocStatus, torrentAssocOptedOut)) {
+              setTorrentAssocPromptStatus(assocStatus);
+              setShowTorrentAssocPrompt(true);
+            }
+          })
+          .catch(() => {});
+      }
 
       if (cancelled) return;
 
@@ -508,13 +658,35 @@ export const App: React.FC = () => {
         })
       );
       await register(
+        listen<string[]>("zing://open-torrent-inputs", (ev) => {
+          if (ev.payload.length > 0) {
+            setTorrentPrompt({ input: ev.payload[0] });
+          }
+        })
+      );
+      await register(
+        listen<PickedTorrentFile[]>("zing://open-torrent-files", (ev) => {
+          if (ev.payload.length > 0) {
+            setTorrentPrompt({
+              torrent_base64: ev.payload[0].base64,
+              filename: ev.payload[0].filename,
+            });
+          }
+        })
+      );
+      await register(
         listen<string[]>("zing://clipboard-urls", (ev) => {
-          if (ev.payload.length === 1) {
-            setAddModalUrl(ev.payload[0]);
-          } else if (ev.payload.length > 1) {
+          const torrents = ev.payload.filter(isTorrentUrlOrMagnet);
+          const regular = ev.payload.filter((u) => !isTorrentUrlOrMagnet(u));
+          if (torrents.length > 0) {
+            setTorrentPrompt({ input: torrents[0] });
+          }
+          if (regular.length === 1 && torrents.length === 0) {
+            setAddModalUrl(regular[0]);
+          } else if (regular.length > (torrents.length > 0 ? 0 : 1)) {
             api
               .addBatch(
-                ev.payload.map((u) => ({ url: u, start_mode: "queue" })),
+                regular.map((u) => ({ url: u, start_mode: "queue" })),
                 "main"
               )
               .catch(() => {});
@@ -523,13 +695,18 @@ export const App: React.FC = () => {
       );
       await register(
         listen<string[]>("zing://dropped-urls", (ev) => {
-          if (ev.payload.length === 1) {
-            setAddModalUrl(ev.payload[0]);
-          } else if (ev.payload.length > 1) {
+          const torrents = ev.payload.filter(isTorrentUrlOrMagnet);
+          const regular = ev.payload.filter((u) => !isTorrentUrlOrMagnet(u));
+          if (torrents.length > 0) {
+            setTorrentPrompt({ input: torrents[0] });
+          }
+          if (regular.length === 1 && torrents.length === 0) {
+            setAddModalUrl(regular[0]);
+          } else if (regular.length > (torrents.length > 0 ? 0 : 1)) {
             // Multiple dropped URLs -> enqueue batch cleanly
             api
               .addBatch(
-                ev.payload.map((u) => ({ url: u, start_mode: "queue" })),
+                regular.map((u) => ({ url: u, start_mode: "queue" })),
                 "main"
               )
               .catch(() => {});
@@ -600,6 +777,7 @@ export const App: React.FC = () => {
         patch.backdrop_mode !== undefined ||
         patch.accent_hex !== undefined ||
         patch.reduced_motion !== undefined ||
+        patch.ui_scale_percent !== undefined ||
         patch.locale !== undefined;
       const nativeBackdropChanged =
         patch.theme !== undefined || patch.backdrop_mode !== undefined;
@@ -644,14 +822,7 @@ export const App: React.FC = () => {
   );
 
   const hasActiveDownloads = useMemo(
-    () =>
-      downloads.some(
-        (d) =>
-          d.state === "downloading" ||
-          d.state === "probing" ||
-          d.state === "merging" ||
-          d.state === "scanning"
-      ),
+    () => hasActiveOrSeedingDownloads(downloads),
     [downloads]
   );
 
@@ -778,15 +949,28 @@ export const App: React.FC = () => {
 
   const handleOpenAddModal = useCallback(async (prefill?: string) => {
     if (prefill !== undefined) {
-      setAddModalUrl(prefill);
+      if (isTorrentUrlOrMagnet(prefill)) {
+        setTorrentPrompt({ input: prefill });
+      } else {
+        setAddModalUrl(prefill);
+      }
       return;
     }
     let clipUrl = "";
     if (isTauriRuntime()) {
       try {
         const clip = (await readText())?.trim() ?? "";
+        if (/^magnet:\?/i.test(clip)) {
+          setTorrentPrompt({ input: clip.split(/\s+/)[0] });
+          return;
+        }
         if (/^(https?|ftps?):\/\//i.test(clip)) {
-          clipUrl = clip.split(/\s+/)[0];
+          const candidate = clip.split(/\s+/)[0];
+          if (isTorrentUrlOrMagnet(candidate)) {
+            setTorrentPrompt({ input: candidate });
+            return;
+          }
+          clipUrl = candidate;
         }
       } catch {}
     }
@@ -795,18 +979,36 @@ export const App: React.FC = () => {
 
   const hasOpenModal =
     addModalUrl !== null ||
+    torrentPrompt !== null ||
     zipPreviewUrl !== null ||
     refreshItem !== null ||
     showBatch ||
     showScheduler ||
     showSettings ||
-    showGrabberWizard;
+    showGrabberWizard ||
+    showBrowserPrompt ||
+    showTorrentAssocPrompt;
 
   // Global keyboard shortcuts (Ctrl+N, Ctrl+F, Ctrl+A, Space, Delete, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (showBrowserPrompt) {
+          if (!browserPromptInstalling) {
+            setShowBrowserPrompt(false);
+            setBrowserPromptError(null);
+          }
+          return;
+        }
+        if (showTorrentAssocPrompt) {
+          if (!torrentAssocInstalling) {
+            setShowTorrentAssocPrompt(false);
+            setTorrentAssocError(null);
+          }
+          return;
+        }
         setAddModalUrl(null);
+        setTorrentPrompt(null);
         setZipPreviewUrl(null);
         setRefreshItem(null);
         setShowBatch(false);
@@ -871,12 +1073,22 @@ export const App: React.FC = () => {
         setInspectedId((prev) => (prev === only ? null : only));
       } else if (inDownloadsTable && !inInput && e.key === "Delete" && selectedIds.size > 0) {
         e.preventDefault();
-        api.removeDownloads(Array.from(selectedIds), false).catch(() => {});
+        api.removeDownloads(Array.from(selectedIds), false).catch(reportActionError);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filteredDownloads, selectedIds, handleOpenAddModal, hasOpenModal, sidebarFilter.kind]);
+  }, [
+    filteredDownloads,
+    selectedIds,
+    handleOpenAddModal,
+    hasOpenModal,
+    sidebarFilter.kind,
+    showBrowserPrompt,
+    browserPromptInstalling,
+    showTorrentAssocPrompt,
+    torrentAssocInstalling,
+  ]);
 
   const handleToolbarAction = (id: ToolbarButtonId) => {
     const ids = Array.from(selectedIds);
@@ -885,16 +1097,16 @@ export const App: React.FC = () => {
         handleOpenAddModal();
         break;
       case "resume":
-        if (ids.length > 0) api.resumeDownloads(ids, true).catch(() => {});
+        if (ids.length > 0) api.resumeDownloads(ids, true).catch(reportActionError);
         break;
       case "pause":
-        if (ids.length > 0) api.pauseDownloads(ids).catch(() => {});
+        if (ids.length > 0) api.pauseDownloads(ids).catch(reportActionError);
         break;
       case "stop_all":
-        api.pauseAll().catch(() => {});
+        api.pauseAll().catch(reportActionError);
         break;
       case "delete":
-        if (ids.length > 0) api.removeDownloads(ids, false).catch(() => {});
+        if (ids.length > 0) api.removeDownloads(ids, false).catch(reportActionError);
         break;
       case "batch":
         setShowBatch(true);
@@ -915,21 +1127,57 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleResumeDownloads = useCallback((ids: string[]) => {
-    api.resumeDownloads(ids, true).catch(() => {});
-  }, []);
+  const handleResumeDownloads = useCallback(
+    (ids: string[]) => {
+      api.resumeDownloads(ids, true).catch(reportActionError);
+    },
+    [reportActionError]
+  );
 
-  const handlePauseDownloads = useCallback((ids: string[]) => {
-    api.pauseDownloads(ids).catch(() => {});
-  }, []);
+  const handlePauseDownloads = useCallback(
+    (ids: string[]) => {
+      api.pauseDownloads(ids).catch(reportActionError);
+    },
+    [reportActionError]
+  );
 
-  const handleRetryDownloads = useCallback((ids: string[]) => {
-    api.retryDownloads(ids).catch(() => {});
-  }, []);
+  const handleRetryDownloads = useCallback(
+    (ids: string[]) => {
+      api.retryDownloads(ids).catch(reportActionError);
+    },
+    [reportActionError]
+  );
 
-  const handleOpenFolder = useCallback((item: DownloadSummary) => {
-    api.revealInExplorer(item.id).catch(() => {});
-  }, []);
+  const handleStartSeeding = useCallback(
+    async (id: string, policy?: SeedingPolicy) => {
+      try {
+        const updated = await api.startSeeding(id, policy);
+        setDownloads((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      } catch (err) {
+        reportActionError(err);
+      }
+    },
+    [reportActionError]
+  );
+
+  const handleStopSeeding = useCallback(
+    async (id: string) => {
+      try {
+        const updated = await api.stopSeeding(id);
+        setDownloads((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      } catch (err) {
+        reportActionError(err);
+      }
+    },
+    [reportActionError]
+  );
+
+  const handleOpenFolder = useCallback(
+    (item: DownloadSummary) => {
+      api.revealInExplorer(item.id).catch(reportActionError);
+    },
+    [reportActionError]
+  );
 
   const inspectedItem = useMemo(
     () => (inspectedId ? downloads.find((d) => d.id === inspectedId) ?? null : null),
@@ -945,8 +1193,14 @@ export const App: React.FC = () => {
       .filter(Boolean)
       .join("\n");
     if (payload.trim()) {
-      const m = payload.match(/https?:\/\/[^\s"'<>]+|ftps?:\/\/[^\s"'<>]+/i);
-      if (m) setAddModalUrl(m[0]);
+      const m = payload.match(/magnet:\?[^\s"'<>]+|https?:\/\/[^\s"'<>]+|ftps?:\/\/[^\s"'<>]+/i);
+      if (m) {
+        if (isTorrentUrlOrMagnet(m[0])) {
+          setTorrentPrompt({ input: m[0] });
+        } else {
+          setAddModalUrl(m[0]);
+        }
+      }
     }
   };
 
@@ -999,6 +1253,71 @@ export const App: React.FC = () => {
     } catch {}
   }, []);
 
+  const formatPromptError = (err: unknown): string =>
+    typeof err === "object" && err && "message" in err
+      ? String((err as { message: string }).message)
+      : String(err);
+
+  const handleConfirmBrowserConnect = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setBrowserPromptInstalling(true);
+    setBrowserPromptError(null);
+    try {
+      const nextStatus = await api.installBrowserIntegration();
+      setBrowserPromptStatus(nextStatus);
+      setShowBrowserPrompt(false);
+    } catch (err) {
+      setBrowserPromptError(formatPromptError(err));
+    } finally {
+      setBrowserPromptInstalling(false);
+    }
+  }, []);
+
+  const handleRemindLaterBrowserConnect = useCallback(() => {
+    if (browserPromptInstalling) return;
+    setBrowserPromptError(null);
+    setShowBrowserPrompt(false);
+  }, [browserPromptInstalling]);
+
+  const handleOptOutBrowserConnect = useCallback(() => {
+    if (browserPromptInstalling) return;
+    try {
+      localStorage.setItem(BROWSER_PROMPT_OPT_OUT_KEY, "1");
+    } catch {}
+    setBrowserPromptError(null);
+    setShowBrowserPrompt(false);
+  }, [browserPromptInstalling]);
+
+  const handleConfirmTorrentAssoc = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setTorrentAssocInstalling(true);
+    setTorrentAssocError(null);
+    try {
+      const nextStatus = await api.registerTorrentAssociations();
+      setTorrentAssocPromptStatus(nextStatus);
+      setShowTorrentAssocPrompt(false);
+    } catch (err) {
+      setTorrentAssocError(formatPromptError(err));
+    } finally {
+      setTorrentAssocInstalling(false);
+    }
+  }, []);
+
+  const handleRemindLaterTorrentAssoc = useCallback(() => {
+    if (torrentAssocInstalling) return;
+    setTorrentAssocError(null);
+    setShowTorrentAssocPrompt(false);
+  }, [torrentAssocInstalling]);
+
+  const handleOptOutTorrentAssoc = useCallback(() => {
+    if (torrentAssocInstalling) return;
+    try {
+      localStorage.setItem(TORRENT_ASSOC_PROMPT_OPT_OUT_KEY, "1");
+    } catch {}
+    setTorrentAssocError(null);
+    setShowTorrentAssocPrompt(false);
+  }, [torrentAssocInstalling]);
+
   return (
     <I18nProvider locale={locale}>
       <div
@@ -1012,34 +1331,39 @@ export const App: React.FC = () => {
           searchInputRef={searchInputRef}
           theme={settings.theme}
           backdropMode={settings.backdrop_mode}
+          windowsBuild={windowsBuild}
           accentHex={settings.accent_hex}
           locale={locale}
           reducedMotion={settings.reduced_motion}
           globalSpeedLimitBps={settings.global_speed_limit_bps}
           basketVisible={basketVisible}
           onChangeTheme={(theme: ThemeMode) => {
-            handleUpdateSettings({ theme }).catch(() => {});
+            handleUpdateSettings({ theme }).catch(reportActionError);
           }}
           onChangeBackdrop={(backdrop_mode: BackdropMode) => {
-            handleUpdateSettings({ backdrop_mode }).catch(() => {});
+            handleUpdateSettings({ backdrop_mode }).catch(reportActionError);
           }}
           onChangeAccent={(accent_hex: string) => {
-            handleUpdateSettings({ accent_hex }).catch(() => {});
+            handleUpdateSettings({ accent_hex }).catch(reportActionError);
           }}
           onChangeLocale={(loc: LocaleCode) => {
-            handleUpdateSettings({ locale: loc }).catch(() => {});
+            handleUpdateSettings({ locale: loc }).catch(reportActionError);
           }}
           onSetGlobalSpeedLimit={async (bps) => {
-            await api.setSpeedLimit(bps);
-            await handleUpdateSettings({ global_speed_limit_bps: bps }).catch(() => {});
+            try {
+              await api.setSpeedLimit(bps);
+              await handleUpdateSettings({ global_speed_limit_bps: bps });
+            } catch (err) {
+              reportActionError(err);
+            }
           }}
           onToggleBasket={async () => {
             const next = !basketVisible;
             if (isTauriRuntime()) {
-              await api.setBasketVisible(next).catch(() => {});
+              await api.setBasketVisible(next).catch(reportActionError);
             }
             setBasketVisible(next);
-            await handleUpdateSettings({ show_drop_basket: next }).catch(() => {});
+            await handleUpdateSettings({ show_drop_basket: next }).catch(reportActionError);
           }}
         />
 
@@ -1130,20 +1454,24 @@ export const App: React.FC = () => {
                   setShowGrabberWizard(true);
                 }}
                 onRunProject={(id) => {
-                  api.runGrabberProject(id, false).catch(() => {});
+                  api.runGrabberProject(id, false).catch(reportActionError);
                 }}
                 onCancelProject={(id) => {
-                  api.cancelGrabberProject(id).catch(() => {});
+                  api.cancelGrabberProject(id).catch(reportActionError);
                 }}
                 onDeleteProject={async (id) => {
-                  await api.deleteGrabberProject(id).catch(() => {});
-                  setGrabberProjects((prev) => prev.filter((p) => p.id !== id));
-                  if (sidebarFilter.projectId === id) {
-                    setSidebarFilter({ kind: "grabber", projectId: null });
+                  try {
+                    await api.deleteGrabberProject(id);
+                    setGrabberProjects((prev) => prev.filter((p) => p.id !== id));
+                    if (sidebarFilter.projectId === id) {
+                      setSidebarFilter({ kind: "grabber", projectId: null });
+                    }
+                  } catch (err) {
+                    reportActionError(err);
                   }
                 }}
                 onOpenFolder={(projectId) => {
-                  api.revealGrabberFolder(projectId).catch(() => {});
+                  api.revealGrabberFolder(projectId).catch(reportActionError);
                 }}
                 onAddSyncItem={async (item) => {
                   const res = await api.upsertSyncItem(item);
@@ -1186,8 +1514,10 @@ export const App: React.FC = () => {
                 onResume={handleResumeDownloads}
                 onPause={handlePauseDownloads}
                 onRetry={handleRetryDownloads}
+                onStartSeeding={handleStartSeeding}
+                onStopSeeding={handleStopSeeding}
                 onRefreshAddress={(item) => setRefreshItem(item)}
-                onOpenFile={(item) => api.openDownloadedFile(item.id).catch(() => {})}
+                onOpenFile={(item) => api.openDownloadedFile(item.id).catch(reportActionError)}
                 onOpenFolder={handleOpenFolder}
                 onZipPreview={(item) => setZipPreviewUrl(item.url)}
                 onTrackSync={async (item) => {
@@ -1217,23 +1547,32 @@ export const App: React.FC = () => {
                       ...prev.filter((s) => s.id !== res.item.id),
                     ]);
                     setSidebarFilter({ kind: "grabber", projectId: null });
-                  } catch {}
+                  } catch (err) {
+                    reportActionError(err);
+                  }
                 }}
-                onMoveToQueue={(ids, qid) => api.moveToQueue(ids, qid).catch(() => {})}
+                onMoveToQueue={(ids, qid) => api.moveToQueue(ids, qid).catch(reportActionError)}
                 onCopyUrl={(item) => {
+                  const textToCopy =
+                    item.source_kind === "torrent" &&
+                    !isMagnetUri(item.url) &&
+                    item.torrent?.info_hash &&
+                    item.torrent.info_hash !== "ephemeral"
+                      ? `magnet:?xt=urn:btih:${item.torrent.info_hash}`
+                      : item.url;
                   if (isTauriRuntime()) {
                     api
-                      .suppressClipboardUrl(item.url)
+                      .suppressClipboardUrl(textToCopy)
                       .catch(() => {})
                       .finally(() => {
-                        writeText(item.url).catch(() => {});
+                        writeText(textToCopy).catch(reportActionError);
                       });
                   } else {
-                    navigator.clipboard?.writeText(item.url).catch(() => {});
+                    navigator.clipboard?.writeText(textToCopy).catch(reportActionError);
                   }
                 }}
                 onRemove={(ids, deleteFiles) =>
-                  api.removeDownloads(ids, deleteFiles).catch(() => {})
+                  api.removeDownloads(ids, deleteFiles).catch(reportActionError)
                 }
                 onOpenAddModal={() => handleOpenAddModal()}
               />
@@ -1246,21 +1585,36 @@ export const App: React.FC = () => {
                     key={inspectedItem.id}
                     item={inspectedItem}
                     queue={queues.find((q) => q.id === inspectedItem.queue_id)}
+                    queues={queues}
+                    globalUploadLimitBps={settings.torrent.global_upload_limit_bps}
                     reducedMotion={settings.reduced_motion}
                     onClose={() => setInspectedId(null)}
-                    onPause={() => api.pauseDownloads([inspectedItem.id]).catch(() => {})}
-                    onResume={() => api.resumeDownloads([inspectedItem.id], true).catch(() => {})}
+                    onPause={() =>
+                      api.pauseDownloads([inspectedItem.id]).catch(reportActionError)
+                    }
+                    onResume={() =>
+                      api.resumeDownloads([inspectedItem.id], true).catch(reportActionError)
+                    }
                     onOpenFile={() =>
-                      api.openDownloadedFile(inspectedItem.id).catch(() => {})
+                      api.openDownloadedFile(inspectedItem.id).catch(reportActionError)
                     }
                     onOpenFolder={() =>
-                      api.revealInExplorer(inspectedItem.id).catch(() => {})
+                      api.revealInExplorer(inspectedItem.id).catch(reportActionError)
                     }
                     onUpdateQueuePostAction={async (q, action) => {
-                      await api.upsertQueue({ ...q, post_action: action }).catch(() => {});
-                      const updated = await api.listQueues().catch(() => null);
-                      if (updated) setQueues(updated.queues);
+                      try {
+                        await api.upsertQueue({ ...q, post_action: action });
+                        const updated = await api.listQueues();
+                        setQueues(updated.queues);
+                      } catch (err) {
+                        reportActionError(err);
+                      }
                     }}
+                    onMoveToQueue={(qid) =>
+                      api.moveToQueue([inspectedItem.id], qid).catch(reportActionError)
+                    }
+                    onStartSeeding={(policy) => handleStartSeeding(inspectedItem.id, policy)}
+                    onStopSeeding={() => handleStopSeeding(inspectedItem.id)}
                   />
                 )}
               </AnimatePresence>
@@ -1294,6 +1648,22 @@ export const App: React.FC = () => {
                 }
               }}
               onOpenZipPreview={(u) => setZipPreviewUrl(u)}
+              onOpenTorrentPreview={(req) => setTorrentPrompt(req)}
+            />
+          )}
+
+          {torrentPrompt && (
+            <TorrentPreviewModal
+              key="torrent-preview-modal"
+              target={torrentPrompt}
+              defaultSaveDir={settings.default_save_dir}
+              defaultTorrentSettings={settings.torrent}
+              queues={queues}
+              reducedMotion={settings.reduced_motion}
+              onClose={() => setTorrentPrompt(null)}
+              onSubmitted={async (params: AddDownloadParams) => {
+                await api.addDownload(params);
+              }}
             />
           )}
 
@@ -1340,6 +1710,7 @@ export const App: React.FC = () => {
               key="scheduler-modal"
               queues={queues}
               reducedMotion={settings.reduced_motion}
+              refreshToken={scheduledDownloadsTick}
               onClose={() => setShowScheduler(false)}
               onRefreshQueues={async () => {
                 const res = await api.listQueues().catch(() => null);
@@ -1377,6 +1748,7 @@ export const App: React.FC = () => {
               key="settings-modal"
               settings={settings}
               effectiveTheme={effectiveTheme}
+              windowsBuild={windowsBuild}
               categories={categories}
               toolsStatus={toolsStatus}
               toolsInstalling={toolsInstalling}
@@ -1408,18 +1780,57 @@ export const App: React.FC = () => {
             />
           )}
 
+          {showBrowserPrompt && (
+            <BrowserConnectModal
+              key="browser-connect-modal"
+              status={browserPromptStatus}
+              reducedMotion={settings.reduced_motion}
+              installing={browserPromptInstalling}
+              error={browserPromptError}
+              onConfirm={() => {
+                handleConfirmBrowserConnect().catch(() => {});
+              }}
+              onRemindLater={handleRemindLaterBrowserConnect}
+              onOptOut={handleOptOutBrowserConnect}
+            />
+          )}
+
+          {!showBrowserPrompt && showTorrentAssocPrompt && (
+            <TorrentAssocModal
+              key="torrent-assoc-modal"
+              status={torrentAssocPromptStatus}
+              reducedMotion={settings.reduced_motion}
+              installing={torrentAssocInstalling}
+              error={torrentAssocError}
+              onConfirm={() => {
+                handleConfirmTorrentAssoc().catch(() => {});
+              }}
+              onRemindLater={handleRemindLaterTorrentAssoc}
+              onOptOut={handleOptOutTorrentAssoc}
+            />
+          )}
+
           {completedToast && (
             <DownloadCompleteToast
               key={`completed-toast-${completedToast.id}`}
               item={completedToast}
               reducedMotion={settings.reduced_motion}
               onOpenFile={() =>
-                api.openDownloadedFile(completedToast.id).catch(() => {})
+                api.openDownloadedFile(completedToast.id).catch(reportActionError)
               }
               onOpenFolder={() =>
-                api.revealInExplorer(completedToast.id).catch(() => {})
+                api.revealInExplorer(completedToast.id).catch(reportActionError)
               }
               onDismiss={() => setCompletedToast(null)}
+            />
+          )}
+
+          {actionError && (
+            <ActionErrorToast
+              key="action-error-toast"
+              message={actionError}
+              reducedMotion={settings.reduced_motion}
+              onDismiss={() => setActionError(null)}
             />
           )}
         </AnimatePresence>

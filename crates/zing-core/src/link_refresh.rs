@@ -29,6 +29,59 @@ pub struct RefreshCandidate<'a> {
     pub probe: &'a ProbeResult,
 }
 
+/// Cheap local pre-filter evaluated before issuing an HTTP/FTP `probe_download` for armed
+/// `LinkRefreshWatcher`s so unrelated browser downloads never incur a remote probe stall.
+pub fn might_match_any_refresh_watcher(
+    watchers: &[LinkRefreshWatcherInfo],
+    url: &str,
+    tab_url: Option<&str>,
+    suggested_filename: Option<&str>,
+    content_length: Option<u64>,
+) -> bool {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let cand_tab = tab_url.and_then(normalized_origin_and_path);
+    let cand_suggested = suggested_filename
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let cand_url_base = url_basename(url).to_ascii_lowercase();
+    let cand_has_filename_hint = !cand_suggested.is_empty() || !cand_url_base.is_empty();
+
+    for w in watchers {
+        if w.expires_at_ms > 0 && w.expires_at_ms <= now_ms {
+            continue;
+        }
+        if let (Some(expected_len), Some(actual_len)) = (w.total_bytes, content_length)
+            && actual_len > 0
+            && expected_len != actual_len
+        {
+            continue;
+        }
+
+        let tab_matches = match (w.source_page_url.as_deref(), cand_tab.as_ref()) {
+            (Some(src), Some(cand)) => normalized_origin_and_path(src).as_ref() == Some(cand),
+            _ => false,
+        };
+        if tab_matches {
+            return true;
+        }
+
+        let w_name = w.filename.trim().to_ascii_lowercase();
+        let name_or_ext_matches = !w_name.is_empty()
+            && (cand_suggested == w_name
+                || cand_url_base == w_name
+                || same_extension(&w_name, &cand_suggested)
+                || same_extension(&w_name, &cand_url_base));
+        if name_or_ext_matches {
+            return true;
+        }
+
+        if !cand_has_filename_hint && w.etag.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Evaluates whether an incoming intercepted download matches an armed `LinkRefreshWatcher`
 /// per `docs/PROTOCOL.md` §4.2, returning a confidence score `0..=100` (or `None` if hard
 /// safety constraints fail).
@@ -440,5 +493,57 @@ mod tests {
         ];
         let offsets = select_canary_offsets(&segs, 1_212_000);
         assert_eq!(offsets, vec![0, 1_048_576 + 700_000 - 64]);
+    }
+
+    #[test]
+    fn prefilter_skips_unrelated_and_expired_watchers() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let active = LinkRefreshWatcherInfo {
+            download_id: Uuid::now_v7(),
+            source_page_url: Some("https://example.com/releases".to_string()),
+            filename: "archive.zip".to_string(),
+            total_bytes: Some(1000),
+            etag: Some("\"etag-1\"".to_string()),
+            armed_at_ms: now - 1000,
+            expires_at_ms: now + 60_000,
+        };
+        let expired = LinkRefreshWatcherInfo {
+            expires_at_ms: now - 10,
+            ..active.clone()
+        };
+
+        // Expired watcher never triggers probe
+        assert!(!might_match_any_refresh_watcher(
+            &[expired],
+            "https://cdn.other.net/archive.zip",
+            Some("https://example.com/releases"),
+            Some("archive.zip"),
+            Some(1000),
+        ));
+
+        // Unrelated file & tab & size skipped locally
+        assert!(!might_match_any_refresh_watcher(
+            &[active.clone()],
+            "https://cdn.other.net/wallpaper.png",
+            Some("https://photos.other.net/gallery"),
+            Some("wallpaper.png"),
+            Some(5000),
+        ));
+
+        // Matching tab hint or filename hint triggers probe
+        assert!(might_match_any_refresh_watcher(
+            &[active.clone()],
+            "https://cdn.other.net/download?id=9",
+            Some("https://example.com/releases"),
+            None,
+            None,
+        ));
+        assert!(might_match_any_refresh_watcher(
+            &[active],
+            "https://cdn.other.net/archive.zip?sig=2",
+            None,
+            None,
+            None,
+        ));
     }
 }

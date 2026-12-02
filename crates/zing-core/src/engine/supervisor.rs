@@ -20,14 +20,16 @@ use zing_ipc::{
     redact_url_userinfo, sanitize_error_text,
 };
 
-use crate::antivirus::scan_file;
+use crate::antivirus::scan_file_cancellable;
 use crate::categories::{claim_target_path, match_category, resolve_category_save_dir};
+use crate::engine::emit_state_changed;
 use crate::engine::segment::{
     ActiveSegment, MIN_SPLIT_BYTES, SegmentPool, validate_persisted_segments,
 };
 use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
+use crate::link_refresh::verify_canary_integrity;
 use crate::net::ftp::{
     FtpCheckpoint, FtpSession, download_ftp_segmented, download_ftp_with_session,
     probe_ftp_with_session,
@@ -42,9 +44,9 @@ use crate::net::proxy::{
 };
 use crate::storage::db::{PersistedDownload, StateDb};
 use crate::storage::file::{
-    clear_sparse_flag, compute_md5_file, compute_sha256_file, configure_part_file,
-    finalize_part_file, free_disk_space_bytes, prepare_part_file, to_windows_extended_path,
-    write_all_at,
+    clear_sparse_flag, compute_md5_file_cancellable, compute_sha256_file_cancellable,
+    configure_part_file, finalize_part_file, free_disk_space_bytes, part_path_for,
+    prepare_part_file, to_windows_extended_path, write_all_at,
 };
 use crate::storage::vault::CredentialVault;
 
@@ -75,6 +77,8 @@ pub struct SupervisorConfig {
     pub(crate) pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
     pub bulk_client: Option<Client>,
     pub extra_ca_der: Vec<Vec<u8>>,
+    pub torrent_ctx: Option<crate::torrent::supervisor::TorrentSupervisorContext>,
+    pub torrent_init_err: Option<CoreError>,
 }
 
 /// Returns true when a transport/proxy failure should trigger automatic failover to the next
@@ -168,11 +172,7 @@ pub async fn run_download_supervisor(
         finalize_pending_sync_commit(&db_c, &tx_c, &summary, pending).await;
     }
 
-    let _ = tx_c.send(ServerEvent::StateChanged {
-        id: summary.id,
-        prev_state,
-        item: summary.clone(),
-    });
+    emit_state_changed(&tx_c, summary.id, prev_state, &summary);
     summary
 }
 
@@ -190,8 +190,28 @@ async fn run_download_supervisor_impl(
     telemetry: Arc<ActiveTelemetry>,
     events_tx: broadcast::Sender<ServerEvent>,
     cancel: CancellationToken,
-    cfg: SupervisorConfig,
+    mut cfg: SupervisorConfig,
 ) -> (DownloadSummary, DownloadState) {
+    if rec.summary.source_kind == SourceKind::Torrent {
+        let Some(t_ctx) = cfg.torrent_ctx.take() else {
+            let err = cfg
+                .torrent_init_err
+                .take()
+                .unwrap_or_else(|| CoreError::Internal("torrent runtime context unavailable".to_string()));
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        };
+        return crate::torrent::supervisor::run_torrent_supervisor(
+            rec,
+            is_resume,
+            db,
+            telemetry,
+            events_tx,
+            cancel,
+            t_ctx,
+        )
+        .await;
+    }
+
     let id = rec.summary.id;
     let prev_state = rec.summary.state;
 
@@ -202,11 +222,7 @@ async fn run_download_supervisor_impl(
     let _ = db
         .update_download_state_async(id, DownloadState::Probing, None, None)
         .await;
-    let _ = events_tx.send(ServerEvent::StateChanged {
-        id,
-        prev_state,
-        item: rec.summary.clone(),
-    });
+    emit_state_changed(&events_tx, id, prev_state, &rec.summary);
 
     // Build proxy-configured client when per-download or default proxy is active.
     let eff_proxy_cfg = rec.proxy.as_ref().or(default_proxy.as_ref());
@@ -691,17 +707,42 @@ async fn run_download_supervisor_impl(
         if let Err(err) = validate_resume_metadata(&rec.summary, &probe) {
             return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
         }
-        if !probe.resumable {
-            let err = CoreError::RemoteFileChanged {
-                expected: "Accept-Ranges: bytes".to_string(),
-                actual: "non-resumable endpoint".to_string(),
-            };
-            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        if probe.total_bytes.is_some() {
+            if !probe.resumable {
+                let err = CoreError::RemoteFileChanged {
+                    expected: "Accept-Ranges: bytes".to_string(),
+                    actual: "non-resumable endpoint".to_string(),
+                };
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            if !has_strong_resume_validator(&probe)
+                && !rec.part_path.is_empty()
+                && Url::parse(&probe.final_url)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+            {
+                let segs = db.load_segments_async(id).await.unwrap_or_default();
+                if let Err(err) = verify_canary_integrity(
+                    &client,
+                    &probe.final_url,
+                    &rec.headers,
+                    &rec.cookies,
+                    eff_proxy,
+                    Some(&vault),
+                    Path::new(&rec.part_path),
+                    &segs,
+                    rec.summary.downloaded_bytes,
+                )
+                .await
+                {
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
+            }
         }
     }
 
-    // Strip sensitive origin headers if probing redirected cross-origin or downgraded HTTPS -> HTTP
-    // so `Authorization`/`Cookie`/API keys are never forwarded to third-party CDNs or cleartext HTTP.
+    // Strip sensitive origin headers & host-only cookies if probing redirected cross-origin or
+    // downgraded HTTPS -> HTTP so secrets are never forwarded to third-party CDNs or cleartext HTTP.
     let origin_changed = match (Url::parse(&rec.summary.url), Url::parse(&probe.final_url)) {
         (Ok(a), Ok(b)) => {
             !a.scheme().eq_ignore_ascii_case(b.scheme())
@@ -714,12 +755,13 @@ async fn run_download_supervisor_impl(
     if origin_changed {
         rec.headers
             .retain(|k, _| !zing_ipc::is_sensitive_header_name(k));
+        rec.cookies.retain(|c| !c.domain.trim().is_empty());
     }
 
     // Populate probed metadata on fresh start (while respecting explicit filename/category overrides)
     rec.summary.url = redact_url_userinfo(&probe.final_url);
     rec.summary.total_bytes = probe.total_bytes;
-    rec.summary.resumable = probe.resumable;
+    rec.summary.resumable = probe.resumable && probe.total_bytes.is_some();
     rec.summary.etag = probe.etag.clone();
     rec.summary.last_modified = probe.last_modified.clone();
     telemetry.set_total_bytes(probe.total_bytes);
@@ -760,6 +802,25 @@ async fn run_download_supervisor_impl(
         let target_dir = PathBuf::from(&rec.summary.save_dir);
         let desired_name = rec.summary.filename.clone();
         let policy = rec.conflict_policy;
+
+        if policy == zing_ipc::ConflictPolicy::Overwrite {
+            let candidate_final = target_dir.join(&desired_name);
+            let candidate_part = part_path_for(&candidate_final);
+            if db
+                .has_non_completed_by_part_path_async(
+                    candidate_part.to_string_lossy().into_owned(),
+                    id,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                let err = CoreError::FileConflict {
+                    path: candidate_final.to_string_lossy().into_owned(),
+                };
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+        }
+
         let claimed = match tokio::task::spawn_blocking(move || {
             claim_target_path(&target_dir, &desired_name, policy)
         })
@@ -821,13 +882,47 @@ async fn run_download_supervisor_impl(
                 && let Some(total) = rec.summary.total_bytes
                 && existing_part_len > 0
                 && existing_part_len < total
+                && Url::parse(&probe.final_url)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
             {
-                rec.summary.downloaded_bytes = existing_part_len;
-                adopted_segments = Some(build_prefix_resume_spans(
+                let candidate_spans = build_prefix_resume_spans(
                     existing_part_len,
                     total,
                     max_connections_live.load(Ordering::Relaxed),
-                ));
+                );
+                match verify_canary_integrity(
+                    &client,
+                    &probe.final_url,
+                    &rec.headers,
+                    &rec.cookies,
+                    eff_proxy,
+                    Some(&vault),
+                    Path::new(&rec.part_path),
+                    &candidate_spans,
+                    existing_part_len,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        rec.summary.downloaded_bytes = existing_part_len;
+                        adopted_segments = Some(candidate_spans);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            download_id = %id,
+                            error = %reason,
+                            "orphan .zingpart prefix failed canary integrity check under ResumeExisting; truncating and restarting from byte 0"
+                        );
+                        effective_resume = false;
+                        existing_part_len = 0;
+                        rec.summary.downloaded_bytes = 0;
+                    }
+                }
+            } else {
+                effective_resume = false;
+                existing_part_len = 0;
+                rec.summary.downloaded_bytes = 0;
             }
             telemetry
                 .downloaded_bytes
@@ -887,11 +982,7 @@ async fn run_download_supervisor_impl(
         let _ = db
             .update_download_state_async(id, DownloadState::Downloading, None, None)
             .await;
-        let _ = events_tx.send(ServerEvent::StateChanged {
-            id,
-            prev_state: DownloadState::Probing,
-            item: rec.summary.clone(),
-        });
+        emit_state_changed(&events_tx, id, DownloadState::Probing, &rec.summary);
 
         // Corrupt `.zingpart` & SQLite segment metadata recovery guard:
         // Inspect actual on-disk `.zingpart` length BEFORE `configure_part_file` / `prepare_part_file`
@@ -919,6 +1010,13 @@ async fn run_download_supervisor_impl(
             && rec.summary.resumable
             && rec.summary.total_bytes.is_some_and(|b| b >= 2 * 1024 * 1024)
             && max_connections_live.load(Ordering::Relaxed).clamp(1, 4) > 1;
+
+        if !is_ftp_scheme && !use_segmented {
+            effective_resume = false;
+            rec.summary.resumable = false;
+            rec.summary.downloaded_bytes = 0;
+            telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
+        }
 
         if effective_resume && is_ftp_scheme {
             let total_bytes = rec.summary.total_bytes.unwrap_or(0);
@@ -1291,6 +1389,8 @@ async fn run_download_supervisor_impl(
                     rec.summary.downloaded_bytes = 0;
                     let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
                     let _ = db.upsert_download_async(rec.clone()).await;
+                    let f_trunc = file.clone();
+                    let _ = tokio::task::spawn_blocking(move || f_trunc.set_len(0)).await;
 
                     let res = run_single_stream_transfer(
                         parsed_url,
@@ -1376,12 +1476,16 @@ async fn run_download_supervisor_impl(
             Err(CoreError::Cancelled) => {
                 if !rec.summary.resumable {
                     let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                    rec.summary.downloaded_bytes = 0;
+                    telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
                 }
                 return transition_paused(rec, &db, &telemetry, &events_tx).await;
             }
             Err(err) => {
                 if !rec.summary.resumable {
                     let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
+                    rec.summary.downloaded_bytes = 0;
+                    telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
                 }
                 return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
             }
@@ -1398,22 +1502,22 @@ async fn run_download_supervisor_impl(
     let _ = db
         .update_download_state_async(id, DownloadState::Scanning, None, None)
         .await;
-    let _ = events_tx.send(ServerEvent::StateChanged {
-        id,
-        prev_state: pre_scanning_state,
-        item: rec.summary.clone(),
-    });
+    emit_state_changed(&events_tx, id, pre_scanning_state, &rec.summary);
 
     if let Some(expected) = &rec.summary.expected_checksum {
         let p_clone = part_path.clone();
         let algo = expected.algo;
+        let hash_cancel = cancel.clone();
         let actual = match tokio::task::spawn_blocking(move || match algo {
-            ChecksumAlgo::Sha256 => compute_sha256_file(&p_clone),
-            ChecksumAlgo::Md5 => compute_md5_file(&p_clone),
+            ChecksumAlgo::Sha256 => compute_sha256_file_cancellable(&p_clone, &hash_cancel),
+            ChecksumAlgo::Md5 => compute_md5_file_cancellable(&p_clone, &hash_cancel),
         })
         .await
         {
             Ok(Ok(digest)) => digest,
+            Ok(Err(CoreError::Cancelled)) => {
+                return transition_paused(rec, &db, &telemetry, &events_tx).await;
+            }
             Ok(Err(err)) => {
                 return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
             }
@@ -1439,7 +1543,7 @@ async fn run_download_supervisor_impl(
     }
 
     if cfg.antivirus.enabled {
-        match scan_file(&cfg.antivirus, &part_path).await {
+        match scan_file_cancellable(&cfg.antivirus, &part_path, &cancel).await {
             Ok(AntivirusScanOutcome::Clean | AntivirusScanOutcome::Skipped) => {}
             Ok(AntivirusScanOutcome::ThreatDetected {
                 exit_code,
@@ -1456,6 +1560,9 @@ async fn run_download_supervisor_impl(
             Ok(AntivirusScanOutcome::ScanError { exit_code, details }) => {
                 let err = CoreError::AntivirusScanError { exit_code, details };
                 return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            Err(CoreError::Cancelled) => {
+                return transition_paused(rec, &db, &telemetry, &events_tx).await;
             }
             Err(err) => {
                 return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
@@ -1546,33 +1653,63 @@ async fn probe_with_retry(
     }
 }
 
+fn is_weak_etag(etag: &str) -> bool {
+    let trimmed = etag.trim_start();
+    trimmed.starts_with("W/") || trimmed.starts_with("w/")
+}
+
+fn has_strong_resume_validator(probed: &zing_ipc::ProbeResult) -> bool {
+    probed.etag.as_deref().is_some_and(|e| !is_weak_etag(e)) || probed.last_modified.is_some()
+}
+
 fn validate_resume_metadata(
     stored: &DownloadSummary,
     probed: &zing_ipc::ProbeResult,
 ) -> Result<(), CoreError> {
-    if let (Some(exp_len), Some(act_len)) = (stored.total_bytes, probed.total_bytes)
-        && exp_len != act_len
-    {
-        return Err(CoreError::RemoteFileChanged {
-            expected: format!("length={exp_len}"),
-            actual: format!("length={act_len}"),
-        });
+    match (stored.total_bytes, probed.total_bytes) {
+        (Some(exp_len), Some(act_len)) if exp_len != act_len => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("length={exp_len}"),
+                actual: format!("length={act_len}"),
+            });
+        }
+        (Some(exp_len), None) => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("length={exp_len}"),
+                actual: "length=<missing>".to_string(),
+            });
+        }
+        _ => {}
     }
-    if let (Some(exp_etag), Some(act_etag)) = (&stored.etag, &probed.etag)
-        && exp_etag != act_etag
-    {
-        return Err(CoreError::RemoteFileChanged {
-            expected: format!("ETag={exp_etag}"),
-            actual: format!("ETag={act_etag}"),
-        });
+    match (&stored.etag, &probed.etag) {
+        (Some(exp_etag), Some(act_etag)) if exp_etag != act_etag => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("ETag={exp_etag}"),
+                actual: format!("ETag={act_etag}"),
+            });
+        }
+        (Some(exp_etag), None) => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("ETag={exp_etag}"),
+                actual: "ETag=<missing>".to_string(),
+            });
+        }
+        _ => {}
     }
-    if let (Some(exp_lm), Some(act_lm)) = (&stored.last_modified, &probed.last_modified)
-        && exp_lm != act_lm
-    {
-        return Err(CoreError::RemoteFileChanged {
-            expected: format!("Last-Modified={exp_lm}"),
-            actual: format!("Last-Modified={act_lm}"),
-        });
+    match (&stored.last_modified, &probed.last_modified) {
+        (Some(exp_lm), Some(act_lm)) if exp_lm != act_lm => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("Last-Modified={exp_lm}"),
+                actual: format!("Last-Modified={act_lm}"),
+            });
+        }
+        (Some(exp_lm), None) => {
+            return Err(CoreError::RemoteFileChanged {
+                expected: format!("Last-Modified={exp_lm}"),
+                actual: "Last-Modified=<missing>".to_string(),
+            });
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1704,7 +1841,9 @@ async fn run_segmented_transfer(
     let if_range = rec
         .summary
         .etag
-        .clone()
+        .as_deref()
+        .filter(|e| !is_weak_etag(e))
+        .map(str::to_string)
         .or_else(|| rec.summary.last_modified.clone());
     let mut base_headers = apply_request_headers(HeaderMap::new(), &rec.headers, &rec.cookies, &url);
     if let Some(ref ir) = if_range
@@ -2086,6 +2225,13 @@ async fn run_segment_worker(
             return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
                 expected: format!("Content-Range start={req_start}"),
                 actual: format!("Content-Range start={}", cr.start),
+            }));
+        }
+        let req_end_inclusive = req_end.saturating_sub(1);
+        if cr.end_inclusive > req_end_inclusive {
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: format!("Content-Range end <= {req_end_inclusive}"),
+                actual: format!("Content-Range end={}", cr.end_inclusive),
             }));
         }
         if let (Some(exp_total), Some(act_total)) = (expected_total, cr.total)
@@ -2573,6 +2719,9 @@ async fn transition_paused(
     rec.summary.active_connections = 0;
     rec.summary.speed_bps = 0;
     rec.summary.eta_seconds = None;
+    let _ = db
+        .update_downloaded_bytes_async(rec.summary.id, rec.summary.downloaded_bytes)
+        .await;
     let _ = db
         .update_download_state_async(rec.summary.id, DownloadState::Paused, None, None)
         .await;

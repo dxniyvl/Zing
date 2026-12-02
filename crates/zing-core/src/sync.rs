@@ -1,16 +1,19 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::Utc;
 use http::header::{
     CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RANGE,
+    USER_AGENT,
 };
 use reqwest::{Client, Method, StatusCode};
 use url::Url;
-use zing_ipc::{SyncTrackedUrl, sanitize_error_text};
+use zing_ipc::{CookieSpec, ProxyConfig, SyncTrackedUrl, sanitize_error_text};
 
 use crate::error::CoreError;
 use crate::grabber::compute_next_sync_ms;
-use crate::net::probe::parse_content_range_total;
+use crate::net::probe::{apply_request_headers, parse_content_range_total, send_http_with_auth};
+use crate::storage::vault::CredentialVault;
 
 /// Conditional freshness check result for a tracked URL (`If-None-Match` / `If-Modified-Since` / `HEAD`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +35,32 @@ pub async fn check_url_freshness(
     client: &Client,
     item: &SyncTrackedUrl,
     local_file_exists: bool,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<ConditionalProbeOutcome, CoreError> {
+    let empty_headers = HashMap::new();
+    check_url_freshness_with_context(
+        client,
+        item,
+        local_file_exists,
+        proxy,
+        vault,
+        &empty_headers,
+        &[],
+    )
+    .await
+}
+
+/// Checks whether `item.url` has changed, forwarding custom request headers, scoped cookies,
+/// proxy configuration, and vault credentials through [`send_http_with_auth`].
+pub async fn check_url_freshness_with_context(
+    client: &Client,
+    item: &SyncTrackedUrl,
+    local_file_exists: bool,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    custom_headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
 ) -> Result<ConditionalProbeOutcome, CoreError> {
     let parsed = Url::parse(item.url.trim())
         .map_err(|e| CoreError::InvalidUrl(sanitize_error_text(&e.to_string())))?;
@@ -42,34 +71,38 @@ pub async fn check_url_freshness(
     }
 
     let send_conditional = |method: Method, add_range: bool| {
-        let mut req = client.request(method, parsed.clone());
+        let mut hdrs = apply_request_headers(http::HeaderMap::new(), custom_headers, cookies, &parsed);
+        if !hdrs.contains_key(USER_AGENT) {
+            hdrs.insert(
+                USER_AGENT,
+                http::HeaderValue::from_static(concat!("Zing/", env!("CARGO_PKG_VERSION"))),
+            );
+        }
         if local_file_exists {
-            if let Some(ref etag) = item.last_etag {
-                req = req.header(IF_NONE_MATCH, etag);
+            if let Some(ref etag) = item.last_etag
+                && let Ok(hv) = http::HeaderValue::from_str(etag)
+            {
+                hdrs.insert(IF_NONE_MATCH, hv);
             }
-            if let Some(ref lm) = item.last_modified {
-                req = req.header(IF_MODIFIED_SINCE, lm);
+            if let Some(ref lm) = item.last_modified
+                && let Ok(hv) = http::HeaderValue::from_str(lm)
+            {
+                hdrs.insert(IF_MODIFIED_SINCE, hv);
             }
         }
         if add_range {
-            req = req.header(RANGE, "bytes=0-0");
+            hdrs.insert(RANGE, http::HeaderValue::from_static("bytes=0-0"));
         }
-        req
+        send_http_with_auth(client, method, &parsed, hdrs, proxy, vault)
     };
 
-    let mut resp = send_conditional(Method::HEAD, false)
-        .send()
-        .await
-        .map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
+    let mut resp = send_conditional(Method::HEAD, false).await?;
 
     if matches!(
         resp.status(),
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
     ) {
-        resp = send_conditional(Method::GET, true)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
+        resp = send_conditional(Method::GET, true).await?;
     }
 
     let status = resp.status();

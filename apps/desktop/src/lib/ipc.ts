@@ -8,6 +8,7 @@ import type {
   BrowserIntegrationStatus,
   BrowserTarget,
   CategoryRule,
+  CreateScheduledDownloadParams,
   DownloadInspectorDetail,
   DownloadSummary,
   Ef2Entry,
@@ -23,14 +24,23 @@ import type {
   ProbeResult,
   ProgressTick,
   QueueConfig,
+  ScheduledDownload,
+  SeedingPolicy,
   ServerEvent,
   SyncCheckOutcome,
   SyncTrackedUrl,
   SystemPingResult,
   TelemetryMode,
+  TorrentAssociationStatus,
+  TorrentPreview,
   ZipArchivePreview,
   ZipEntryInfo,
 } from "@zing/protocol";
+
+export interface PickedTorrentFile {
+  filename: string;
+  base64: string;
+}
 
 export interface AppUpdateInfo {
   current_version: string;
@@ -171,6 +181,21 @@ export const api = {
   cancelPostAction: (queue_id: string) =>
     rpcCall<{ cancelled: boolean }>("queue.cancel_post_action", { queue_id }),
 
+  listScheduledDownloads: (queue_id?: string) =>
+    rpcCall<{ items: ScheduledDownload[] }>(
+      "scheduler.list_downloads",
+      queue_id ? { queue_id } : {}
+    ),
+
+  scheduleDownload: (params: CreateScheduledDownloadParams) =>
+    rpcCall<{ item: ScheduledDownload }>(
+      "scheduler.schedule_download",
+      params as unknown as Record<string, unknown>
+    ),
+
+  cancelScheduledDownload: (id: string) =>
+    rpcCall<{ ok: true }>("scheduler.cancel_download", { id }),
+
   getSettings: () => rpcCall<AppSettings>("settings.get"),
 
   updateSettings: (patch: Partial<AppSettings>) =>
@@ -195,6 +220,20 @@ export const api = {
 
   extractZipEntries: (url: string, entries: ZipEntryInfo[], dest_dir: string) =>
     rpcCall<{ extracted_paths: string[] }>("zip.extract", { url, entries, dest_dir }),
+
+  previewTorrent: (params: { input?: string | null; torrent_base64?: string | null }) =>
+    rpcCall<TorrentPreview>("torrent.preview", params as Record<string, unknown>),
+
+  setTorrentFileSelection: (id: string, selected_indices: number[]) =>
+    rpcCall<DownloadSummary>("torrent.set_file_selection", { id, selected_indices }),
+
+  startSeeding: (id: string, seeding_policy?: SeedingPolicy | null) =>
+    rpcCall<DownloadSummary>("torrent.start_seeding", {
+      id,
+      ...(seeding_policy !== undefined ? { seeding_policy } : {}),
+    }),
+
+  stopSeeding: (id: string) => rpcCall<DownloadSummary>("torrent.stop_seeding", { id }),
 
   listGrabberProjects: () => rpcCall<{ projects: GrabberProject[] }>("grabber.list"),
 
@@ -273,6 +312,18 @@ export const api = {
 
   pickAndWriteEf2File: (content: string) =>
     invoke<boolean>("pick_and_write_ef2_file", { content }),
+
+  pickAndReadTorrentFile: () =>
+    invoke<PickedTorrentFile | null>("pick_and_read_torrent_file"),
+
+  getTorrentAssociationStatus: () =>
+    invoke<TorrentAssociationStatus>("get_torrent_association_status"),
+
+  registerTorrentAssociations: () =>
+    invoke<TorrentAssociationStatus>("register_torrent_associations"),
+
+  unregisterTorrentAssociations: () =>
+    invoke<TorrentAssociationStatus>("unregister_torrent_associations"),
 
   getBrowserIntegrationStatus: () =>
     invoke<BrowserIntegrationStatus>("get_browser_integration_status"),

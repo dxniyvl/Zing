@@ -20,11 +20,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
-tokio = { version = "1.44", default-features = false, features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.44", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }
 
 [lints]
 workspace = true

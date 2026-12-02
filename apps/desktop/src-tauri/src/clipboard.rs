@@ -52,10 +52,40 @@ fn has_supported_scheme_prefix(s: &str) -> bool {
         || (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
         || (bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"ftp://"))
         || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"ftps://"))
+        || (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"magnet:?"))
 }
 
-/// Extracts clean, valid downloadable URLs (`http`, `https`, `ftp`, `ftps`) from arbitrary
-/// clipboard or dropped text (plain URLs, newline lists, or HTML anchor text).
+/// Returns `true` when `raw` is a valid `magnet:?xt=urn:bt...` URI with a non-empty infohash.
+pub fn is_valid_magnet_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 8 || !trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"magnet:?") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "magnet" {
+        return false;
+    }
+    parsed.query_pairs().any(|(k, v)| {
+        k.eq_ignore_ascii_case("xt") && {
+            let lower = v.to_ascii_lowercase();
+            (lower.starts_with("urn:btih:") && lower.len() > "urn:btih:".len())
+                || (lower.starts_with("urn:btmh:") && lower.len() > "urn:btmh:".len())
+        }
+    })
+}
+
+/// Extracts clean, valid `magnet:?xt=...` URIs from arbitrary clipboard or dropped text.
+pub fn extract_magnet_uris(text: &str) -> Vec<String> {
+    extract_download_urls(text)
+        .into_iter()
+        .filter(|u| zing_core::torrent::is_magnet_uri(u))
+        .collect()
+}
+
+/// Extracts clean, valid downloadable URLs (`http`, `https`, `ftp`, `ftps`, `magnet`) from
+/// arbitrary clipboard or dropped text (plain URLs, newline lists, or HTML anchor text).
 pub fn extract_download_urls(text: &str) -> Vec<String> {
     if text.len() > MAX_CLIPBOARD_SCAN_BYTES {
         return Vec::new();
@@ -68,6 +98,15 @@ pub fn extract_download_urls(text: &str) -> Vec<String> {
             .trim_start_matches(['(', '[', '{', ',', ';'])
             .trim_end_matches([')', ']', '}', ',', ';', '!', '.', ':']);
         if candidate.is_empty() || !has_supported_scheme_prefix(candidate) {
+            continue;
+        }
+        if candidate.as_bytes()[..8].eq_ignore_ascii_case(b"magnet:?") {
+            if is_valid_magnet_uri(candidate) {
+                let normalized = candidate.to_string();
+                if local_seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
             continue;
         }
         if let Ok(parsed) = url::Url::parse(candidate)
@@ -97,12 +136,15 @@ pub fn clipboard_sequence_number() -> u32 {
     }
 }
 
-/// Returns `true` when `raw_url` looks like a downloadable file, FTP link, HLS/DASH manifest,
-/// or supported video extractor URL — and is not matched by `settings.bypass_domains`.
-fn is_clipboard_url_eligible(raw_url: &str, settings: &zing_ipc::AppSettings) -> bool {
+/// Returns `true` when `raw_url` looks like a downloadable file, FTP link, magnet URI, HLS/DASH
+/// manifest, or supported video extractor URL — and honors `bypass_domains` & `clipboard_capture_magnets`.
+pub(crate) fn is_clipboard_url_eligible(raw_url: &str, settings: &zing_ipc::AppSettings) -> bool {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return false;
     };
+    if parsed.scheme() == "magnet" {
+        return settings.torrent.clipboard_capture_magnets && is_valid_magnet_uri(raw_url);
+    }
     if let Some(host) = parsed.host_str() {
         let host_lower = host.to_ascii_lowercase();
         let bypassed = settings.bypass_domains.iter().any(|rule| {
@@ -262,5 +304,34 @@ mod tests {
         }
         let re_seen = dedup.filter_new(vec!["https://a.test/1.zip".to_string()]);
         assert_eq!(re_seen.len(), 1);
+    }
+
+    #[test]
+    fn extracts_deduplicates_magnets_and_honors_clipboard_capture_setting() {
+        let mag1 = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu";
+        let mag2 = "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let sample = format!(
+            "Check {mag1}, ignore magnet:? and magnet:?xt=urn:btih: and duplicate \"{mag1}\" plus {mag2} and https://cdn.example.com/ubuntu.torrent!"
+        );
+
+        let extracted = extract_download_urls(&sample);
+        assert_eq!(
+            extracted,
+            vec![
+                mag1.to_string(),
+                mag2.to_string(),
+                "https://cdn.example.com/ubuntu.torrent".to_string(),
+            ]
+        );
+
+        let magnets = extract_magnet_uris(&sample);
+        assert_eq!(magnets, vec![mag1.to_string(), mag2.to_string()]);
+
+        let mut settings = zing_ipc::AppSettings::default();
+        assert!(settings.torrent.clipboard_capture_magnets);
+        assert!(is_clipboard_url_eligible(mag1, &settings));
+
+        settings.torrent.clipboard_capture_magnets = false;
+        assert!(!is_clipboard_url_eligible(mag1, &settings));
     }
 }

@@ -1500,3 +1500,229 @@ async fn p2_hls_drm_cleanup_clearkey_and_proxy_failover() {
         .expect("ffprobe m4a");
     assert!(!probed.has_video && probed.has_audio, "probed={probed:?}");
 }
+
+#[tokio::test]
+async fn p0_4_cross_origin_302_strips_api_key_and_empty_domain_cookies() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Destination server B records every header sent after 302 redirect from origin A.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let recorded_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_b_srv = Arc::clone(&recorded_b);
+    let srv_b = tokio::spawn(async move {
+        let (stream, _) = listener_b.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        recorded_b_srv.lock().unwrap().push(headers);
+        let _ = w
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nok!!",
+            )
+            .await;
+    });
+
+    // Origin A issues 302 Found -> Origin B
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let recorded_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_a_srv = Arc::clone(&recorded_a);
+    let srv_a = tokio::spawn(async move {
+        let (stream, _) = listener_a.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        recorded_a_srv.lock().unwrap().push(headers);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/target.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = w.write_all(resp.as_bytes()).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let engine = test_engine(&tmp);
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), "Bearer orig-a-token".to_string());
+    headers.insert("X-API-Key".to_string(), "api-key-a-only".to_string());
+    let cookies = vec![zing_ipc::CookieSpec {
+        name: "host_only".to_string(),
+        value: "empty_domain_secret".to_string(),
+        domain: String::new(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: true,
+        expires_at_ms: None,
+    }];
+
+    let _probe = engine
+        .probe_download(
+            &format!("http://{addr_a}/start.bin"),
+            &headers,
+            &cookies,
+            None,
+            zing_ipc::FtpMode::Passive,
+        )
+        .await
+        .expect("probe 302 cross-origin");
+
+    let _ = srv_a.await;
+    let _ = srv_b.await;
+
+    let req_a = recorded_a.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(req_a.contains("x-api-key: api-key-a-only"), "origin A must get X-API-Key: {req_a}");
+    assert!(req_a.contains("empty_domain_secret"), "origin A must get host-only cookie: {req_a}");
+
+    let req_b = recorded_b.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!req_b.contains("orig-a-token"), "Authorization leaked across 302 redirect: {req_b}");
+    assert!(!req_b.contains("api-key-a-only"), "X-API-Key leaked across 302 redirect: {req_b}");
+    assert!(
+        !req_b.contains("empty_domain_secret"),
+        "empty-domain host-only cookie leaked across 302 redirect: {req_b}"
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn p1_1_multitrack_hls_resume_skips_completed_video_track() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let fail_audio = Arc::new(AtomicBool::new(true));
+    let video_seg_reqs = Arc::new(AtomicUsize::new(0));
+    let audio_seg_reqs = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fail_audio_srv = Arc::clone(&fail_audio);
+    let video_reqs_srv = Arc::clone(&video_seg_reqs);
+    let audio_reqs_srv = Arc::clone(&audio_seg_reqs);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let fa = Arc::clone(&fail_audio_srv);
+            let vr = Arc::clone(&video_reqs_srv);
+            let ar = Arc::clone(&audio_reqs_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, ct, body): (&str, &str, Vec<u8>) = match path {
+                    "/master.m3u8" => (
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"/audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"aud\"\n/video.m3u8\n".to_vec(),
+                    ),
+                    "/video.m3u8" => (
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/video/seg0.ts\n#EXTINF:2.0,\n/video/seg1.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                    ),
+                    "/audio.m3u8" => (
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/audio/seg0.aac\n#EXT-X-ENDLIST\n".to_vec(),
+                    ),
+                    "/video/seg0.ts" | "/video/seg1.ts" => {
+                        vr.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "video/mp2t", vec![0x47u8; 188 * 4])
+                    }
+                    "/audio/seg0.aac" => {
+                        ar.fetch_add(1, Ordering::SeqCst);
+                        if fa.load(Ordering::Acquire) {
+                            // Let video track finish and flush `.merged_idx` before audio fails.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            ("404 Not Found", "text/plain", b"audio missing".to_vec())
+                        } else {
+                            ("200 OK", "audio/aac", vec![0xFFu8, 0xF1, 0x50, 0x80, 0x01, 0x1F, 0xFC])
+                        }
+                    }
+                    _ => ("404 Not Found", "text/plain", Vec::new()),
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                let _ = w.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let engine = test_engine(&tmp);
+    let mut add = AddDownloadParams::new(format!("http://{addr}/master.m3u8"));
+    add.filename_override = Some("multitrack_resume.mp4".to_string());
+    add.start_mode = StartMode::Now;
+    add.media_selection = Some(MediaSelection {
+        stream_key: "hls_multitrack".to_string(),
+        video_variant_id: None,
+        audio_track_id: None,
+        subtitle_track_ids: vec![],
+        container: "mp4".to_string(),
+    });
+
+    let item = engine.add_download_async(add).await.unwrap();
+    let first_done = engine
+        .wait_for_terminal(item.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(first_done.state, DownloadState::Error);
+    assert_eq!(video_seg_reqs.load(Ordering::SeqCst), 2);
+    assert!(audio_seg_reqs.load(Ordering::SeqCst) >= 1);
+
+    let scratch_dir = PathBuf::from(&first_done.save_dir).join(format!(".zing_{}", item.id));
+    assert!(scratch_dir.join("video.bin").exists());
+    assert!(scratch_dir.join("video.bin.merged_idx").exists());
+
+    // Reset counters, heal audio endpoint, and resume: video track MUST issue 0 HTTP requests!
+    video_seg_reqs.store(0, Ordering::SeqCst);
+    audio_seg_reqs.store(0, Ordering::SeqCst);
+    fail_audio.store(false, Ordering::Release);
+
+    engine.resume(item.id).unwrap();
+    let _second_done = engine
+        .wait_for_terminal(item.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        video_seg_reqs.load(Ordering::SeqCst),
+        0,
+        "completed video track must issue 0 HTTP requests on resume"
+    );
+    assert!(
+        audio_seg_reqs.load(Ordering::SeqCst) >= 1,
+        "failed audio track must be fetched on resume"
+    );
+
+    srv.abort();
+    engine.shutdown_graceful().await;
+}

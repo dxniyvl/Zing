@@ -130,19 +130,29 @@ async function hydrate() {
   const dot = $("status-dot");
   const statusText = $("status-text");
   const speedPill = $("speed-pill");
+  const launchBtn = $("launch-zing-btn") as HTMLButtonElement;
 
-  if (res.desktop?.connected) {
+  if (res.connectionState === "connected" && res.desktop?.connected) {
     dot.className = "dot dot-ok";
     statusText.textContent =
       res.desktop.active_count > 0
         ? `Connected · ${res.desktop.active_count} active`
         : `Connected · v${res.desktop.version}`;
     speedPill.textContent = formatSpeed(res.desktop.global_bps);
+    speedPill.classList.remove("hidden");
+    launchBtn.classList.add("hidden");
     applySyncedAccent(res.desktop.accent_hex, res.desktop.theme);
+  } else if (res.connectionState === "desktop_closed") {
+    dot.className = "dot dot-warn";
+    statusText.textContent = "Desktop closed (auto-launches on download)";
+    speedPill.classList.add("hidden");
+    launchBtn.classList.remove("hidden");
   } else {
     dot.className = "dot dot-off";
-    statusText.textContent = "Desktop offline (install host)";
+    statusText.textContent = "Native host not installed";
     speedPill.textContent = "OFFLINE";
+    speedPill.classList.remove("hidden");
+    launchBtn.classList.add("hidden");
   }
 
   // Active link-refresh watchers banner
@@ -225,6 +235,8 @@ async function hydrate() {
 
   ($("toggle-enabled") as HTMLInputElement).checked = res.config.enabled;
   ($("toggle-media-pill") as HTMLInputElement).checked = res.config.showMediaPill !== false;
+  ($("toggle-torrents") as HTMLInputElement).checked = res.config.captureTorrents !== false;
+  ($("toggle-magnets") as HTMLInputElement).checked = res.config.captureMagnets !== false;
 
   const siteRow = $("site-row");
   const siteToggle = $("toggle-site") as HTMLInputElement;
@@ -242,6 +254,27 @@ async function hydrate() {
 
 document.addEventListener("DOMContentLoaded", () => {
   hydrate().catch(() => {});
+
+  $("launch-zing-btn").addEventListener("click", async () => {
+    const btn = $("launch-zing-btn") as HTMLButtonElement;
+    btn.disabled = true;
+    btn.textContent = "Launching...";
+    try {
+      const res = (await browser.runtime.sendMessage({
+        type: "launch_desktop",
+      } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+      if (res?.ok) {
+        await hydrate();
+      } else {
+        showToast(res?.error || "Failed to launch Zing desktop");
+      }
+    } catch {
+      showToast("Failed to launch Zing desktop");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Launch Zing";
+    }
+  });
 
   $("toggle-enabled").addEventListener("change", async (e) => {
     const enabled = (e.target as HTMLInputElement).checked;
@@ -268,6 +301,24 @@ document.addEventListener("DOMContentLoaded", () => {
       patch: { showMediaPill },
     } satisfies ExtensionMessage);
     showToast(showMediaPill ? "Floating video pill enabled" : "Floating video pill hidden");
+  });
+
+  $("toggle-torrents").addEventListener("change", async (e) => {
+    const captureTorrents = (e.target as HTMLInputElement).checked;
+    await browser.runtime.sendMessage({
+      type: "update_config",
+      patch: { captureTorrents },
+    } satisfies ExtensionMessage);
+    showToast(captureTorrents ? ".torrent capture enabled" : ".torrent capture paused");
+  });
+
+  $("toggle-magnets").addEventListener("change", async (e) => {
+    const captureMagnets = (e.target as HTMLInputElement).checked;
+    await browser.runtime.sendMessage({
+      type: "update_config",
+      patch: { captureMagnets },
+    } satisfies ExtensionMessage);
+    showToast(captureMagnets ? "magnet: capture enabled" : "magnet: capture paused");
   });
 
   $("ext-save").addEventListener("click", async () => {

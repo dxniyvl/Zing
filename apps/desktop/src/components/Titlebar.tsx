@@ -29,6 +29,7 @@ interface TitlebarProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   theme: ThemeMode | string;
   backdropMode: BackdropMode | string;
+  windowsBuild?: number;
   accentHex: string;
   locale: LocaleCode;
   reducedMotion: string;
@@ -56,6 +57,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   searchInputRef,
   theme,
   backdropMode,
+  windowsBuild = 0,
   accentHex,
   locale,
   reducedMotion,
@@ -386,6 +388,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             key="appearance-popover"
             theme={theme}
             backdropMode={backdropMode}
+            windowsBuild={windowsBuild}
             accentHex={accentHex}
             locale={locale}
             reducedMotion={reducedMotion}

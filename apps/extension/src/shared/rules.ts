@@ -39,11 +39,36 @@ export const DEFAULT_INTERCEPT_EXTENSIONS: string[] = [
 export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
   enabled: true,
   showMediaPill: true,
+  captureTorrents: true,
+  captureMagnets: true,
   bypassModifier: "alt",
   minFileSizeBytes: 0,
   interceptExtensions: [...DEFAULT_INTERCEPT_EXTENSIONS],
   bypassDomains: [],
 };
+
+export function isMagnetUri(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!/^magnet:\?/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "magnet:" && /xt=urn:/i.test(parsed.search);
+  } catch {
+    return false;
+  }
+}
+
+export function isTorrentCandidate(
+  url: string,
+  filename?: string | null,
+  mimeType?: string | null
+): boolean {
+  if (isMagnetUri(url)) return true;
+  const ext = extractUrlExtension(url, filename);
+  if (ext === "torrent") return true;
+  const mime = (mimeType ?? "").toLowerCase();
+  return mime.includes("bittorrent");
+}
 
 export function normalizeDomain(raw: string): string {
   return raw
@@ -110,6 +135,34 @@ function normalizedOriginPath(raw: string | null | undefined): string | null {
   }
 }
 
+function normalizedHost(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw).hostname.trim().toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+function hostsShareSite(a: string | null, b: string | null): boolean {
+  if (!a || !b) return false;
+  if (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`)) return true;
+  const partsA = a.split(".").filter(Boolean);
+  const partsB = b.split(".").filter(Boolean);
+  if (partsA.length >= 2 && partsB.length >= 2) {
+    const rootA = partsA.slice(-2).join(".");
+    const rootB = partsB.slice(-2).join(".");
+    // Compare 2-label domain roots (skip generic 2-letter second-level TLDs like co.uk)
+    if (rootA === rootB && partsA[partsA.length - 2].length > 2) {
+      return true;
+    }
+    if (partsA.length >= 3 && partsB.length >= 3) {
+      return partsA.slice(-3).join(".") === partsB.slice(-3).join(".");
+    }
+  }
+  return false;
+}
+
 /**
  * Checks whether an incoming browser download/request matches an armed expired-link
  * `LinkRefreshWatcher` from the Zing desktop engine.
@@ -125,6 +178,8 @@ export function findMatchingRefreshWatcher(
 ): LinkRefreshWatcherInfo | null {
   const now = Date.now();
   const candTab = normalizedOriginPath(candidate.tabUrl);
+  const candTabHost = normalizedHost(candidate.tabUrl);
+  const candUrlHost = normalizedHost(candidate.url);
   const candExt = extractUrlExtension(candidate.url, candidate.filename);
   const candName = (candidate.filename ?? "").trim().toLowerCase();
 
@@ -140,11 +195,16 @@ export function findMatchingRefreshWatcher(
     }
 
     const watcherTab = normalizedOriginPath(w.source_page_url);
+    const watcherHost = normalizedHost(w.source_page_url);
     const watcherExt = extractUrlExtension("", w.filename);
     const watcherName = w.filename.trim().toLowerCase();
 
     const tabMatch = Boolean(candTab && watcherTab && candTab === watcherTab);
-    const nameMatch = Boolean(candName && watcherName && candName === watcherName);
+    const domainMatch =
+      !watcherHost ||
+      hostsShareSite(candTabHost, watcherHost) ||
+      hostsShareSite(candUrlHost, watcherHost);
+    const nameMatch = Boolean(candName && watcherName && candName === watcherName && domainMatch);
     const extMatch = Boolean(candExt && watcherExt && candExt === watcherExt);
 
     if (nameMatch || (tabMatch && (extMatch || !watcherExt))) {
@@ -224,7 +284,22 @@ export function shouldInterceptDownload(
     return { intercept: false, reason: "site_bypassed" };
   }
 
-  // 5. Minimum file size threshold (only when size is known & > 0)
+  // 5. Dedicated BitTorrent .torrent file capture toggle (checked before minFileSizeBytes
+  //    so small metadata files are still captured unless captureTorrents is false).
+  const ext = extractUrlExtension(candidate.url, candidate.filename);
+  const mime = (candidate.mimeType ?? "").toLowerCase();
+  if (ext === "torrent" || mime.includes("bittorrent")) {
+    if (!config.captureTorrents) {
+      return { intercept: false, reason: "torrents_disabled" };
+    }
+    return {
+      intercept: true,
+      reason:
+        ext === "torrent" ? "matched_ext:torrent" : "matched_mime:application/x-bittorrent",
+    };
+  }
+
+  // 6. Minimum file size threshold (only when size is known & > 0)
   if (
     config.minFileSizeBytes > 0 &&
     candidate.fileSize != null &&
@@ -234,8 +309,7 @@ export function shouldInterceptDownload(
     return { intercept: false, reason: "below_min_size" };
   }
 
-  // 6. Intercepted extensions filter
-  const ext = extractUrlExtension(candidate.url, candidate.filename);
+  // 7. Intercepted extensions filter
   if (config.interceptExtensions.length === 0) {
     return { intercept: true, reason: "all_extensions" };
   }
@@ -244,7 +318,6 @@ export function shouldInterceptDownload(
   }
 
   // Fallback: explicit binary attachment MIME even when URL lacks extension
-  const mime = (candidate.mimeType ?? "").toLowerCase();
   if (
     mime === "application/octet-stream" ||
     mime.startsWith("video/") ||

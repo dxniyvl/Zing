@@ -11,6 +11,7 @@ import {
   HardDrive,
   ListVideo,
   Loader2,
+  Magnet,
   Music,
   Play,
   Search,
@@ -28,11 +29,12 @@ import type {
   ProbeResult,
   QueueConfig,
 } from "@zing/protocol";
-import { formatBytes } from "../lib/format";
+import { formatBytes, isTorrentUrlOrMagnet } from "../lib/format";
 import { api, isTauriRuntime } from "../lib/ipc";
 import { looksLikeMediaManifestUrl, looksLikePlaylistUrl } from "../lib/mediaUrl";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
+import type { TorrentPromptRequest } from "./TorrentPreviewModal";
 
 interface AddDownloadModalProps {
   initialUrl?: string;
@@ -48,6 +50,7 @@ interface AddDownloadModalProps {
     startImmediately?: boolean
   ) => Promise<void>;
   onOpenZipPreview: (url: string) => void;
+  onOpenTorrentPreview: (req: TorrentPromptRequest) => void;
 }
 
 const CATEGORY_OPTIONS: CategoryKind[] = [
@@ -107,6 +110,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   onSubmitted,
   onSubmittedBatch,
   onOpenZipPreview,
+  onOpenTorrentPreview,
 }) => {
   const { t } = useI18n();
   const { silk, exit, reduced } = useZingMotion(reducedMotion);
@@ -154,6 +158,11 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   const runProbe = async (targetUrl: string) => {
     const trimmed = targetUrl.trim();
     if (!trimmed) return;
+    if (isTorrentUrlOrMagnet(trimmed)) {
+      onClose();
+      onOpenTorrentPreview({ input: trimmed });
+      return;
+    }
     const seq = ++probeSeqRef.current;
     setProbing(true);
     setError(null);
@@ -224,6 +233,11 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     const trimmed = url.trim();
     if (!trimmed) {
       setError("Please enter a valid download URL.");
+      return;
+    }
+    if (isTorrentUrlOrMagnet(trimmed)) {
+      onClose();
+      onOpenTorrentPreview({ input: trimmed });
       return;
     }
     if (mediaManifest?.drm_protected) {
@@ -366,7 +380,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 onChange={(e) => setUrl(e.target.value)}
                 onPaste={(e) => {
                   const pasted = e.clipboardData.getData("text").trim();
-                  if (pasted && /^https?:|^ftps?:/i.test(pasted)) {
+                  if (pasted && (isTorrentUrlOrMagnet(pasted) || /^https?:|^ftps?:/i.test(pasted))) {
                     setTimeout(() => runProbe(pasted), 30);
                   }
                 }}
@@ -386,6 +400,30 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 )}
                 <span>{probing ? t("addModal.probing") : t("addModal.probe")}</span>
               </button>
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  title={t("addModal.openTorrentFile")}
+                  onClick={async () => {
+                    try {
+                      const picked = await api.pickAndReadTorrentFile();
+                      if (picked) {
+                        onClose();
+                        onOpenTorrentPreview({
+                          torrent_base64: picked.base64,
+                          filename: picked.filename,
+                        });
+                      }
+                    } catch (err) {
+                      setError(String(err));
+                    }
+                  }}
+                  className="flex h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-2.5 font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+                >
+                  <Magnet className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
+                  <span>{t("addModal.openTorrentFile")}</span>
+                </button>
+              )}
             </div>
           </div>
 

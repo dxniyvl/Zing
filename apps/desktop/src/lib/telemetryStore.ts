@@ -13,6 +13,11 @@ export interface LiveItemMetrics {
   conn: number;
   stagePct: number | null;
   ratio: number;
+  upBps?: number;
+  uploadedBytes?: number;
+  peers?: number;
+  seeds?: number;
+  seeding?: boolean;
 }
 
 export interface GlobalTelemetrySnapshot {
@@ -411,6 +416,11 @@ class TelemetryStore {
       conn: d.conn,
       stagePct: d.stage_pct,
       ratio,
+      upBps: d.up_bps,
+      uploadedBytes: d.uploaded_bytes,
+      peers: d.peers,
+      seeds: d.seeds,
+      seeding: d.seeding,
     };
     this.items.set(d.id, metrics);
 

@@ -120,6 +120,7 @@ body {
   height: 7px;
   border-radius: 999px;
   display: inline-block;
+  flex-shrink: 0;
   transition: background-color 140ms ease;
 }
 
@@ -127,8 +128,19 @@ body {
   background: var(--green);
 }
 
+.dot-warn {
+  background: var(--amber);
+}
+
 .dot-off {
   background: var(--red);
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .speed-pill {

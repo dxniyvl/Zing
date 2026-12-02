@@ -472,6 +472,8 @@ async fn edge_case_over_4gb_64bit_offsets_and_zip64_preview() {
             link_refresh_armed: false,
             created_at_ms: 1,
             completed_at_ms: None,
+            ephemeral_session: false,
+            torrent: None,
         },
         headers: HashMap::new(),
         cookies: Vec::new(),
@@ -1523,4 +1525,112 @@ async fn p1_grabber_304_original_urls_crash_recovery_and_sync_hardening() {
 
     sync_stop.cancel();
     engine2.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn p2_2_sync_check_url_freshness_sends_vault_auth_and_routes_through_proxy() {
+    use zing_core::net::auth::build_basic_header;
+    use zing_core::net::proxy::build_http_client_with_proxy;
+    use zing_core::storage::vault::{CredentialEntry, CredentialScope};
+    use zing_core::sync::check_url_freshness;
+
+    let tmp = TempDir::new().expect("tmp");
+    let engine = test_engine(&tmp);
+    let expected_auth = build_basic_header("alice", "wonderland");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let srv_addr = listener.local_addr().expect("addr");
+    let srv_stop = CancellationToken::new();
+    let srv_stop_c = srv_stop.clone();
+    let expected_auth_c = expected_auth.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                _ = srv_stop_c.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((mut sock, _)) = acc else { break };
+            let auth_hdr = expected_auth_c.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else { return };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let has_auth = req
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case(&format!("Authorization: {auth_hdr}")));
+                let has_if_none_match = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"auth-v1\""));
+
+                let resp = if !has_auth {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"sync\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if has_if_none_match {
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"auth-v1\"\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nETag: \"auth-v1\"\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy_addr, proxy_hits, proxy_stop) = start_simple_http_proxy().await;
+    let proxy_cfg = ProxyConfig {
+        kind: ProxyKind::Http,
+        host: proxy_addr.ip().to_string(),
+        port: proxy_addr.port(),
+        ..Default::default()
+    };
+
+    let vault = engine.vault().expect("vault");
+    vault
+        .save(&CredentialEntry {
+            scope: CredentialScope::Site,
+            host: srv_addr.ip().to_string(),
+            realm: "sync".to_string(),
+            scheme: Some(zing_ipc::AuthScheme::Basic),
+            domain: None,
+            username: "alice".to_string(),
+            password: "wonderland".to_string(),
+        })
+        .expect("save credential");
+
+    let client = build_http_client_with_proxy(Some(&proxy_cfg)).expect("proxy client");
+    let mut item = SyncTrackedUrl {
+        id: "sync-auth-1".to_string(),
+        url: format!("http://{srv_addr}/protected/nightly.zip"),
+        filename: Some("nightly.zip".to_string()),
+        save_dir: tmp.path().to_string_lossy().into_owned(),
+        queue_id: "sync".to_string(),
+        sync: PeriodicSyncConfig::default(),
+        last_etag: None,
+        last_modified: None,
+        last_content_length: None,
+        last_status: "never".to_string(),
+        last_error: None,
+        last_download_id: None,
+        created_at_ms: 0,
+    };
+
+    let first = check_url_freshness(&client, &item, false, Some(&proxy_cfg), Some(&vault))
+        .await
+        .expect("initial authenticated sync freshness check through proxy");
+    assert!(first.updated);
+    assert_eq!(first.etag.as_deref(), Some("\"auth-v1\""));
+    assert!(
+        proxy_hits.load(Ordering::Relaxed) >= 2,
+        "401 challenge + authenticated retry must route through proxy"
+    );
+
+    item.last_etag = first.etag;
+    let second = check_url_freshness(&client, &item, true, Some(&proxy_cfg), Some(&vault))
+        .await
+        .expect("conditional 304 check");
+    assert!(!second.updated);
+    assert!(second.reason.contains("304"));
+
+    proxy_stop.cancel();
+    srv_stop.cancel();
+    engine.shutdown_graceful().await;
 }

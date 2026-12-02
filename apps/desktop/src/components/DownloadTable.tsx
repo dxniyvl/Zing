@@ -12,6 +12,7 @@ import {
   FileText,
   Film,
   FolderOpen,
+  Magnet,
   Music,
   Package,
   Pause,
@@ -26,6 +27,7 @@ import {
   formatBytes,
   formatEta,
   formatPercent,
+  formatRatio,
   formatSpeed,
   truncateMiddleFilename,
 } from "../lib/format";
@@ -90,6 +92,7 @@ interface DownloadRowProps {
   onPause: (ids: string[]) => void;
   onResume: (ids: string[]) => void;
   onRetry: (ids: string[]) => void;
+  onStopSeeding: (id: string) => void;
   onOpenFolder: (item: DownloadSummary) => void;
 }
 
@@ -106,6 +109,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     onPause,
     onResume,
     onRetry,
+    onStopSeeding,
     onOpenFolder,
   }) => {
     const { t } = useI18n();
@@ -114,17 +118,29 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       telemetryStore.getItem(item.id)
     );
 
+    const isTorrent = item.source_kind === "torrent";
     const isActive =
       item.state === "downloading" ||
       item.state === "probing" ||
       item.state === "merging" ||
       item.state === "scanning";
+    const isSeeding =
+      isTorrent &&
+      item.state === "completed" &&
+      (live?.seeding ?? item.torrent?.seeding ?? false);
 
     const dlBytes = isActive && live ? live.dlBytes : item.downloaded_bytes;
     const totalBytes = isActive && live?.totalBytes != null ? live.totalBytes : item.total_bytes;
     const bps = isActive ? (live?.displayBps ?? item.speed_bps) : 0;
+    const upBps = isSeeding || isActive ? (live?.upBps ?? item.torrent?.upload_bps ?? 0) : 0;
+    const uploadedBytes = live?.uploadedBytes ?? item.torrent?.uploaded_bytes ?? 0;
+    const ratioPercent =
+      totalBytes && totalBytes > 0
+        ? Math.round((uploadedBytes / totalBytes) * 100)
+        : (item.torrent?.ratio_percent ?? 0);
     const etaS = isActive ? (live ? live.displayEtaS : item.eta_seconds) : null;
     const conn = isActive ? (live?.conn ?? item.active_connections) : 0;
+    const peers = isActive || isSeeding ? (live?.peers ?? item.torrent?.peers ?? 0) : 0;
 
     const baseRatio =
       item.state === "completed"
@@ -152,10 +168,10 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       telemetryStore.updateBarTarget(item.id, baseRatio);
     }, [item.id, baseRatio]);
 
-    // Subscribe to per-item telemetry ONLY while active; GPU scaleX bar updates at 60-144fps
+    // Subscribe to per-item telemetry ONLY while active or seeding; GPU scaleX bar updates at 60-144fps
     // directly in rAF while text columns coalesce cleanly at ~12 Hz to keep 100+ active rows fluid.
     useEffect(() => {
-      if (!isActive) return;
+      if (!isActive && !isSeeding) return;
       let lastUpdate = 0;
       let pendingTimer: number | null = null;
       const unsub = telemetryStore.subscribeItem(item.id, () => {
@@ -179,7 +195,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         unsub();
         if (pendingTimer !== null) window.clearTimeout(pendingTimer);
       };
-    }, [item.id, isActive]);
+    }, [item.id, isActive, isSeeding]);
 
     const barColor =
       item.state === "error"
@@ -223,6 +239,14 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
+              {isTorrent && (
+                <span
+                  title={t("torrent.magnetBadge")}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                >
+                  <Magnet className="h-2.5 w-2.5" />
+                </span>
+              )}
               <span
                 title={item.filename}
                 className="truncate text-[13px] font-medium tracking-[-0.008em] text-[var(--text-primary)]"
@@ -311,6 +335,20 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             >
               <RotateCw className="h-3 w-3" strokeWidth={1.75} />
             </button>
+          ) : item.state === "completed" && isSeeding ? (
+            <button
+              type="button"
+              title={t("context.stopSeeding")}
+              aria-label={`${t("context.stopSeeding")} ${item.filename}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onStopSeeding(item.id);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-contrast)]"
+            >
+              <Pause className="h-3 w-3" strokeWidth={1.75} />
+            </button>
           ) : item.state === "completed" ? (
             <button
               type="button"
@@ -337,7 +375,16 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
         {/* Status / % */}
         <div className="flex items-center justify-end gap-1.5 text-[12px]">
-          {item.state === "completed" ? (
+          {item.state === "completed" && isSeeding ? (
+            <span className="flex items-center gap-1.5">
+              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--accent)]">
+                {t("status.seeding")}
+              </span>
+              <span className="font-telemetry text-[11px] font-medium text-[var(--text-secondary)]">
+                {formatRatio(ratioPercent)}
+              </span>
+            </span>
+          ) : item.state === "completed" ? (
             <span className="flex items-center gap-1 text-[var(--state-completed)]">
               <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.7} />
               <span className="text-[11.5px] font-medium">{t("status.completed")}</span>
@@ -367,7 +414,11 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           ) : (
             <span className="flex items-center gap-1.5">
               <span className="text-[11px] text-[var(--text-muted)]">
-                {item.state === "downloading" ? `${conn}c` : t(stateLabelKey(item.state))}
+                {item.state === "downloading"
+                  ? isTorrent
+                    ? `${peers}p`
+                    : `${conn}c`
+                  : t(stateLabelKey(item.state))}
               </span>
               <span className="font-telemetry min-w-[42px] text-right text-[12px] font-medium text-[var(--text-primary)]">
                 {live?.stagePct != null && (item.state === "merging" || item.state === "scanning")
@@ -380,7 +431,13 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
         {/* Speed */}
         <div className="font-telemetry text-right text-[12px] font-medium text-[var(--text-primary)]">
-          {bps > 0 ? formatSpeed(bps) : <span className="text-[var(--text-muted)]">--</span>}
+          {isSeeding ? (
+            <span className="text-[var(--accent)]">↑ {formatSpeed(upBps)}</span>
+          ) : bps > 0 ? (
+            formatSpeed(bps)
+          ) : (
+            <span className="text-[var(--text-muted)]">--</span>
+          )}
         </div>
 
         {/* ETA */}
@@ -413,6 +470,8 @@ interface DownloadTableProps {
   onResume: (ids: string[]) => void;
   onPause: (ids: string[]) => void;
   onRetry: (ids: string[]) => void;
+  onStartSeeding: (id: string) => void;
+  onStopSeeding: (id: string) => void;
   onRefreshAddress: (item: DownloadSummary) => void;
   onOpenFile: (item: DownloadSummary) => void;
   onOpenFolder: (item: DownloadSummary) => void;
@@ -438,6 +497,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onResume,
   onPause,
   onRetry,
+  onStartSeeding,
+  onStopSeeding,
   onRefreshAddress,
   onOpenFile,
   onOpenFolder,
@@ -621,6 +682,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   onPause={onPause}
                   onResume={onResume}
                   onRetry={onRetry}
+                  onStopSeeding={onStopSeeding}
                   onOpenFolder={onOpenFolder}
                 />
               );
@@ -644,6 +706,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             onResume={() => onResume(targetIds(ctxMenu.item.id))}
             onPause={() => onPause(targetIds(ctxMenu.item.id))}
             onRetry={() => onRetry(targetIds(ctxMenu.item.id))}
+            onStartSeeding={() => onStartSeeding(ctxMenu.item.id)}
+            onStopSeeding={() => onStopSeeding(ctxMenu.item.id)}
             onRefreshAddress={() => onRefreshAddress(ctxMenu.item)}
             onOpenFile={() => onOpenFile(ctxMenu.item)}
             onOpenFolder={() => onOpenFolder(ctxMenu.item)}

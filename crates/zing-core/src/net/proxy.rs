@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Certificate, Client, NoProxy, Proxy};
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
+use zeroize::Zeroizing;
 use zing_ipc::{ProxyConfig, ProxyKind, sanitize_error_text};
 
 use crate::categories::wildcard_match;
@@ -605,6 +607,21 @@ fn base_client_builder_with_redirect(
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    } else {
+        // Follow same-origin redirects automatically (up to 10 hops), and stop on
+        // cross-origin redirects so `send_http_with_auth` strips sensitive headers
+        // (`Authorization`, `Cookie`, `X-API-Key`, etc.) and host-only cookies before hopping.
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last()
+                && prev.origin() != attempt.url().origin()
+            {
+                return attempt.stop();
+            }
+            attempt.follow()
+        }));
     }
 
     for der in extra_ca_der {
@@ -752,6 +769,19 @@ fn http_client_cache() -> &'static std::sync::Mutex<
     CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn hash_proxy_cache_key<T: serde::Serialize>(value: &T) -> Option<String> {
+    let serialized = Zeroizing::new(serde_json::to_string(value).ok()?);
+    let digest = Sha256::digest(serialized.as_bytes());
+    Some(hex::encode(digest))
+}
+
+/// Clears all cached HTTP clients (evicting derived proxy credentials/settings cleanly).
+pub fn clear_http_client_cache() {
+    if let Ok(mut guard) = http_client_cache().lock() {
+        guard.clear();
+    }
+}
+
 fn build_http_client_with_proxy_and_options(
     proxy_cfg: Option<&ProxyConfig>,
     extra_ca_der: &[&[u8]],
@@ -759,7 +789,7 @@ fn build_http_client_with_proxy_and_options(
     http1_only: bool,
 ) -> Result<Client, CoreError> {
     let cache_key = if extra_ca_der.is_empty() {
-        serde_json::to_string(&(follow_redirects, http1_only, proxy_cfg)).ok()
+        hash_proxy_cache_key(&(follow_redirects, http1_only, proxy_cfg))
     } else {
         None
     };
@@ -1084,5 +1114,32 @@ mod tests {
         // Verify direct (None proxy) HTTP/1.1 bulk client also builds cleanly.
         let direct_bulk = build_http1_bulk_client_with_proxy(None).expect("direct bulk client");
         let _ = (bulk_b, direct_bulk);
+    }
+
+    #[test]
+    fn hashes_proxy_cache_keys_and_clears_cached_clients() {
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "proxy.example.com".to_string(),
+            port: 8080,
+            username: Some("secret_user".to_string()),
+            password: Some("super_secret_pw_123".to_string()),
+            ..Default::default()
+        };
+        let key = hash_proxy_cache_key(&(true, false, Some(&proxy))).expect("hash key");
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!key.contains("super_secret_pw_123"));
+        assert!(!key.contains("secret_user"));
+
+        let _ = build_http_client_with_proxy(Some(&proxy)).expect("client built");
+        assert!(
+            http_client_cache()
+                .lock()
+                .expect("lock")
+                .contains_key(&key)
+        );
+        clear_http_client_cache();
+        assert!(http_client_cache().lock().expect("lock").is_empty());
     }
 }

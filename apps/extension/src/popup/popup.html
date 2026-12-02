@@ -20,7 +20,12 @@
             </div>
           </div>
         </div>
-        <div class="speed-pill font-telemetry" id="speed-pill">0 KB/s</div>
+        <div class="header-actions">
+          <button type="button" id="launch-zing-btn" class="btn-ghost hidden">
+            Launch Zing
+          </button>
+          <div class="speed-pill font-telemetry" id="speed-pill">0 KB/s</div>
+        </div>
       </header>
 
       <!-- Active Refresh Watcher Banner -->
@@ -58,6 +63,26 @@
           </span>
           <input type="checkbox" id="toggle-media-pill" class="switch" />
         </label>
+
+        <div class="divider"></div>
+
+        <label class="row-toggle">
+          <span>
+            <span class="row-title">Capture .torrent files</span>
+            <span class="row-sub">Open Torrent Preview for .torrent downloads</span>
+          </span>
+          <input type="checkbox" id="toggle-torrents" class="switch" />
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="row-toggle">
+          <span>
+            <span class="row-title">Capture magnet: links</span>
+            <span class="row-sub">Intercept magnet: clicks (hold Alt to bypass)</span>
+          </span>
+          <input type="checkbox" id="toggle-magnets" class="switch" />
+        </label>
       </section>
 
       <!-- Quick URL Send -->
@@ -65,7 +90,7 @@
         <input
           type="url"
           id="quick-url"
-          placeholder="Paste direct download URL..."
+          placeholder="Paste download URL or magnet: link..."
           class="input font-telemetry"
         />
         <button type="submit" class="btn-primary">Send</button>

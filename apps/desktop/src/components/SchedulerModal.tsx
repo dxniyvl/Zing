@@ -1,8 +1,15 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { CalendarClock, Play, Plus, Square, Trash2, X } from "lucide-react";
-import type { PostQueueAction, QueueConfig, Weekday } from "@zing/protocol";
+import type { PostQueueAction, QueueConfig, ScheduledDownload, Weekday } from "@zing/protocol";
 import { api } from "../lib/ipc";
+import {
+  defaultScheduledDateTime,
+  formatLocalDateInput,
+  isValidScheduledDownloadUrl,
+  parseLocalDateTimeMs,
+  parseOptionalSpeedLimitKbps,
+} from "../lib/scheduler";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 
@@ -25,6 +32,7 @@ function parseHhmm(str: string): [number, number] | null {
 interface SchedulerModalProps {
   queues: QueueConfig[];
   reducedMotion: string;
+  refreshToken?: number;
   onClose: () => void;
   onRefreshQueues: () => Promise<void>;
 }
@@ -32,6 +40,7 @@ interface SchedulerModalProps {
 export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   queues,
   reducedMotion,
+  refreshToken = 0,
   onClose,
   onRefreshQueues,
 }) => {
@@ -61,9 +70,30 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   );
   const [busy, setBusy] = useState(false);
 
+  const [scheduleDownloadEnabled, setScheduleDownloadEnabled] = useState(false);
+  const [schedUrl, setSchedUrl] = useState("");
+  const [schedDate, setSchedDate] = useState(() => defaultScheduledDateTime().date);
+  const [schedTime, setSchedTime] = useState(() => defaultScheduledDateTime().time);
+  const [schedSpeedKbps, setSchedSpeedKbps] = useState("");
+  const [scheduledItems, setScheduledItems] = useState<ScheduledDownload[]>([]);
+
+  const loadScheduledDownloads = useCallback(async (queueId: string) => {
+    try {
+      const res = await api.listScheduledDownloads(queueId);
+      setScheduledItems(res.items);
+    } catch {
+      // Ignore transient errors if queue is unsaved locally
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadScheduledDownloads(draft.id);
+  }, [draft.id, refreshToken, loadScheduledDownloads]);
+
   const selectQueue = (q: QueueConfig) => {
     setSelectedId(q.id);
     setDraft(structuredClone(q));
+    setErrorMsg(null);
   };
 
   const createNew = () => {
@@ -107,11 +137,68 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const save = async () => {
+    setErrorMsg(null);
+
+    let validatedSched: {
+      url: string;
+      scheduled_at_ms: number;
+      speed_limit_bps: number | null;
+    } | null = null;
+
+    if (scheduleDownloadEnabled) {
+      if (!isValidScheduledDownloadUrl(schedUrl)) {
+        setErrorMsg(t("scheduler.invalidUrl"));
+        return;
+      }
+      const scheduledAtMs = parseLocalDateTimeMs(schedDate, schedTime);
+      if (scheduledAtMs === null || scheduledAtMs <= Date.now()) {
+        setErrorMsg(t("scheduler.pastDateTime"));
+        return;
+      }
+      const parsedSpeed = parseOptionalSpeedLimitKbps(schedSpeedKbps);
+      if (!parsedSpeed.ok) {
+        setErrorMsg(t("scheduler.invalidSpeedLimit"));
+        return;
+      }
+      validatedSched = {
+        url: schedUrl.trim(),
+        scheduled_at_ms: scheduledAtMs,
+        speed_limit_bps: parsedSpeed.bps,
+      };
+    }
+
+    setBusy(true);
+    try {
+      await api.upsertQueue(draft);
+      if (validatedSched) {
+        await api.scheduleDownload({
+          queue_id: draft.id,
+          url: validatedSched.url,
+          scheduled_at_ms: validatedSched.scheduled_at_ms,
+          speed_limit_bps: validatedSched.speed_limit_bps,
+        });
+        const nextDefaults = defaultScheduledDateTime();
+        setSchedUrl("");
+        setSchedDate(nextDefaults.date);
+        setSchedTime(nextDefaults.time);
+        setSchedSpeedKbps("");
+        setScheduleDownloadEnabled(false);
+      }
+      await onRefreshQueues();
+      await loadScheduledDownloads(draft.id);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelScheduled = async (id: string) => {
     setBusy(true);
     setErrorMsg(null);
     try {
-      await api.upsertQueue(draft);
-      await onRefreshQueues();
+      await api.cancelScheduledDownload(id);
+      await loadScheduledDownloads(draft.id);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -276,6 +363,158 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                   className="w-full accent-[var(--accent)]"
                 />
               </div>
+            </div>
+
+            {/* Schedule Download */}
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
+              <label className="flex cursor-pointer items-center gap-2 font-medium text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  checked={scheduleDownloadEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setScheduleDownloadEnabled(checked);
+                    if (checked && !schedDate && !schedTime) {
+                      const nextDefaults = defaultScheduledDateTime();
+                      setSchedDate(nextDefaults.date);
+                      setSchedTime(nextDefaults.time);
+                    }
+                  }}
+                  className="accent-[var(--accent)]"
+                />
+                <span>{t("scheduler.scheduleDownload")}</span>
+              </label>
+
+              {scheduleDownloadEnabled && (
+                <div className="mt-3 space-y-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                      {t("scheduler.url")}
+                    </label>
+                    <input
+                      type="url"
+                      value={schedUrl}
+                      onChange={(e) => setSchedUrl(e.target.value)}
+                      placeholder={t("scheduler.urlPlaceholder")}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                        {t("scheduler.date")}
+                      </label>
+                      <input
+                        type="date"
+                        min={formatLocalDateInput(new Date())}
+                        value={schedDate}
+                        onChange={(e) => setSchedDate(e.target.value)}
+                        className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[var(--text-primary)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                        {t("scheduler.time")}
+                      </label>
+                      <input
+                        type="time"
+                        value={schedTime}
+                        onChange={(e) => setSchedTime(e.target.value)}
+                        className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[var(--text-primary)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                      {t("scheduler.downloadSpeedLimit")}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={schedSpeedKbps}
+                      onChange={(e) => setSchedSpeedKbps(e.target.value)}
+                      placeholder={t("titlebar.unlimited")}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    />
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    {t("scheduler.pairedWindowHint")}
+                  </p>
+                </div>
+              )}
+
+              {(() => {
+                const visibleScheduled = scheduledItems.filter(
+                  (item) =>
+                    item.queue_id === draft.id &&
+                    (item.status === "pending" || item.status === "failed")
+                );
+                if (visibleScheduled.length === 0) return null;
+                return (
+                  <div className="mt-3 border-t border-[var(--border-subtle)] pt-2.5">
+                    <div className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("scheduler.upcomingDownloads")}
+                    </div>
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                      {visibleScheduled.map((item) => {
+                        const formattedAt = new Intl.DateTimeFormat(undefined, {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        }).format(new Date(item.scheduled_at_ms));
+                        const isFailed = item.status === "failed";
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] px-2.5 py-1.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="font-telemetry truncate text-[11px] text-[var(--text-primary)]"
+                                title={item.url}
+                              >
+                                {item.url}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+                                <span className="font-telemetry">{formattedAt}</span>
+                                {item.speed_limit_bps != null && item.speed_limit_bps > 0 && (
+                                  <span className="font-telemetry">
+                                    {Math.round(item.speed_limit_bps / 1024)} KB/s
+                                  </span>
+                                )}
+                                <span
+                                  title={item.error_message ?? undefined}
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isFailed
+                                      ? "bg-[var(--state-error)]/15 text-[var(--state-error)]"
+                                      : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  }`}
+                                >
+                                  {isFailed
+                                    ? t("scheduler.statusFailed")
+                                    : t("scheduler.statusPending")}
+                                </span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleCancelScheduled(item.id)}
+                              title={t("scheduler.cancelScheduled")}
+                              aria-label={t("scheduler.cancelScheduled")}
+                              className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--state-error)]/10 hover:text-[var(--state-error)]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Schedule Window */}

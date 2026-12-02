@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,12 +49,18 @@ fn decode_download_state(v: u8) -> DownloadState {
 pub struct ActiveTelemetry {
     pub id: Uuid,
     pub total_bytes: AtomicU64,
-    pub has_total: std::sync::atomic::AtomicBool,
+    pub has_total: AtomicBool,
     pub downloaded_bytes: AtomicU64,
     /// Bytes restored from local resume cache (excluded from network EWMA speed calculation).
     pub cached_bytes: AtomicU64,
     pub active_connections: AtomicU32,
     pub speed_bps: AtomicU64,
+    pub is_torrent: AtomicBool,
+    pub upload_bps: AtomicU64,
+    pub uploaded_bytes: AtomicU64,
+    pub peers: AtomicU32,
+    pub seeds: AtomicU32,
+    pub seeding: AtomicBool,
     eta_seconds_raw: AtomicU64,
     state_raw: AtomicU8,
     stage_pct_raw: AtomicU32,
@@ -66,11 +72,17 @@ impl ActiveTelemetry {
         Self {
             id,
             total_bytes: AtomicU64::new(total_bytes.unwrap_or(0)),
-            has_total: std::sync::atomic::AtomicBool::new(total_bytes.is_some()),
+            has_total: AtomicBool::new(total_bytes.is_some()),
             downloaded_bytes: AtomicU64::new(downloaded_bytes),
             cached_bytes: AtomicU64::new(0),
             active_connections: AtomicU32::new(0),
             speed_bps: AtomicU64::new(0),
+            is_torrent: AtomicBool::new(false),
+            upload_bps: AtomicU64::new(0),
+            uploaded_bytes: AtomicU64::new(0),
+            peers: AtomicU32::new(0),
+            seeds: AtomicU32::new(0),
+            seeding: AtomicBool::new(false),
             eta_seconds_raw: AtomicU64::new(ETA_NONE_SENTINEL),
             state_raw: AtomicU8::new(encode_download_state(state)),
             stage_pct_raw: AtomicU32::new(STAGE_PCT_NONE_BITS),
@@ -386,6 +398,7 @@ impl TelemetryController {
             let bps = entry.speed_bps.load(Ordering::Relaxed);
             global_bps = global_bps.saturating_add(bps);
             if include_items {
+                let is_torrent = entry.is_torrent.load(Ordering::Relaxed);
                 deltas.push(ProgressDelta {
                     id: entry.id,
                     dl_bytes,
@@ -394,6 +407,11 @@ impl TelemetryController {
                     eta_s: entry.eta_seconds(),
                     conn: entry.active_connections.load(Ordering::Relaxed),
                     stage_pct: entry.stage_pct(),
+                    up_bps: is_torrent.then(|| entry.upload_bps.load(Ordering::Relaxed)),
+                    peers: is_torrent.then(|| entry.peers.load(Ordering::Relaxed)),
+                    seeds: is_torrent.then(|| entry.seeds.load(Ordering::Relaxed)),
+                    seeding: is_torrent.then(|| entry.seeding.load(Ordering::Relaxed)),
+                    uploaded_bytes: is_torrent.then(|| entry.uploaded_bytes.load(Ordering::Relaxed)),
                 });
             }
         }
@@ -534,42 +552,86 @@ async fn run_telemetry_loop(
                 basket_total_sum = basket_total_sum.saturating_add(tot);
             }
 
-            let net_bytes = dl_bytes.saturating_sub(entry.cached_bytes.load(Ordering::Relaxed));
+            let is_torrent = entry.is_torrent.load(Ordering::Relaxed);
+            let (bps, eta_s) = if is_torrent {
+                (
+                    entry.speed_bps.load(Ordering::Relaxed),
+                    entry.eta_seconds(),
+                )
+            } else {
+                let net_bytes = dl_bytes.saturating_sub(entry.cached_bytes.load(Ordering::Relaxed));
+                let tracker = trackers.entry(entry.id).or_insert_with(|| SpeedTracker {
+                    prev_bytes: net_bytes,
+                    prev_time: now,
+                    ewma_bps: 0.0,
+                    last_emitted_bytes: u64::MAX,
+                    last_emitted_conn: u32::MAX,
+                });
+
+                let dt = now.duration_since(tracker.prev_time).as_secs_f64();
+                if dt >= 0.01 {
+                    let inst_bps = net_bytes.saturating_sub(tracker.prev_bytes) as f64 / dt;
+                    // Exponential smoothing (~250 ms time constant)
+                    let alpha = 1.0 - (-dt / 0.25).exp();
+                    tracker.ewma_bps = tracker.ewma_bps * (1.0 - alpha) + inst_bps * alpha;
+                    tracker.prev_bytes = net_bytes;
+                    tracker.prev_time = now;
+                }
+
+                let bps = tracker.ewma_bps.round().max(0.0) as u64;
+                let eta_s = match (total_bytes, bps) {
+                    (Some(tot), s) if s > 0 && tot >= dl_bytes => Some((tot - dl_bytes) / s),
+                    _ => None,
+                };
+
+                // Always update live per-item speed/ETA counters so `get_download()` / `list_downloads()` stay fresh.
+                entry.speed_bps.store(bps, Ordering::Relaxed);
+                entry.set_eta_seconds(eta_s);
+                (bps, eta_s)
+            };
+            global_bps = global_bps.saturating_add(bps);
+
             let tracker = trackers.entry(entry.id).or_insert_with(|| SpeedTracker {
-                prev_bytes: net_bytes,
+                prev_bytes: dl_bytes,
                 prev_time: now,
                 ewma_bps: 0.0,
                 last_emitted_bytes: u64::MAX,
                 last_emitted_conn: u32::MAX,
             });
 
-            let dt = now.duration_since(tracker.prev_time).as_secs_f64();
-            if dt >= 0.01 {
-                let inst_bps = net_bytes.saturating_sub(tracker.prev_bytes) as f64 / dt;
-                // Exponential smoothing (~250 ms time constant)
-                let alpha = 1.0 - (-dt / 0.25).exp();
-                tracker.ewma_bps = tracker.ewma_bps * (1.0 - alpha) + inst_bps * alpha;
-                tracker.prev_bytes = net_bytes;
-                tracker.prev_time = now;
-            }
-
-            let bps = tracker.ewma_bps.round().max(0.0) as u64;
-            global_bps = global_bps.saturating_add(bps);
-
-            let eta_s = match (total_bytes, bps) {
-                (Some(tot), s) if s > 0 && tot >= dl_bytes => Some((tot - dl_bytes) / s),
-                _ => None,
+            let up_bps = if is_torrent {
+                Some(entry.upload_bps.load(Ordering::Relaxed))
+            } else {
+                None
             };
-
-            // Always update live per-item speed/ETA counters so `get_download()` / `list_downloads()` stay fresh.
-            entry.speed_bps.store(bps, Ordering::Relaxed);
-            entry.set_eta_seconds(eta_s);
+            let peers = if is_torrent {
+                Some(entry.peers.load(Ordering::Relaxed))
+            } else {
+                None
+            };
+            let seeds = if is_torrent {
+                Some(entry.seeds.load(Ordering::Relaxed))
+            } else {
+                None
+            };
+            let seeding = if is_torrent {
+                Some(entry.seeding.load(Ordering::Relaxed))
+            } else {
+                None
+            };
+            let uploaded_bytes = if is_torrent {
+                Some(entry.uploaded_bytes.load(Ordering::Relaxed))
+            } else {
+                None
+            };
 
             if include_row_deltas
                 && (tracker.last_emitted_bytes != dl_bytes
                     || tracker.last_emitted_conn != conn
                     || stage_pct.is_some()
-                    || bps > 0)
+                    || bps > 0
+                    || up_bps.unwrap_or(0) > 0
+                    || seeding == Some(true))
             {
                 tracker.last_emitted_bytes = dl_bytes;
                 tracker.last_emitted_conn = conn;
@@ -581,6 +643,11 @@ async fn run_telemetry_loop(
                     eta_s,
                     conn,
                     stage_pct,
+                    up_bps,
+                    peers,
+                    seeds,
+                    seeding,
+                    uploaded_bytes,
                 });
             }
         }

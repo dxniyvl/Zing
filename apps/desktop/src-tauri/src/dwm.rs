@@ -62,12 +62,9 @@ pub fn resolve_effective_backdrop_with_power(
             }
         }
     } else {
-        // Windows 10: avoid legacy SetWindowCompositionAttribute drag lag in auto mode,
-        // allowing opt-in fast Acrylic when explicitly requested.
-        match mode.as_str() {
-            "acrylic" => "acrylic",
-            _ => "solid",
-        }
+        // Windows 10: force solid theme fallback because Mica and Win11 Acrylic effects
+        // rely on Windows 11 DWM visual features unavailable on Windows 10.
+        "solid"
     }
 }
 
@@ -614,9 +611,10 @@ mod tests {
         assert_eq!(resolve_effective_backdrop("auto", 22631, false, false), "solid");
         assert_eq!(resolve_effective_backdrop("solid", 22631, true, false), "solid");
 
-        // Windows 10 falls back to solid in auto mode, supports explicit acrylic if transparency enabled
+        // Windows 10 (< 22000) forces solid theme fallback across auto, mica, and acrylic modes
         assert_eq!(resolve_effective_backdrop("auto", 19045, true, false), "solid");
-        assert_eq!(resolve_effective_backdrop("acrylic", 19045, true, false), "acrylic");
+        assert_eq!(resolve_effective_backdrop("mica", 19045, true, false), "solid");
+        assert_eq!(resolve_effective_backdrop("acrylic", 19045, true, false), "solid");
         assert_eq!(resolve_effective_backdrop("acrylic", 19045, false, false), "solid");
 
         // Battery Saver forces solid on auto mode & Drop Basket even on Windows 11

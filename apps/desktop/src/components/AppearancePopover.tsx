@@ -3,12 +3,14 @@ import { motion } from "motion/react";
 import { Check, Moon, Sun, Monitor, Sparkles, Globe } from "lucide-react";
 import type { BackdropMode, ThemeMode } from "@zing/protocol";
 import { ACCENT_PRESETS, normalizeHex } from "../lib/accent";
+import { isWindows10Build } from "../lib/appearance";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 
 interface AppearancePopoverProps {
   theme: ThemeMode | string;
   backdropMode: BackdropMode | string;
+  windowsBuild?: number;
   accentHex: string;
   locale: LocaleCode;
   reducedMotion: string;
@@ -22,6 +24,7 @@ interface AppearancePopoverProps {
 export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
   theme,
   backdropMode,
+  windowsBuild = 0,
   accentHex,
   locale,
   reducedMotion,
@@ -34,6 +37,7 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
   const { t } = useI18n();
   const { silk, exit, reduced } = useZingMotion(reducedMotion);
   const [hexDraft, setHexDraft] = useState(accentHex);
+  const isWin10 = isWindows10Build(windowsBuild);
 
   useEffect(() => {
     setHexDraft(accentHex);
@@ -107,20 +111,28 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
           <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1">
             {(
               [
-                { id: "auto", label: "Mica" },
-                { id: "acrylic", label: "Acrylic" },
-                { id: "solid", label: "Solid" },
+                { id: "auto", label: "Mica", requiresWin11: true },
+                { id: "acrylic", label: "Acrylic", requiresWin11: true },
+                { id: "solid", label: "Solid", requiresWin11: false },
               ] as const
-            ).map(({ id, label }) => {
-              const active =
-                backdropMode === id || (id === "auto" && backdropMode === "mica");
+            ).map(({ id, label, requiresWin11 }) => {
+              const disabled = isWin10 && requiresWin11;
+              const active = isWin10
+                ? id === "solid"
+                : backdropMode === id || (id === "auto" && backdropMode === "mica");
               return (
                 <button
                   key={id}
                   type="button"
-                  onClick={() => onChangeBackdrop(id)}
+                  disabled={disabled}
+                  title={disabled ? t("settings.backdropWin10Disabled") : undefined}
+                  onClick={() => {
+                    if (!disabled) onChangeBackdrop(id);
+                  }}
                   className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                    active
+                    disabled
+                      ? "cursor-not-allowed opacity-40 text-[var(--text-muted)]"
+                      : active
                       ? "bg-[var(--accent)] text-[var(--accent-contrast)]"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
@@ -130,6 +142,11 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
               );
             })}
           </div>
+          {isWin10 && (
+            <p className="mt-1.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
+              {t("settings.backdropWin10Disabled")}
+            </p>
+          )}
         </div>
 
         {/* Accent Swatches + Custom Hex */}

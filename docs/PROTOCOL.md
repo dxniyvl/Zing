@@ -83,6 +83,8 @@ export interface RpcError {
     | "CHECKSUM_MISMATCH"
     | "ANTIVIRUS_DETECTED"
     | "FILE_CONFLICT"
+    | "TORRENT_METADATA_FAILED"
+    | "TORRENT_PEER_ERROR"
     | "INTERNAL_ERROR";
   message: string;
   retryable: boolean;
@@ -124,7 +126,7 @@ export interface DownloadSummary {
   speed_bps: number;                // Current smoothed bytes/sec (0 when inactive)
   eta_seconds: number | null;
   speed_limit_bps: number | null;   // Per-item cap
-  source_kind: "http" | "ftp" | "hls" | "dash" | "yt_dlp" | "batch";
+  source_kind: "http" | "ftp" | "hls" | "dash" | "yt_dlp" | "batch" | "torrent";
   etag: string | null;
   last_modified: string | null;
   expected_checksum: { algo: "sha256" | "md5"; hex: string } | null;
@@ -132,6 +134,7 @@ export interface DownloadSummary {
   link_refresh_armed: boolean;
   created_at_ms: number;
   completed_at_ms: number | null;
+  torrent?: TorrentSummaryMeta | null;
 }
 
 export interface DownloadErrorInfo {
@@ -166,6 +169,10 @@ In Tauri v2, UI commands invoke `rpc_call(method, params)` directly (avoiding Na
 | `tools.install` | `{ tools: ("ytdlp" \| "ffmpeg" \| "quickjs")[] }` | `MediaToolsStatus` | Serialized behind an async mutex; downloads & SHA-256-verifies `yt-dlp.exe` (official `SHA2-256SUMS` with `302` tag lock) and stripped LGPL `ffmpeg` / `qjs.exe` (`MEDIA_TOOLS_SHA256SUMS.txt`) in staging, smoke-tests binaries, atomically swaps into `%LOCALAPPDATA%\Zing\bin\`, and streams `evt.tools_install_progress`. |
 | `tools.cancel` | `{}` | `{ cancelled: boolean }` | Cancels an in-flight managed media tools install and cleans up staging directories. |
 | `system.focus_ui` | `{ window?: "main" \| "basket" }` | `{ ok: true }` | Emits `evt.focus_ui` to restore/foreground hidden tray window on duplicate launch (default `"main"`). |
+| `system.open_torrent_inputs` | `{ inputs: string[] }` | `{ ok: true }` | Routes forwarded CLI `.torrent` paths and `magnet:` URIs to open *Add Torrent* previews in the running UI instance. |
+| `torrent.preview` | `{ input?: string \| null, torrent_base64?: string \| null }` | `TorrentPreview` | Lazily initializes `TorrentRuntime`, inspects `.torrent`/magnet metadata, files, disk free space, and duplicate infohash status. |
+| `torrent.set_file_selection` | `{ id: string, selected_indices: number[] }` | `DownloadSummary` | Updates selected file bitmask for an active/paused multi-file torrent. |
+| `torrent.start_seeding` / `torrent.stop_seeding` | `{ id: string, seeding_policy?: SeedingPolicy }` / `{ id: string }` | `DownloadSummary` | Manually starts (optionally applying updated `SeedingPolicy`) or stops post-completion seeding. |
 | `system.shutdown` | `{ graceful_timeout_ms?: number }` | `{ ok: true }` | Checkpoints SQLite WAL, pauses active transfers cleanly, exits. |
 | `download.probe` | `{ url, headers?, cookies?, proxy?, ftp_mode? }` | `ProbeResult` | Non-committal metadata inspection for the *Add Download* dialog (`final_url`, `filename`, `total_bytes`, `resumable`, `etag`, `last_modified`, `content_type`, `category`, `disk_free_bytes`, `duplicate_of_id`). |
 | `download.add` | `AddDownloadParams` | `{ item: DownloadSummary }` | Enqueues or immediately starts download (`start_mode: "now" \| "queue" \| "paused"`). |
@@ -244,7 +251,8 @@ In Tauri v2, UI commands invoke `rpc_call(method, params)` directly (avoiding Na
   "ftp_mode": "passive",
   "conflict_policy": "auto_rename",
   "ephemeral_session": false,
-  "media_selection": null
+  "media_selection": null,
+  "torrent_selection": null
 }
 ```
 
@@ -255,10 +263,11 @@ In Tauri v2, UI commands invoke `rpc_call(method, params)` directly (avoiding Na
 ### 4.1 Cookie, Header & Auth Handoff
 Modern downloads frequently fail in external managers if cookies (`HttpOnly`, `SameSite=Lax/Strict`, CHIPS partitioned cookies, or Firefox Multi-Account Container cookies), `Referer`, or `User-Agent` diverge from the browser tab that authorized the URL.
 
-When intercepting a download (`chrome.downloads.onDeterminingFilename` or `webRequest`) or when the user selects *"Download with Zing"* from the context menu:
-1. Extension pauses/cancels the built-in browser download **only after** `zing-nmh` confirms receipt (`ack: true`)—if `zing-nmh` is unreachable or user opted out (e.g. `Alt` bypass key held), the browser continues natively with zero lost downloads.
-2. Extension queries `cookies.getAll({ url, storeId, partitionKey })` using the originating tab's `cookieStoreId` (preserving Incognito/Private or Firefox Container isolation).
-3. If `incognito == true` on the originating tab, the extension sets `"ephemeral_session": true`: `zing-core` holds cookies/headers **strictly in RAM** (never written to SQLite, even DPAPI-encrypted) and omits `source_page_url` from persistent history unless explicitly saved by the user.
+When intercepting a download (`chrome.downloads.onDeterminingFilename` or `webRequest`), catching `.torrent` downloads (`application/x-bittorrent` or `.torrent` extension) / `magnet:` link clicks, or when the user selects *"Download with Zing"* from the context menu:
+1. Extension pauses/cancels the built-in browser download **only after** `zing-nmh` confirms receipt (`ack: true`)—if `zing-nmh` is unreachable or user opted out (e.g. `Alt` bypass key held, `captureTorrents: false`, or `captureMagnets: false`), the browser continues natively with zero lost downloads/magnet clicks.
+2. For `.torrent` files and `magnet:` links, the extension requests `"ui_behavior": "prompt_dialog"`, causing `zing-core` to emit `evt.torrent_prompt_requested` + `evt.focus_ui` so `TorrentPreviewModal` opens cleanly.
+3. Extension queries `cookies.getAll({ url, storeId, partitionKey })` using the originating tab's `cookieStoreId` (preserving Incognito/Private or Firefox Container isolation).
+4. If `incognito == true` on the originating tab, the extension sets `"ephemeral_session": true`: `zing-core` holds cookies/headers **strictly in RAM** (never written to SQLite, even DPAPI-encrypted), redacts URLs (`"ephemeral://redacted"`) and infohashes (`"ephemeral"`), omits `source_page_url`, and writes zero `.torrent`/fastresume metadata to disk.
 
 ```json
 {
@@ -486,6 +495,7 @@ Only downloads whose bytes or speed changed since the previous `tick_seq` are in
 ```
 - `overall_ratio`: Optional `0.0..1.0` aggregate progress ratio emitted **only** in `"basket_4hz"` mode (where `items` and `inspected_segments` are omitted to keep JSON `< 120 bytes`).
 - `stage_pct`: `0.0..100.0` progress during `merging` (`ffmpeg` mux ratio) or `scanning` (checksum byte ratio); `null` during `downloading`.
+- `up_bps`, `uploaded_bytes`, `peers`, `seeds`, `seeding`: Optional compact BitTorrent transfer/seeding metrics omitted on non-torrent items.
 - `inspected_segments.spans`: Compact 4-tuple `[start_byte, end_byte, downloaded_bytes, active_flag]` emitted **only** in `"interactive_60hz"` / `"balanced_30hz"` modes for the single item currently open in the UI Inspector Drawer (`"background_15hz"` and `"basket_4hz"` omit `inspected_segments`), keeping typical 30 Hz frames under `~400 bytes`.
 
 ### 5.3 Discrete Lifecycle Events (Always Delivered Reliably)
@@ -496,6 +506,7 @@ Unlike lossy-coalesced `evt.progress_tick`, discrete state mutations are deliver
 - `evt.queue_updated` (`{ queue: QueueConfig }`)
 - `evt.post_queue_action_pending` (`{ queue_id: string, action: PostQueueAction, grace_secs: number }`)
 - `evt.focus_ui` (`{ window: "main" | "basket" }`)
+- `evt.torrent_prompt_requested` (`{ input: string, source: string, ephemeral_session: boolean }`)
 - `evt.link_refresh_candidate` (`{ download_id, candidate_url, confidence_score }`)
 - `evt.media_detected` (`{ tab_id, summary: MediaManifestSummary }`)
 - `evt.grabber_updated` (`{ project: GrabberProject }`)

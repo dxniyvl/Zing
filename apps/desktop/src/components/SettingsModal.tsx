@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
+  ArrowDownUp,
   Check,
   CheckCircle2,
   Download,
@@ -10,6 +12,7 @@ import {
   FolderTree,
   Globe,
   Info,
+  Magnet,
   Palette,
   Puzzle,
   RefreshCw,
@@ -28,22 +31,34 @@ import type {
   MediaToolsStatus,
   ProxyKind,
   ReducedMotionMode,
+  SeedingMode,
   SystemPingResult,
   ThemeMode,
   ToolsInstallProgressEvent,
+  TorrentAssociationStatus,
 } from "@zing/protocol";
 import { ACCENT_PRESETS, applyAccentToDocument, computeAccentTokens, normalizeHex } from "../lib/accent";
+import {
+  applyUiScaleToDocument,
+  clampUiScalePercent,
+  DEFAULT_UI_SCALE_PERCENT,
+  isWindows10Build,
+  MAX_UI_SCALE_PERCENT,
+  MIN_UI_SCALE_PERCENT,
+  UI_SCALE_STEP_PERCENT,
+} from "../lib/appearance";
 import { formatBytes } from "../lib/format";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
 import { api, isTauriRuntime, type AppUpdateInfo } from "../lib/ipc";
 import { useZingMotion } from "../lib/motion";
 import { getMissingTools, TOOL_META } from "./Overlays";
 
-type SettingsTab = "appearance" | "general" | "categories" | "network" | "about";
+type SettingsTab = "appearance" | "general" | "categories" | "torrents" | "network" | "about";
 
 interface SettingsModalProps {
   settings: AppSettings;
   effectiveTheme: "dark" | "light";
+  windowsBuild?: number;
   categories: CategoryRule[];
   toolsStatus?: MediaToolsStatus | null;
   toolsInstalling?: boolean;
@@ -61,6 +76,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   effectiveTheme,
+  windowsBuild = 0,
   categories,
   toolsStatus: externalToolsStatus,
   toolsInstalling = false,
@@ -81,7 +97,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [hexInput, setHexInput] = useState(settings.accent_hex);
   const accentTimerRef = useRef<number | null>(null);
+  const uiScaleTimerRef = useRef<number | null>(null);
+  const uiScaleRafRef = useRef<number | null>(null);
   const savedRef = useRef(false);
+  const isWin10 = isWindows10Build(windowsBuild);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [systemPing, setSystemPing] = useState<SystemPingResult | null>(null);
@@ -89,6 +108,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [chromiumExtId, setChromiumExtId] = useState("");
   const [browserBusy, setBrowserBusy] = useState(false);
   const [browserMsg, setBrowserMsg] = useState<string | null>(null);
+  const [torrentAssoc, setTorrentAssoc] = useState<TorrentAssociationStatus | null>(null);
+  const [assocBusy, setAssocBusy] = useState(false);
+  const [assocError, setAssocError] = useState<string | null>(null);
+  const [maxPeersInput, setMaxPeersInput] = useState<string>(() =>
+    String(settings.torrent.max_peers_per_torrent)
+  );
 
   const [localToolsStatus, setLocalToolsStatus] = useState<MediaToolsStatus | null>(
     externalToolsStatus ?? null
@@ -108,6 +133,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .getBrowserIntegrationStatus()
       .then((s) => {
         if (!cancelled) setBrowserStatus(s);
+      })
+      .catch(() => {});
+    api
+      .getTorrentAssociationStatus()
+      .then((s) => {
+        if (!cancelled) setTorrentAssoc(s);
       })
       .catch(() => {});
     api
@@ -132,6 +163,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (accentTimerRef.current !== null) {
         window.clearTimeout(accentTimerRef.current);
         accentTimerRef.current = null;
+      }
+      if (uiScaleTimerRef.current !== null) {
+        window.clearTimeout(uiScaleTimerRef.current);
+        uiScaleTimerRef.current = null;
+      }
+      if (uiScaleRafRef.current !== null) {
+        window.cancelAnimationFrame(uiScaleRafRef.current);
+        uiScaleRafRef.current = null;
       }
       if (!savedRef.current) {
         applyAccentToDocument(initialSettingsRef.current.accent_hex, effectiveTheme);
@@ -188,6 +227,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDraft((d) => ({ ...d, accent_hex: norm }));
       // Live preview in CSS at 60fps; persisted on Save (and reverted on Cancel).
       applyAccentToDocument(norm, effectiveTheme);
+    }
+  };
+
+  const handleUiScaleChange = (rawPercent: number, immediateCommit = false) => {
+    const pct = clampUiScalePercent(rawPercent);
+    setDraft((d) => ({ ...d, ui_scale_percent: pct }));
+    initialSettingsRef.current = { ...initialSettingsRef.current, ui_scale_percent: pct };
+
+    if (uiScaleRafRef.current !== null) {
+      window.cancelAnimationFrame(uiScaleRafRef.current);
+    }
+    uiScaleRafRef.current = window.requestAnimationFrame(() => {
+      uiScaleRafRef.current = null;
+      applyUiScaleToDocument(pct);
+    });
+
+    if (uiScaleTimerRef.current !== null) {
+      window.clearTimeout(uiScaleTimerRef.current);
+      uiScaleTimerRef.current = null;
+    }
+
+    if (immediateCommit) {
+      void onUpdateSettings({ ui_scale_percent: pct }).catch(() => {});
+    } else {
+      uiScaleTimerRef.current = window.setTimeout(() => {
+        uiScaleTimerRef.current = null;
+        void onUpdateSettings({ ui_scale_percent: pct }).catch(() => {});
+      }, 140);
     }
   };
 
@@ -281,6 +348,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 { id: "appearance", label: t("settings.tabAppearance"), Icon: Palette },
                 { id: "general", label: t("settings.tabGeneral"), Icon: Settings },
                 { id: "categories", label: t("settings.tabCategories"), Icon: FolderTree },
+                { id: "torrents", label: t("settings.tabTorrents"), Icon: ArrowDownUp },
                 { id: "network", label: t("settings.tabNetwork"), Icon: Shield },
                 { id: "about", label: t("settings.tabAbout"), Icon: Info },
               ] as const
@@ -341,19 +409,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {t("settings.backdrop")}
                     </label>
                     <select
-                      value={draft.backdrop_mode}
-                      onChange={(e) =>
-                        applyImmediateAppearance({
-                          backdrop_mode: e.target.value as BackdropMode,
-                        })
+                      value={
+                        isWin10 &&
+                        (draft.backdrop_mode === "mica" || draft.backdrop_mode === "acrylic")
+                          ? "solid"
+                          : draft.backdrop_mode
                       }
+                      onChange={(e) => {
+                        const chosen = e.target.value as BackdropMode;
+                        if (isWin10 && (chosen === "mica" || chosen === "acrylic")) {
+                          return;
+                        }
+                        applyImmediateAppearance({ backdrop_mode: chosen });
+                      }}
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[var(--text-primary)]"
                     >
                       <option value="auto">{t("settings.backdropAuto")}</option>
-                      <option value="mica">{t("settings.backdropMica")}</option>
-                      <option value="acrylic">{t("settings.backdropAcrylic")}</option>
+                      <option
+                        value="mica"
+                        disabled={isWin10}
+                        className={isWin10 ? "text-[var(--text-muted)] opacity-50" : undefined}
+                      >
+                        {t("settings.backdropMica")}
+                      </option>
+                      <option
+                        value="acrylic"
+                        disabled={isWin10}
+                        className={isWin10 ? "text-[var(--text-muted)] opacity-50" : undefined}
+                      >
+                        {t("settings.backdropAcrylic")}
+                      </option>
                       <option value="solid">{t("settings.backdropSolid")}</option>
                     </select>
+                    {isWin10 && (
+                      <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                        {t("settings.backdropWin10Disabled")}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -461,6 +553,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </option>
                       ))}
                     </select>
+                  </div>
+                </div>
+
+                {/* UI Scaling Slider */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-4">
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <div>
+                      <label
+                        htmlFor="zing-ui-scale-slider"
+                        className="block font-semibold text-[var(--text-primary)]"
+                      >
+                        {t("settings.uiScale")}
+                      </label>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {t("settings.uiScaleHint")}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-telemetry rounded-md border border-[var(--border-subtle)] bg-[var(--surface-input)] px-2.5 py-0.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {clampUiScalePercent(draft.ui_scale_percent)}%
+                      </span>
+                      {clampUiScalePercent(draft.ui_scale_percent) !== DEFAULT_UI_SCALE_PERCENT && (
+                        <button
+                          type="button"
+                          onClick={() => handleUiScaleChange(DEFAULT_UI_SCALE_PERCENT, true)}
+                          className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        >
+                          {t("settings.uiScaleReset")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-3 flex items-center gap-3">
+                    <span className="font-telemetry text-[10.5px] text-[var(--text-muted)]">
+                      {MIN_UI_SCALE_PERCENT}%
+                    </span>
+                    <input
+                      id="zing-ui-scale-slider"
+                      type="range"
+                      min={MIN_UI_SCALE_PERCENT}
+                      max={MAX_UI_SCALE_PERCENT}
+                      step={UI_SCALE_STEP_PERCENT}
+                      value={clampUiScalePercent(draft.ui_scale_percent)}
+                      onChange={(e) => handleUiScaleChange(Number(e.target.value), false)}
+                      onPointerUp={(e) =>
+                        handleUiScaleChange(Number((e.target as HTMLInputElement).value), true)
+                      }
+                      onKeyUp={(e) =>
+                        handleUiScaleChange(Number((e.target as HTMLInputElement).value), true)
+                      }
+                      className="h-1.5 w-full cursor-pointer accent-[var(--accent)]"
+                    />
+                    <span className="font-telemetry text-[10.5px] text-[var(--text-muted)]">
+                      {MAX_UI_SCALE_PERCENT}%
+                    </span>
                   </div>
                 </div>
               </>
@@ -954,22 +1101,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   {browserStatus && (
-                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                      {browserStatus.browsers.map((b) => (
-                        <div
-                          key={b.browser}
-                          className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px]"
-                        >
-                          <span className="capitalize font-medium text-[var(--text-primary)]">
-                            {b.browser}
-                          </span>
-                          {b.installed ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--state-completed)]" />
-                          ) : (
-                            <span className="h-2 w-2 rounded-full bg-[var(--text-muted)]" />
-                          )}
+                    <div className="space-y-1.5">
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        {browserStatus.browsers.map((b) => (
+                          <div
+                            key={b.browser}
+                            title={b.issue ?? b.registered_host_path ?? undefined}
+                            className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <span className="capitalize font-medium text-[var(--text-primary)]">
+                              {b.browser}
+                            </span>
+                            {b.installed ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-[var(--state-completed)]" />
+                            ) : (
+                              <span className="h-2 w-2 rounded-full bg-[var(--text-muted)]" />
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {browserStatus.browsers.some((b) => !b.installed && b.issue) && (
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {browserStatus.browsers.find((b) => !b.installed && b.issue)?.issue}
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
 
@@ -1151,6 +1306,376 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
+            {tab === "torrents" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                      {t("settings.torrentDefaultSeeding")}
+                    </span>
+                    <select
+                      value={draft.torrent.default_seeding_policy.mode}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: {
+                            ...d.torrent,
+                            default_seeding_policy: {
+                              ...d.torrent.default_seeding_policy,
+                              mode: e.target.value as SeedingMode,
+                            },
+                          },
+                        }))
+                      }
+                      className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                    >
+                      <option value="stop_at100">{t("torrent.seedingStopAt100")}</option>
+                      <option value="seed_until_ratio">{t("torrent.seedingUntilRatio")}</option>
+                      <option value="seed_until_time">{t("torrent.seedingUntilTime")}</option>
+                      <option value="unlimited">{t("torrent.seedingUnlimited")}</option>
+                    </select>
+                  </label>
+
+                  {draft.torrent.default_seeding_policy.mode === "seed_until_ratio" && (
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                        {t("torrent.ratioLimit")} (x)
+                      </span>
+                      <input
+                        type="number"
+                        min={0.1}
+                        max={100}
+                        step={0.1}
+                        value={(draft.torrent.default_seeding_policy.ratio_limit_percent / 100).toFixed(2)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v > 0) {
+                            setDraft((d) => ({
+                              ...d,
+                              torrent: {
+                                ...d.torrent,
+                                default_seeding_policy: {
+                                  ...d.torrent.default_seeding_policy,
+                                  ratio_limit_percent: Math.round(v * 100),
+                                },
+                              },
+                            }));
+                          }
+                        }}
+                        className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                      />
+                    </label>
+                  )}
+
+                  {draft.torrent.default_seeding_policy.mode === "seed_until_time" && (
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                        {t("torrent.timeLimitSecs")}
+                      </span>
+                      <input
+                        type="number"
+                        min={60}
+                        step={60}
+                        value={draft.torrent.default_seeding_policy.time_limit_secs}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v >= 60) {
+                            setDraft((d) => ({
+                              ...d,
+                              torrent: {
+                                ...d.torrent,
+                                default_seeding_policy: {
+                                  ...d.torrent.default_seeding_policy,
+                                  time_limit_secs: Math.round(v),
+                                },
+                              },
+                            }));
+                          }
+                        }}
+                        className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                      />
+                    </label>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <label className="block space-y-1">
+                    <span className="block text-[12px] font-medium text-[var(--text-secondary)]">
+                      {t("settings.torrentUploadLimit")}
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={
+                        draft.torrent.global_upload_limit_bps
+                          ? Math.round(draft.torrent.global_upload_limit_bps / 1024)
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const num = Number(raw);
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: {
+                            ...d.torrent,
+                            global_upload_limit_bps:
+                              !raw || !Number.isFinite(num) || num <= 0 ? null : Math.round(num * 1024),
+                          },
+                        }));
+                      }}
+                      placeholder={t("titlebar.unlimited")}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="block text-[12px] font-medium text-[var(--text-secondary)]">
+                      {t("settings.torrentListenPort")}
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={65535}
+                      value={draft.torrent.listen_port ?? 0}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: {
+                            ...d.torrent,
+                            listen_port:
+                              Number.isFinite(v) && v >= 1024 && v <= 65535 ? Math.round(v) : null,
+                          },
+                        }));
+                      }}
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                    />
+                    <span className="block text-[10.5px] text-[var(--text-muted)]">
+                      {t("settings.torrentListenPortHint")}
+                    </span>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="block text-[12px] font-medium text-[var(--text-secondary)]">
+                      {t("settings.torrentMaxPeers")}
+                    </span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={200}
+                      value={maxPeersInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMaxPeersInput(raw);
+                        if (raw.trim() !== "") {
+                          const v = Number(raw);
+                          if (Number.isFinite(v)) {
+                            const clamped = Math.min(200, Math.max(5, Math.round(v)));
+                            setDraft((d) => ({
+                              ...d,
+                              torrent: { ...d.torrent, max_peers_per_torrent: clamped },
+                            }));
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (maxPeersInput.trim() !== "") {
+                          const v = Number(maxPeersInput);
+                          const clamped = Number.isFinite(v)
+                            ? Math.min(200, Math.max(5, Math.round(v)))
+                            : draft.torrent.max_peers_per_torrent;
+                          setMaxPeersInput(String(clamped));
+                          setDraft((d) => ({
+                            ...d,
+                            torrent: { ...d.torrent, max_peers_per_torrent: clamped },
+                          }));
+                        }
+                      }}
+                      placeholder="5–200"
+                      className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3 sm:grid-cols-2">
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.torrent.enable_dht}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: { ...d.torrent, enable_dht: e.target.checked },
+                        }))
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>{t("settings.torrentEnableDht")}</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.torrent.enable_pex}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: { ...d.torrent, enable_pex: e.target.checked },
+                        }))
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>{t("settings.torrentEnablePex")}</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.torrent.enable_upnp}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: { ...d.torrent, enable_upnp: e.target.checked },
+                        }))
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>{t("settings.torrentEnableUpnp")}</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.torrent.clipboard_capture_magnets}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: { ...d.torrent, clipboard_capture_magnets: e.target.checked },
+                        }))
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>{t("settings.torrentCaptureMagnets")}</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] sm:col-span-2">
+                    <input
+                      type="checkbox"
+                      checked={draft.torrent.sequential_default}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          torrent: { ...d.torrent, sequential_default: e.target.checked },
+                        }))
+                      }
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>{t("settings.torrentSequentialDefault")}</span>
+                  </label>
+                </div>
+
+                {/* Opt-in Windows HKCU File & Protocol Associations */}
+                <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        <Magnet className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>{t("settings.torrentAssociationsTitle")}</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {t("settings.torrentAssociationsDesc")}
+                      </p>
+                    </div>
+                  </div>
+
+                  {torrentAssoc?.is_portable && (
+                    <div className="flex items-start gap-2 rounded-md border border-[var(--state-warning)]/40 bg-[var(--state-warning)]/10 px-2.5 py-1.5 text-[11px] text-[var(--state-warning)]">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>{t("settings.torrentPortableWarning")}</span>
+                    </div>
+                  )}
+
+                  {assocError && (
+                    <div className="rounded-md border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-2.5 py-1 text-[11px] text-[var(--state-error)]">
+                      {assocError}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+                    <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] px-2.5 py-1.5">
+                      <span className="text-[var(--text-secondary)]">
+                        {t("settings.torrentExtStatus")}
+                      </span>
+                      <span
+                        className={`font-medium ${
+                          torrentAssoc?.torrent_registered
+                            ? "text-[var(--state-completed)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {torrentAssoc?.torrent_registered
+                          ? t("settings.torrentAssocRegistered")
+                          : t("settings.torrentAssocNotRegistered")}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] px-2.5 py-1.5">
+                      <span className="text-[var(--text-secondary)]">
+                        {t("settings.torrentMagnetStatus")}
+                      </span>
+                      <span
+                        className={`font-medium ${
+                          torrentAssoc?.magnet_registered
+                            ? "text-[var(--state-completed)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {torrentAssoc?.magnet_registered
+                          ? t("settings.torrentAssocRegistered")
+                          : t("settings.torrentAssocNotRegistered")}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!isTauriRuntime() || assocBusy}
+                      onClick={async () => {
+                        setAssocBusy(true);
+                        setAssocError(null);
+                        try {
+                          const next = await api.registerTorrentAssociations();
+                          setTorrentAssoc(next);
+                        } catch (err) {
+                          setAssocError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setAssocBusy(false);
+                        }
+                      }}
+                      className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-contrast)] disabled:opacity-50"
+                    >
+                      {t("settings.torrentRegisterAssoc")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!isTauriRuntime() || assocBusy}
+                      onClick={async () => {
+                        setAssocBusy(true);
+                        setAssocError(null);
+                        try {
+                          const next = await api.unregisterTorrentAssociations();
+                          setTorrentAssoc(next);
+                        } catch (err) {
+                          setAssocError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setAssocBusy(false);
+                        }
+                      }}
+                      className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)] disabled:opacity-50"
+                    >
+                      {t("settings.torrentUnregisterAssoc")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {tab === "about" && (
               <div className="space-y-4">
                 <div className="flex items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-4">
@@ -1165,7 +1690,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.1.0"}
+                        v{systemPing?.version ?? "1.2.0"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1178,7 +1703,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.1.0"}
+                      v{systemPing?.version ?? "1.2.0"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">

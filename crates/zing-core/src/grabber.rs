@@ -10,11 +10,13 @@ use http::header::{
     CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
 };
 use reqwest::{Client, StatusCode};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use zeroize::Zeroizing;
 use zing_ipc::{
     DomainScope, GrabberAsset, GrabberDiscoveredLink, GrabberProject, GrabberRunReport,
     GrabberRunState, GrabberTemplate, sanitize_error_text,
@@ -1418,7 +1420,7 @@ where
     }
 
     let save_root = PathBuf::from(&project.save_dir);
-    tokio::fs::create_dir_all(&save_root).await?;
+    tokio::fs::create_dir_all(to_windows_extended_path(&save_root)).await?;
 
     let concurrency = project.concurrency.clamp(1, 16) as usize;
     let max_files = project.max_files.clamp(1, 10_000) as usize;
@@ -1862,6 +1864,13 @@ fn grabber_client_cache()
     GRABBER_CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Clears cached Site Grabber HTTP clients cleanly.
+pub fn clear_grabber_client_cache() {
+    if let Ok(mut guard) = grabber_client_cache().lock() {
+        guard.clear();
+    }
+}
+
 /// Builds (or returns a cached) non-redirecting HTTP client for Site Grabber. When `start_url`
 /// is a public origin, attaches [`SsrfGuardedDnsResolver`] so DNS-resolved private/loopback
 /// hosts are blocked before TCP connect while avoiding repeated TLS root-store initialization.
@@ -1878,7 +1887,10 @@ pub fn build_grabber_http_client(
         return crate::net::proxy::build_http_client_no_redirect_with_proxy(proxy);
     }
 
-    let cache_key = serde_json::to_string(&proxy).ok();
+    let cache_key = serde_json::to_string(&proxy).ok().map(|raw| {
+        let zeroized = Zeroizing::new(raw);
+        hex::encode(Sha256::digest(zeroized.as_bytes()))
+    });
     let is_system_proxy = proxy.is_some_and(|p| p.kind == zing_ipc::ProxyKind::System);
 
     if let Some(ref key) = cache_key

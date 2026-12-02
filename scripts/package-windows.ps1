@@ -84,6 +84,11 @@ foreach ($bin in $CompanionBins) {
     }
     Copy-Item $src (Join-Path $StageBin $bin) -Force
 }
+if (Test-Path (Join-Path $Root "NOTICE.txt")) {
+    Copy-Item (Join-Path $Root "NOTICE.txt") (Join-Path $StageRoot "NOTICE.txt") -Force
+} else {
+    throw "Required root NOTICE.txt not found at $(Join-Path $Root 'NOTICE.txt')"
+}
 foreach ($tool in $ForbiddenBundledTools) {
     $stagedTool = Join-Path $StageBin $tool
     if (Test-Path $stagedTool) {
@@ -212,6 +217,7 @@ Copy-Item $FirefoxXpiStage (Join-Path $PortableDir "extension\zing-extension-fir
 if (Test-Path (Join-Path $Root "README.md")) {
     Copy-Item (Join-Path $Root "README.md") (Join-Path $PortableDir "README.md") -Force
 }
+Copy-Item (Join-Path $Root "NOTICE.txt") (Join-Path $PortableDir "NOTICE.txt") -Force
 # Portable marker instructs zing-desktop.exe to store state.db & logs in .\data\
 Set-Content -Path (Join-Path $PortableDir "portable.marker") -Value "portable=true" -Encoding Ascii
 

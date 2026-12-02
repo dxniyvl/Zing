@@ -1,3 +1,4 @@
+pub mod associations;
 pub mod clipboard;
 pub mod commands;
 pub mod dwm;
@@ -35,7 +36,68 @@ const MAX_PENDING_MAIN_EVENTS: usize = 64;
 pub enum PendingMainEvent {
     DroppedUrls(Vec<String>),
     ClipboardUrls(Vec<String>),
+    OpenTorrentInputs(Vec<String>),
+    OpenTorrentFiles(Vec<commands::PickedTorrentFile>),
     UiAction(String),
+}
+
+/// Synchronizes window readiness, suspended state, and buffered `main` events under a single lock
+/// so concurrent `emit_or_queue_main_event` calls cannot race `notify_main_ready` or `flush_pending_main_events`.
+#[derive(Debug, Default)]
+pub struct MainEventGate {
+    pub ready: bool,
+    pub suspended: bool,
+    pub queue: VecDeque<PendingMainEvent>,
+}
+
+impl MainEventGate {
+    pub fn new(suspended: bool) -> Self {
+        Self {
+            ready: false,
+            suspended,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub fn decide_or_enqueue(
+        &mut self,
+        has_window: bool,
+        ev: PendingMainEvent,
+    ) -> Option<PendingMainEvent> {
+        if has_window && self.ready && !self.suspended {
+            return Some(ev);
+        }
+        while self.queue.len() >= MAX_PENDING_MAIN_EVENTS {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(ev);
+        None
+    }
+
+    pub fn set_ready_and_drain(&mut self, has_window: bool) -> Vec<PendingMainEvent> {
+        self.ready = true;
+        if has_window && !self.suspended {
+            self.queue.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn flush_if_ready(&mut self, has_window: bool) -> Vec<PendingMainEvent> {
+        if has_window && self.ready && !self.suspended {
+            self.queue.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+    }
+
+    pub fn set_ready(&mut self, ready: bool) {
+        self.ready = ready;
+    }
 }
 
 /// Shared application state managed by the Tauri v2 host.
@@ -51,9 +113,8 @@ pub struct AppState {
     pub quitting: Arc<AtomicBool>,
     pub main_suspended: Arc<AtomicBool>,
     pub main_minimized: Arc<AtomicBool>,
-    pub main_ready: Arc<AtomicBool>,
     pub main_dirty: Arc<AtomicBool>,
-    pub pending_main_events: Mutex<VecDeque<PendingMainEvent>>,
+    pub main_event_gate: Mutex<MainEventGate>,
     pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
     pub event_subs: Mutex<HashMap<String, CancellationToken>>,
@@ -75,46 +136,132 @@ fn emit_pending_event_now(app: &tauri::AppHandle, ev: PendingMainEvent) {
         PendingMainEvent::ClipboardUrls(urls) => {
             let _ = app.emit_to("main", "zing://clipboard-urls", &urls);
         }
+        PendingMainEvent::OpenTorrentInputs(inputs) => {
+            let _ = app.emit_to("main", "zing://open-torrent-inputs", &inputs);
+        }
+        PendingMainEvent::OpenTorrentFiles(files) => {
+            let _ = app.emit_to("main", "zing://open-torrent-files", &files);
+        }
         PendingMainEvent::UiAction(act) => {
             let _ = app.emit_to("main", "zing://ui-action", act);
         }
     }
 }
 
+/// Parses `--open <arg>` and positional `.torrent` / `magnet:` startup arguments.
+pub(crate) fn parse_startup_torrent_inputs<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let _ = iter.next();
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut expect_open = false;
+
+    for token in iter {
+        let trimmed = token.trim();
+        if expect_open {
+            expect_open = false;
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if trimmed == "--open" {
+            expect_open = true;
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.starts_with("magnet:") || lower.ends_with(".torrent"))
+            && seen.insert(trimmed.to_string())
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+async fn enqueue_torrent_inputs_for_ui(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    inputs: Vec<String>,
+) {
+    let mut magnets = Vec::new();
+    let mut files = Vec::new();
+
+    for raw in inputs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if zing_core::torrent::is_magnet_uri(trimmed) {
+            magnets.push(trimmed.to_string());
+        } else {
+            let p = std::path::Path::new(trimmed);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+            {
+                match commands::read_torrent_file_limited(p).await {
+                    Ok(picked) => files.push(picked),
+                    Err(err) => warn!("ignoring startup/forwarded .torrent '{}': {err}", p.display()),
+                }
+            }
+        }
+    }
+
+    if !magnets.is_empty() {
+        emit_or_queue_main_event(app, state, PendingMainEvent::OpenTorrentInputs(magnets));
+    }
+    if !files.is_empty() {
+        emit_or_queue_main_event(app, state, PendingMainEvent::OpenTorrentFiles(files));
+    }
+}
+
 /// Emits a `main`-targeted UI event immediately if `main` is live and ready, or buffers it in
-/// `pending_main_events` until `notify_main_ready` fires after reopen.
+/// `main_event_gate` until `notify_main_ready` fires after reopen.
 pub(crate) fn emit_or_queue_main_event(
     app: &tauri::AppHandle,
     state: &AppState,
     ev: PendingMainEvent,
 ) {
-    let can_deliver = app.get_webview_window("main").is_some()
-        && state.main_ready.load(Ordering::Acquire)
-        && !state.main_suspended.load(Ordering::Acquire);
-    if can_deliver {
+    let has_window = app.get_webview_window("main").is_some();
+    let immediate = state
+        .main_event_gate
+        .lock()
+        .ok()
+        .and_then(|mut gate| gate.decide_or_enqueue(has_window, ev));
+    if let Some(ev) = immediate {
         emit_pending_event_now(app, ev);
-        return;
-    }
-    if let Ok(mut queue) = state.pending_main_events.lock() {
-        while queue.len() >= MAX_PENDING_MAIN_EVENTS {
-            queue.pop_front();
-        }
-        queue.push_back(ev);
     }
 }
 
 /// Flushes any buffered `PendingMainEvent`s once `main` is visible and JS listeners are attached.
 pub(crate) fn flush_pending_main_events(app: &tauri::AppHandle, state: &AppState) {
-    if app.get_webview_window("main").is_none()
-        || !state.main_ready.load(Ordering::Acquire)
-        || state.main_suspended.load(Ordering::Acquire)
-    {
-        return;
-    }
+    let has_window = app.get_webview_window("main").is_some();
     let drained: Vec<PendingMainEvent> = state
-        .pending_main_events
+        .main_event_gate
         .lock()
-        .map(|mut q| q.drain(..).collect())
+        .map(|mut gate| gate.flush_if_ready(has_window))
+        .unwrap_or_default();
+    for ev in drained {
+        emit_pending_event_now(app, ev);
+    }
+}
+
+/// Marks `main` ready and atomically drains any buffered events queued prior to readiness.
+pub(crate) fn mark_main_ready_and_flush(app: &tauri::AppHandle, state: &AppState) {
+    let has_window = app.get_webview_window("main").is_some();
+    let drained: Vec<PendingMainEvent> = state
+        .main_event_gate
+        .lock()
+        .map(|mut gate| gate.set_ready_and_drain(has_window))
         .unwrap_or_default();
     for ev in drained {
         emit_pending_event_now(app, ev);
@@ -161,6 +308,9 @@ pub(crate) fn show_or_create_main_window(
     if let Some(win) = app.get_webview_window("main") {
         state.main_minimized.store(false, Ordering::Release);
         state.main_suspended.store(false, Ordering::Release);
+        if let Ok(mut gate) = state.main_event_gate.lock() {
+            gate.set_suspended(false);
+        }
         dwm::resume_webview(&win);
         if win.is_minimized().unwrap_or(false) {
             let _ = win.unminimize();
@@ -178,7 +328,10 @@ pub(crate) fn show_or_create_main_window(
         return Ok(());
     }
 
-    state.main_ready.store(false, Ordering::Release);
+    if let Ok(mut gate) = state.main_event_gate.lock() {
+        gate.set_ready(false);
+        gate.set_suspended(false);
+    }
     state.main_minimized.store(false, Ordering::Release);
     state.main_suspended.store(false, Ordering::Release);
     state.main_dirty.store(false, Ordering::Release);
@@ -225,8 +378,11 @@ pub(crate) fn destroy_main_window(app: &tauri::AppHandle, state: &AppState) {
     {
         tok.cancel();
     }
+    if let Ok(mut gate) = state.main_event_gate.lock() {
+        gate.set_suspended(true);
+        gate.set_ready(false);
+    }
     state.main_suspended.store(true, Ordering::Release);
-    state.main_ready.store(false, Ordering::Release);
     state.main_minimized.store(false, Ordering::Release);
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.destroy();
@@ -397,24 +553,47 @@ pub fn run() {
         )
         .try_init();
 
-    let start_background = std::env::args().any(|a| a == "--background");
+    let startup_torrent_inputs = parse_startup_torrent_inputs(std::env::args());
+    let start_background =
+        std::env::args().any(|a| a == "--background") && startup_torrent_inputs.is_empty();
 
     // Enforce single authoritative engine instance per Windows user session.
     #[cfg(windows)]
     let instance_guard = match SingleInstanceGuard::acquire(&default_mutex_name()) {
         Ok(guard) => Some(guard),
         Err(IpcError::AlreadyRunning) => {
-            if !start_background {
+            if !startup_torrent_inputs.is_empty() {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
                 if let Ok(rt) = rt {
                     let client = PipeClient::new(default_pipe_name());
-                    let _ = rt.block_on(client.call(
+                    if let Err(err) = rt.block_on(client.call_with_timeout(
+                        ClientKind::UiMain,
+                        "system.open_torrent_inputs",
+                        serde_json::json!({
+                            "inputs": startup_torrent_inputs,
+                            "source": "cli_open",
+                        }),
+                        std::time::Duration::from_secs(5),
+                    )) {
+                        warn!("failed to forward startup torrent inputs to running instance: {err}");
+                    }
+                }
+            } else if !start_background {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                if let Ok(rt) = rt {
+                    let client = PipeClient::new(default_pipe_name());
+                    if let Err(err) = rt.block_on(client.call_with_timeout(
                         ClientKind::UiMain,
                         "system.focus_ui",
                         serde_json::json!({ "window": "main" }),
-                    ));
+                        std::time::Duration::from_secs(5),
+                    )) {
+                        warn!("failed to focus running instance over IPC: {err}");
+                    }
                 }
             }
             return;
@@ -490,12 +669,30 @@ pub fn run() {
     let guard_slot = Arc::new(Mutex::new(instance_guard));
 
     let shutdown_for_setup = shutdown.clone();
+    let startup_torrents_for_setup = startup_torrent_inputs.clone();
     builder = builder
         .setup(move |app| {
             let mut cfg = cfg.clone();
             if let Ok(res_dir) = app.path().resource_dir() {
                 cfg.resource_dir = Some(res_dir);
             }
+            // Bind the Named Pipe server BEFORE synchronous SQLite/engine initialization so any
+            // fast-fail probe or secondary cold-start sees the listening pipe handle immediately
+            // rather than `ERROR_FILE_NOT_FOUND`.
+            #[cfg(windows)]
+            let prebound_pipe = {
+                let pipe_name = default_pipe_name();
+                let rt_handle = tauri::async_runtime::handle();
+                let _tokio_guard = rt_handle.inner().enter();
+                match zing_ipc::PipeServer::bind(&pipe_name) {
+                    Ok(srv) => Some((pipe_name, srv)),
+                    Err(e) => {
+                        warn!("failed to pre-bind Named Pipe RPC server on {pipe_name}: {e}");
+                        None
+                    }
+                }
+            };
+
             let engine_res = {
                 // Enter Tauri's Tokio runtime strictly while constructing `DownloadEngine` (which
                 // spawns telemetry & scheduler tasks), then drop the guard before `block_on` below.
@@ -518,6 +715,30 @@ pub fn run() {
             let engine = Arc::new(engine_res.map_err(|e| -> Box<dyn std::error::Error> {
                 Box::new(std::io::Error::other(e.to_string()))
             })?);
+
+            // Subscribe before spawning the Named Pipe server so any early `FocusUi` or
+            // `TorrentPromptRequested` event arriving during UI setup is buffered and never missed.
+            let mut early_ev_rx = engine.subscribe_events();
+
+            // Start serving the pre-bound Named Pipe JSON-RPC server immediately after engine
+            // creation — BEFORE tray init, `show_or_create_main_window`, or `show_or_create_basket`.
+            #[cfg(windows)]
+            if let Some((pipe_name, server)) = prebound_pipe {
+                let pipe_engine = engine.clone();
+                let pipe_shutdown = shutdown_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    info!("serving Zing Named Pipe RPC server on {pipe_name}");
+                    if let Err(e) = zing_core::ipc_server::serve_bound_named_pipe(
+                        server,
+                        pipe_engine,
+                        pipe_shutdown,
+                    )
+                    .await
+                    {
+                        warn!("Named Pipe RPC server stopped: {e}");
+                    }
+                });
+            }
 
             let initial_settings = tauri::async_runtime::block_on(engine.get_settings_async())
                 .unwrap_or_default();
@@ -542,9 +763,8 @@ pub fn run() {
                 quitting: quitting.clone(),
                 main_suspended: Arc::new(AtomicBool::new(start_background)),
                 main_minimized: Arc::new(AtomicBool::new(false)),
-                main_ready: Arc::new(AtomicBool::new(false)),
                 main_dirty: Arc::new(AtomicBool::new(false)),
-                pending_main_events: Mutex::new(VecDeque::new()),
+                main_event_gate: Mutex::new(MainEventGate::new(start_background)),
                 last_appearance: Mutex::new((initial_theme_str.clone(), initial_backdrop_str.clone())),
                 tray: Mutex::new(None),
                 event_subs: Mutex::new(HashMap::new()),
@@ -578,6 +798,16 @@ pub fn run() {
                 Err(e) => warn!("system tray init failed: {e}"),
             }
 
+            // Queue any startup `.torrent` / `magnet:` inputs before creating `main` so they
+            // flush cleanly via `notify_main_ready`.
+            if !startup_torrents_for_setup.is_empty() {
+                tauri::async_runtime::block_on(enqueue_torrent_inputs_for_ui(
+                    app.handle(),
+                    &app_state,
+                    startup_torrents_for_setup,
+                ));
+            }
+
             // Defer creating the `main` WebView2 window on `--background` launches so autostart
             // consumes 0 WebView2 RAM until the user opens the UI from tray / extension / CLI.
             if !start_background {
@@ -590,36 +820,15 @@ pub fn run() {
             }
             recompute_telemetry_mode(app.handle(), &app_state);
 
-            // Start Windows Named Pipe JSON-RPC server so `zing.exe` / `idmctl.exe` & NMH talk to live GUI
-            #[cfg(windows)]
+            // Forward `ServerEvent::FocusUi` and `ServerEvent::TorrentPromptRequested` to `main`.
             {
-                let pipe_name = default_pipe_name();
-                let pipe_engine = engine.clone();
-                let pipe_shutdown = shutdown_for_setup.clone();
-                tauri::async_runtime::spawn(async move {
-                    info!("binding Zing Named Pipe RPC server on {pipe_name}");
-                    if let Err(e) = zing_core::ipc_server::serve_named_pipe(
-                        pipe_name,
-                        pipe_engine,
-                        pipe_shutdown,
-                    )
-                    .await
-                    {
-                        warn!("Named Pipe RPC server stopped: {e}");
-                    }
-                });
-            }
-
-            // Forward `ServerEvent::FocusUi` to restore `main` or `basket` on duplicate launch / CLI trigger
-            {
-                let mut ev_rx = engine.subscribe_events();
                 let handle = app.handle().clone();
                 let ev_shutdown = shutdown_for_setup.clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
                         tokio::select! {
                             _ = ev_shutdown.cancelled() => break,
-                            res = ev_rx.recv() => {
+                            res = early_ev_rx.recv() => {
                                 match res {
                                     Ok(ServerEvent::FocusUi { window }) => {
                                         if window == "basket" {
@@ -629,6 +838,13 @@ pub fn run() {
                                         } else {
                                             tray::restore_main_window(&handle);
                                         }
+                                    }
+                                    Ok(ServerEvent::TorrentPromptRequested { input, .. }) => {
+                                        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                                            enqueue_torrent_inputs_for_ui(&handle, &st, vec![input])
+                                                .await;
+                                        }
+                                        tray::restore_main_window(&handle);
                                     }
                                     Ok(_) => {}
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -694,11 +910,17 @@ pub fn run() {
                     let is_min = window.is_minimized().unwrap_or(false);
                     let was_min = state.main_minimized.swap(is_min, Ordering::AcqRel);
                     if is_min && !was_min {
+                        if let Ok(mut gate) = state.main_event_gate.lock() {
+                            gate.set_suspended(true);
+                        }
                         state.main_suspended.store(true, Ordering::Release);
                         if let Some(main_win) = app.get_webview_window("main") {
                             dwm::suspend_webview(&main_win);
                         }
                     } else if !is_min && was_min {
+                        if let Ok(mut gate) = state.main_event_gate.lock() {
+                            gate.set_suspended(false);
+                        }
                         state.main_suspended.store(false, Ordering::Release);
                         if let Some(main_win) = app.get_webview_window("main") {
                             dwm::resume_webview(&main_win);
@@ -734,6 +956,10 @@ pub fn run() {
             commands::update_tray_tooltip,
             commands::pick_and_read_batch_file,
             commands::pick_and_write_ef2_file,
+            commands::pick_and_read_torrent_file,
+            commands::get_torrent_association_status,
+            commands::register_torrent_associations,
+            commands::unregister_torrent_associations,
             commands::get_browser_integration_status,
             commands::install_browser_integration,
             commands::uninstall_browser_integration,
@@ -764,5 +990,69 @@ pub fn run() {
             );
             eprintln!("fatal error running Zing desktop application: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn parses_open_flags_and_positional_torrent_inputs() {
+        let parsed = parse_startup_torrent_inputs([
+            "zing-desktop.exe",
+            "--background",
+            "--open",
+            r"C:\Downloads\ubuntu.torrent",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "--open",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "ignore-unrelated-positional",
+        ]);
+        assert_eq!(
+            parsed,
+            vec![
+                r"C:\Downloads\ubuntu.torrent".to_string(),
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn main_event_gate_races_100_concurrent_events_against_notify_ready_without_drops() {
+        let gate = Arc::new(Mutex::new(MainEventGate::new(false)));
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        std::thread::scope(|scope| {
+            for i in 0..100usize {
+                let gate_ref = Arc::clone(&gate);
+                let deliv_ref = Arc::clone(&delivered);
+                scope.spawn(move || {
+                    if i % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    let ev = PendingMainEvent::UiAction(format!("act-{i}"));
+                    let imm = gate_ref.lock().unwrap().decide_or_enqueue(true, ev);
+                    if let Some(PendingMainEvent::UiAction(s)) = imm {
+                        deliv_ref.lock().unwrap().push(s);
+                    }
+                });
+            }
+
+            std::thread::yield_now();
+            let drained = gate.lock().unwrap().set_ready_and_drain(true);
+            let mut deliv = delivered.lock().unwrap();
+            for ev in drained {
+                if let PendingMainEvent::UiAction(s) = ev {
+                    deliv.push(s);
+                }
+            }
+        });
+
+        let g = gate.lock().unwrap();
+        assert!(g.ready);
+        assert!(g.queue.is_empty(), "zero events may remain stranded after notify_main_ready");
+        let got = delivered.lock().unwrap();
+        assert_eq!(got.len(), 100, "expected all 100 events delivered");
     }
 }

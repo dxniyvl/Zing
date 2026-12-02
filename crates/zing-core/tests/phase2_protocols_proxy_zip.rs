@@ -1218,3 +1218,49 @@ async fn remote_zip_and_zip64_preview_fetches_under_5_percent_and_selectively_ex
 
     engine.shutdown_graceful().await;
 }
+
+#[tokio::test]
+async fn p0_4_torrent_rejects_non_socks5_proxy_instead_of_bypassing_direct() {
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    for (kind, label) in [
+        (ProxyKind::Http, "http"),
+        (ProxyKind::Https, "https"),
+        (ProxyKind::Socks4, "socks4"),
+    ] {
+        let proxy = ProxyConfig {
+            kind,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            no_proxy: vec![],
+            fallback_proxies: vec![],
+            fallback_to_direct: false,
+        };
+        let err = zing_core::torrent::runtime::resolve_torrent_socks5_proxy_url(Some(&proxy))
+            .expect_err(&format!("{label} proxy must fail closed for BitTorrent"));
+        assert!(
+            matches!(err, zing_core::CoreError::Proxy(_)),
+            "expected Proxy error for {label}, got {err:?}"
+        );
+
+        let err_preview = engine
+            .preview_torrent_async(
+                Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()),
+                None,
+                HashMap::new(),
+                Vec::new(),
+                Some(proxy),
+            )
+            .await
+            .expect_err("magnet preview under non-SOCKS5 proxy must fail closed");
+        assert!(
+            matches!(err_preview, zing_core::CoreError::Proxy(_)),
+            "expected Proxy error on magnet preview for {label}, got {err_preview:?}"
+        );
+    }
+
+    engine.shutdown_graceful().await;
+}

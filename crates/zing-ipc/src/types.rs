@@ -58,6 +58,7 @@ pub enum SourceKind {
     Dash,
     Batch,
     YtDlp,
+    Torrent,
 }
 
 /// Supported proxy transport protocols.
@@ -246,6 +247,46 @@ pub struct QueueConfig {
 
 fn default_grace_secs() -> u32 {
     30
+}
+
+/// Lifecycle state of a scheduled future download link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledDownloadStatus {
+    #[default]
+    Pending,
+    Triggered,
+    Failed,
+}
+
+/// A download link scheduled for a specific future local date & time inside a queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledDownload {
+    pub id: String,
+    pub queue_id: String,
+    pub url: String,
+    pub scheduled_at_ms: i64,
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub status: ScheduledDownloadStatus,
+    #[serde(default)]
+    pub download_id: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub triggered_at_ms: Option<i64>,
+}
+
+/// Parameters for `scheduler.schedule_download`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateScheduledDownloadParams {
+    pub queue_id: String,
+    pub url: String,
+    pub scheduled_at_ms: i64,
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
 }
 
 /// Preview entry emitted by the Batch URL Pattern Expander.
@@ -541,6 +582,233 @@ fn default_media_container() -> String {
     "mp4".to_string()
 }
 
+/// BitTorrent post-completion seeding behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedingMode {
+    StopAt100,
+    #[default]
+    SeedUntilRatio,
+    SeedUntilTime,
+    Unlimited,
+}
+
+fn default_ratio_limit_percent() -> u32 {
+    100
+}
+
+fn default_time_limit_secs() -> u64 {
+    3600
+}
+
+fn default_max_peers_per_torrent() -> u32 {
+    50
+}
+
+/// Per-torrent or global default seeding stop policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeedingPolicy {
+    #[serde(default)]
+    pub mode: SeedingMode,
+    /// Target share ratio in percent (`100` = `1.00x`, `150` = `1.50x`).
+    #[serde(default = "default_ratio_limit_percent")]
+    pub ratio_limit_percent: u32,
+    #[serde(default = "default_time_limit_secs")]
+    pub time_limit_secs: u64,
+}
+
+impl Default for SeedingPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SeedingMode::SeedUntilRatio,
+            ratio_limit_percent: default_ratio_limit_percent(),
+            time_limit_secs: default_time_limit_secs(),
+        }
+    }
+}
+
+/// Global BitTorrent engine settings persisted inside `AppSettings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentSettings {
+    #[serde(default)]
+    pub default_seeding_policy: SeedingPolicy,
+    #[serde(default)]
+    pub global_upload_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub enable_dht: bool,
+    #[serde(default = "default_true")]
+    pub enable_pex: bool,
+    #[serde(default = "default_true")]
+    pub enable_upnp: bool,
+    #[serde(default = "default_max_peers_per_torrent")]
+    pub max_peers_per_torrent: u32,
+    #[serde(default = "default_true")]
+    pub clipboard_capture_magnets: bool,
+    #[serde(default)]
+    pub sequential_default: bool,
+}
+
+impl Default for TorrentSettings {
+    fn default() -> Self {
+        Self {
+            default_seeding_policy: SeedingPolicy::default(),
+            global_upload_limit_bps: None,
+            listen_port: None,
+            enable_dht: true,
+            enable_pex: true,
+            enable_upnp: true,
+            max_peers_per_torrent: default_max_peers_per_torrent(),
+            clipboard_capture_magnets: true,
+            sequential_default: false,
+        }
+    }
+}
+
+/// Single file entry within a BitTorrent torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFileInfo {
+    pub index: u32,
+    pub path: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default = "default_true")]
+    pub selected: bool,
+    #[serde(default)]
+    pub priority: u8,
+}
+
+/// Pre-download torrent metadata preview returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentPreview {
+    pub info_hash: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub selected_bytes: u64,
+    pub piece_length: u64,
+    pub piece_count: u32,
+    pub private_torrent: bool,
+    pub trackers: Vec<String>,
+    pub files: Vec<TorrentFileInfo>,
+    #[serde(default)]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub duplicate_of_id: Option<Uuid>,
+    pub preview_token: String,
+}
+
+/// Optional BitTorrent file selection and seeding options attached to `AddDownloadParams`.
+/// Custom `Debug` prints `torrent_base64` byte length instead of raw base64.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TorrentSelection {
+    #[serde(default)]
+    pub info_hash: Option<String>,
+    #[serde(default)]
+    pub selected_file_indices: Option<Vec<u32>>,
+    #[serde(default)]
+    pub torrent_base64: Option<String>,
+    #[serde(default)]
+    pub seeding_policy: Option<SeedingPolicy>,
+    #[serde(default)]
+    pub sequential: bool,
+    #[serde(default)]
+    pub preview_token: Option<String>,
+}
+
+impl std::fmt::Debug for TorrentSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TorrentSelection")
+            .field("info_hash", &self.info_hash)
+            .field("selected_file_indices", &self.selected_file_indices)
+            .field(
+                "torrent_base64_bytes",
+                &self.torrent_base64.as_ref().map(|s| s.len()),
+            )
+            .field("seeding_policy", &self.seeding_policy)
+            .field("sequential", &self.sequential)
+            .field("preview_token", &self.preview_token)
+            .finish()
+    }
+}
+
+/// BitTorrent summary metadata attached to `DownloadSummary` when `source_kind == Torrent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentSummaryMeta {
+    pub info_hash: String,
+    pub seeding: bool,
+    pub uploaded_bytes: u64,
+    pub upload_bps: u64,
+    pub ratio_percent: u32,
+    pub peers: u32,
+    pub seeds: u32,
+    pub piece_count: u32,
+    pub pieces_completed: u32,
+    pub seeding_policy: SeedingPolicy,
+    pub private_torrent: bool,
+}
+
+/// Live peer telemetry entry shown in the torrent inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentPeerInfo {
+    pub addr: String,
+    #[serde(default)]
+    pub client: Option<String>,
+    pub dl_bps: u64,
+    pub up_bps: u64,
+    pub progress_percent: u8,
+    pub flags: String,
+}
+
+/// Tracker announce status entry shown in the torrent inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentTrackerInfo {
+    pub url: String,
+    pub status: String,
+    #[serde(default)]
+    pub peers: Option<u32>,
+    #[serde(default)]
+    pub seeds: Option<u32>,
+    #[serde(default)]
+    pub next_announce_secs: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Detailed BitTorrent state returned inside `DownloadInspectorDetail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentInspectorDetail {
+    pub info_hash: String,
+    #[serde(default)]
+    pub magnet_uri: Option<String>,
+    pub piece_count: u32,
+    pub piece_length: u64,
+    pub piece_states: Vec<u8>,
+    pub files: Vec<TorrentFileInfo>,
+    pub peers: Vec<TorrentPeerInfo>,
+    pub trackers: Vec<TorrentTrackerInfo>,
+    pub dht_enabled: bool,
+    pub pex_enabled: bool,
+    pub uploaded_bytes: u64,
+    pub upload_bps: u64,
+    pub seeding: bool,
+    pub seeding_policy: SeedingPolicy,
+    pub sequential: bool,
+    pub logs: Vec<String>,
+}
+
+/// OS `.torrent` file and `magnet:` URI handler registration status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentAssociationStatus {
+    pub is_portable: bool,
+    pub torrent_registered: bool,
+    pub magnet_registered: bool,
+    #[serde(default)]
+    pub registered_command: Option<String>,
+    pub current_exe: String,
+}
+
 /// Request payload for `download.add`.
 /// Custom `Debug` redacts URL userinfo, sensitive headers, cookies, and proxy credentials.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +849,9 @@ pub struct AddDownloadParams {
     /// Optional HLS/DASH stream variant selection (`docs/PROTOCOL.md` §4.3).
     #[serde(default)]
     pub media_selection: Option<MediaSelection>,
+    /// Optional BitTorrent file selection and seeding options.
+    #[serde(default)]
+    pub torrent_selection: Option<TorrentSelection>,
 }
 
 impl std::fmt::Debug for AddDownloadParams {
@@ -606,6 +877,7 @@ impl std::fmt::Debug for AddDownloadParams {
             .field("conflict_policy", &self.conflict_policy)
             .field("ephemeral_session", &self.ephemeral_session)
             .field("media_selection", &self.media_selection)
+            .field("torrent_selection", &self.torrent_selection)
             .finish()
     }
 }
@@ -635,6 +907,7 @@ impl AddDownloadParams {
             conflict_policy: ConflictPolicy::AutoRename,
             ephemeral_session: false,
             media_selection: None,
+            torrent_selection: None,
         }
     }
 }
@@ -666,6 +939,10 @@ pub struct DownloadSummary {
     pub link_refresh_armed: bool,
     pub created_at_ms: i64,
     pub completed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub ephemeral_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentSummaryMeta>,
 }
 
 /// Byte-range segment descriptor for inspector display and persistence.
@@ -704,6 +981,8 @@ pub struct DownloadInspectorDetail {
     pub request_headers: HashMap<String, String>,
     pub retry_log: Vec<String>,
     pub mux_log: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentInspectorDetail>,
 }
 
 /// Persisted application settings returned and updated via `settings.get` / `settings.update`.
@@ -719,6 +998,8 @@ pub struct AppSettings {
     pub backdrop_mode: String,
     #[serde(default = "default_reduced_motion")]
     pub reduced_motion: String,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u32,
     #[serde(default)]
     pub default_save_dir: String,
     #[serde(default = "default_connections_setting")]
@@ -755,6 +1036,8 @@ pub struct AppSettings {
     pub quickjs_path: Option<String>,
     #[serde(default = "default_true")]
     pub ytdlp_enabled: bool,
+    #[serde(default)]
+    pub torrent: TorrentSettings,
 }
 
 fn default_theme() -> String {
@@ -775,6 +1058,10 @@ fn default_backdrop_mode() -> String {
 
 fn default_reduced_motion() -> String {
     "system".to_string()
+}
+
+fn default_ui_scale_percent() -> u32 {
+    100
 }
 
 fn default_connections_setting() -> u32 {
@@ -803,6 +1090,7 @@ impl Default for AppSettings {
             locale: default_locale(),
             backdrop_mode: default_backdrop_mode(),
             reduced_motion: default_reduced_motion(),
+            ui_scale_percent: default_ui_scale_percent(),
             default_save_dir: String::new(),
             default_connections: default_connections_setting(),
             global_speed_limit_bps: None,
@@ -821,6 +1109,7 @@ impl Default for AppSettings {
             ytdlp_path: None,
             quickjs_path: None,
             ytdlp_enabled: true,
+            torrent: TorrentSettings::default(),
         }
     }
 }
@@ -936,6 +1225,12 @@ pub struct BrowserRegistrationStatus {
     pub installed: bool,
     pub manifest_exists: bool,
     pub host_binary_exists: bool,
+    #[serde(default)]
+    pub path_matches_current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_host_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
 }
 
 /// Aggregate status of Windows Native Messaging Host integration.

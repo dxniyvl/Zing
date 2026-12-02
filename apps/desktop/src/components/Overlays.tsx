@@ -38,6 +38,45 @@ export function getMissingTools(status: MediaToolsStatus | null): MediaToolKind[
   return missing;
 }
 
+export const ActionErrorToast: React.FC<{
+  message: string;
+  reducedMotion: string;
+  onDismiss: () => void;
+}> = ({ message, reducedMotion, onDismiss }) => {
+  const { silk, exit, reduced } = useZingMotion(reducedMotion);
+
+  return (
+    <motion.div
+      role="alert"
+      initial={reduced ? { opacity: 0 } : { opacity: 0, y: 16, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.96, transition: exit }}
+      transition={silk}
+      className="zing-popover fixed bottom-4 left-4 z-50 w-[360px] rounded-2xl border-[var(--state-error)]/40 p-3.5 text-xs"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-start gap-2.5">
+          <AlertTriangle
+            className="mt-0.5 h-4 w-4 shrink-0 text-[var(--state-error)]"
+            strokeWidth={1.8}
+          />
+          <div className="min-w-0 break-words text-[12px] text-[var(--text-primary)]">
+            {message}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss error"
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </motion.div>
+  );
+};
+
 export const DownloadCompleteToast: React.FC<{
   item: DownloadSummary;
   reducedMotion: string;

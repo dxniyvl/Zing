@@ -13,8 +13,8 @@ F:\Zing\
 ├── package.json                    # Root scripts
 ├── crates/
 │   ├── zing-ipc/                   # Wire protocol types, framing codec, Named Pipe transport + DACL
-│   ├── zing-core/                  # Core engine: HTTP/HLS/DASH, dynamic splitter, SQLite WAL, scheduler, FFmpeg
-│   ├── zing-cli/                   # `zing.exe` CLI (Named Pipe RPC client + headless daemon fallback)
+│   ├── zing-core/                  # Core engine: HTTP/FTP/HLS/DASH/BitTorrent (librqbit), dynamic splitter, SQLite WAL, scheduler, FFmpeg
+│   ├── zing-cli/                   # `zing.exe` / `idmctl.exe` CLI (Named Pipe RPC client + headless daemon fallback)
 │   └── zing-nmh/                   # `zing-nmh.exe` Native Messaging Host (<5ms cold start stdio <-> pipe bridge)
 ├── apps/
 │   ├── desktop/                    # `@zing/desktop` React 19 + TypeScript + Tailwind v4 + Motion UI
@@ -105,6 +105,12 @@ Legacy IDM writes each connection to a separate temporary file and concatenates 
 2. `zing-core` fetches and parses master/media playlists (native M3U8/MPD parser + `ffprobe` metadata enrichment), enumerating video representations, isolated audio renditions, subtitles, AES-128 segment encryption keys, and Widevine/PlayReady DRM markers (DRM streams are explicitly flagged `drm_protected = true` and rejected cleanly in the UI).
 3. Selected video + audio segment queues download concurrently into a scratch directory (`<target>/.zing_<uuid>/seg_00001.ts`), decrypting AES-128-CBC segments in memory when `#EXT-X-KEY:METHOD=AES-128` is present.
 4. State transitions to `Merging`, invoking `ffmpeg -hide_banner -nostdin -y -progress pipe:1 ... -c copy <filename>.zingpart` to losslessly remux streams into `.mp4` or `.mkv` while streaming live mux progress (`out_time_us`) to the UI.
+
+### 3.3 BitTorrent Engine (`librqbit` v9.1, Static `rust-tls`)
+- **Zero Idle Overhead**: `TorrentRuntime` lazily boots the `librqbit::Session` on the first `torrent.*` / torrent download call—HTTP/FTP/video workflows never spawn DHT sockets, UPnP discovery, or fastresume scans.
+- **Unified Crypto & License Hygiene**: Statically compiles `librqbit` v9.1 (Apache-2.0, documented in root `NOTICE.txt`) with `default-features = false, features = ["rust-tls"]` so all HTTP/FTPS/BitTorrent TLS shares `rustls` (`ring` `CryptoProvider`) with zero OpenSSL/GPL runtime dependencies and zero embedded `librqbit` HTTP/WebUI/Prometheus listeners.
+- **Path & Portable Isolation**: Enforces single-torrent path confinement (rejecting `..`, rooted paths, and Windows device names `CON`/`NUL`/etc.) and stores session metadata/fastresume inside `<data_dir>/torrent/` (`.\data\torrent\` in Portable Mode).
+- **Seeding Policies & Incognito**: Supports configurable `SeedingPolicy` (`stop_at100`, `seed_until_ratio` default `1.00x`, `seed_until_time`, `unlimited`) orthogonal to queue concurrency slots, plus `ephemeral_session: true` mode redacting infohash/magnet/file metadata in `state.db` (`downloads.url = "ephemeral://redacted"`, `torrents.info_hash = "ephemeral"`).
 
 ---
 

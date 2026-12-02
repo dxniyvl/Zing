@@ -1,5 +1,5 @@
 import { isExtractorWatchUrl } from "../shared/media-sniffer";
-import { deduplicatePageLinks } from "../shared/rules";
+import { deduplicatePageLinks, isHostBypassed, isMagnetUri } from "../shared/rules";
 import type { BypassModifier, ExtensionConfig, ExtensionMessage } from "../shared/types";
 import { ZingMediaPill } from "./media-pill";
 import {
@@ -13,22 +13,28 @@ const CONFIG_STORAGE_KEY = "zing.ext.config";
 const mediaPill = new ZingMediaPill();
 
 let configuredBypassModifier: BypassModifier = "alt";
+let extEnabled = true;
+let captureMagnets = true;
+let bypassDomains: string[] = [];
 let lastHeld = false;
 let lastMod: BypassModifier = "alt";
 
-void getLocalStorageKey(CONFIG_STORAGE_KEY).then((raw) => {
+function applyContentConfig(raw: unknown) {
   const cfg = raw as Partial<ExtensionConfig> | undefined;
-  if (cfg?.bypassModifier) configuredBypassModifier = cfg.bypassModifier;
-});
-onLocalStorageChanged(CONFIG_STORAGE_KEY, (raw) => {
-  const cfg = raw as Partial<ExtensionConfig> | undefined;
-  if (cfg?.bypassModifier) {
+  if (!cfg || typeof cfg !== "object") return;
+  if (typeof cfg.enabled === "boolean") extEnabled = cfg.enabled;
+  if (typeof cfg.captureMagnets === "boolean") captureMagnets = cfg.captureMagnets;
+  if (Array.isArray(cfg.bypassDomains)) bypassDomains = cfg.bypassDomains;
+  if (cfg.bypassModifier) {
     configuredBypassModifier = cfg.bypassModifier;
     if (configuredBypassModifier === "none" && lastHeld) {
       reportModifier(false, lastMod);
     }
   }
-});
+}
+
+void getLocalStorageKey(CONFIG_STORAGE_KEY).then(applyContentConfig);
+onLocalStorageChanged(CONFIG_STORAGE_KEY, applyContentConfig);
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -52,7 +58,7 @@ function reportModifier(held: boolean, modifier: BypassModifier) {
   } satisfies ExtensionMessage);
 }
 
-function isConfiguredModifierHeld(e: KeyboardEvent): boolean {
+function isConfiguredModifierHeld(e: KeyboardEvent | MouseEvent): boolean {
   switch (configuredBypassModifier) {
     case "ctrl_alt":
       return e.ctrlKey && e.altKey;
@@ -65,6 +71,39 @@ function isConfiguredModifierHeld(e: KeyboardEvent): boolean {
       return false;
   }
 }
+
+document.addEventListener(
+  "click",
+  (e) => {
+    if (!e.isTrusted) return;
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey) return;
+    if (isConfiguredModifierHeld(e) || e.shiftKey) return;
+    if (!extEnabled || !captureMagnets) return;
+    if (isHostBypassed(window.location.hostname, bypassDomains)) return;
+
+    const targetEl = e.target instanceof Element ? e.target : null;
+    const anchor = targetEl?.closest("a[href]") as HTMLAnchorElement | null;
+    if (!anchor || !anchor.href || !isMagnetUri(anchor.href)) return;
+
+    const magnetHref = anchor.href;
+    e.preventDefault();
+    void sendRuntimeMessage({
+      type: "capture_magnet",
+      url: magnetHref,
+      pageUrl: window.location.href,
+    } satisfies ExtensionMessage)
+      .then((raw) => {
+        const res = raw as { ok?: boolean; fallback?: boolean } | undefined;
+        if (!res || res.ok !== true || res.fallback) {
+          window.location.assign(magnetHref);
+        }
+      })
+      .catch(() => {
+        window.location.assign(magnetHref);
+      });
+  },
+  { capture: true }
+);
 
 window.addEventListener(
   "keydown",

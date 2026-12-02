@@ -4,7 +4,7 @@ pub mod telemetry;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,12 +17,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zing_ipc::{
     AddDownloadParams, AntivirusConfig, AppSettings, CategoryKind, CategoryRule, ConflictPolicy,
-    CookieSpec, DownloadInspectorDetail, DownloadState, DownloadSummary, ExtInterceptAction,
-    ExtInterceptParams, ExtInterceptResult, FtpMode, GrabberAsset, GrabberProject,
-    GrabberRunReport, GrabberRunState, LinkRefreshWatcherInfo, PostQueueAction, ProbeResult,
-    ProgressTick, ProxyConfig, QueueConfig, SegmentSpan, ServerEvent, SourceKind, StartMode,
-    SyncCheckOutcome, SyncFrequency, SyncTrackedUrl, TelemetryMode, ZipArchivePreview,
-    ZipEntryInfo, is_sensitive_header_name, redact_url_userinfo,
+    CookieSpec, CreateScheduledDownloadParams, DownloadInspectorDetail, DownloadState,
+    DownloadSummary, ExtInterceptAction, ExtInterceptParams, ExtInterceptResult, FtpMode,
+    GrabberAsset, GrabberProject, GrabberRunReport, GrabberRunState, LinkRefreshWatcherInfo,
+    PostQueueAction, ProbeResult, ProgressTick, ProxyConfig, QueueConfig, ScheduledDownload,
+    ScheduledDownloadStatus, SeedingPolicy, SegmentSpan, ServerEvent, SourceKind, StartMode,
+    SyncCheckOutcome, SyncFrequency, SyncTrackedUrl, TelemetryMode, TorrentFileInfo,
+    TorrentInspectorDetail, TorrentPeerInfo, TorrentPreview, TorrentSelection, TorrentSettings,
+    TorrentTrackerInfo, ZipArchivePreview, ZipEntryInfo, is_sensitive_header_name,
+    redact_url_userinfo,
 };
 #[cfg(windows)]
 use zing_ipc::SingleInstanceGuard;
@@ -48,7 +51,9 @@ use crate::scheduler::{
     PowerActionExecutor, ScheduleDecision, WindowsPowerExecutor, active_window_key,
     disarm_one_shot, evaluate_schedule_window,
 };
-use crate::storage::db::{PersistedDownload, StateDb};
+use crate::storage::db::{
+    PersistedDownload, StateDb, redact_error_for_ephemeral, scrub_urls_for_ephemeral,
+};
 use crate::storage::file::{free_disk_space_bytes, part_path_for};
 use crate::storage::vault::{CredentialEntry, CredentialScope, CredentialVault};
 use crate::zip_preview::{extract_zip_entry, extract_zip_entry_to_root, zip_preview};
@@ -116,12 +121,63 @@ pub struct ListDownloadsQuery {
     pub limit: Option<usize>,
 }
 
+/// Redacts URL, source page, filename, save directory, error details, and torrent infohash
+/// from a `DownloadSummary` before broadcasting on the global IPC `EventBus` when `ephemeral_session == true`.
+pub(crate) fn redact_summary_for_event(summary: &DownloadSummary) -> DownloadSummary {
+    if !summary.ephemeral_session {
+        return summary.clone();
+    }
+    let mut safe = summary.clone();
+    safe.url = "ephemeral://redacted".to_string();
+    safe.source_page_url = None;
+    let orig_filename = summary.filename.as_str();
+    let orig_save_dir = summary.save_dir.as_str();
+    if !safe.filename.is_empty() {
+        safe.filename = "ephemeral".to_string();
+    }
+    safe.save_dir.clear();
+    safe.error = safe.error.as_ref().map(|err| {
+        let mut scrubbed = redact_error_for_ephemeral(err);
+        if !orig_filename.is_empty() {
+            scrubbed.message = scrubbed.message.replace(orig_filename, "ephemeral");
+        }
+        if !orig_save_dir.is_empty() {
+            scrubbed.message = scrubbed.message.replace(orig_save_dir, "ephemeral");
+        }
+        scrubbed
+    });
+    if let Some(ref mut tm) = safe.torrent {
+        tm.info_hash = "ephemeral".to_string();
+    }
+    safe
+}
+
+pub(crate) fn emit_item_added(events_tx: &broadcast::Sender<ServerEvent>, summary: &DownloadSummary) {
+    let _ = events_tx.send(ServerEvent::ItemAdded {
+        item: redact_summary_for_event(summary),
+    });
+}
+
+pub(crate) fn emit_state_changed(
+    events_tx: &broadcast::Sender<ServerEvent>,
+    id: Uuid,
+    prev_state: DownloadState,
+    summary: &DownloadSummary,
+) {
+    let _ = events_tx.send(ServerEvent::StateChanged {
+        id,
+        prev_state,
+        item: redact_summary_for_event(summary),
+    });
+}
+
 #[derive(Clone)]
 struct EphemeralSecrets {
     url: String,
     headers: HashMap<String, String>,
     cookies: Vec<CookieSpec>,
     media_selection: Option<zing_ipc::MediaSelection>,
+    torrent_selection: Option<TorrentSelection>,
 }
 
 impl std::fmt::Debug for EphemeralSecrets {
@@ -131,6 +187,7 @@ impl std::fmt::Debug for EphemeralSecrets {
             .field("headers", &zing_ipc::RedactedHeaders(&self.headers))
             .field("cookie_count", &self.cookies.len())
             .field("has_media_selection", &self.media_selection.is_some())
+            .field("has_torrent_selection", &self.torrent_selection.is_some())
             .finish()
     }
 }
@@ -168,6 +225,7 @@ struct QueueRunStats {
 
 struct RunningTask {
     queue_id: String,
+    source_kind: SourceKind,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     item_limiter: Arc<TokenBucket>,
@@ -184,6 +242,7 @@ struct RuntimeSettings {
     ytdlp_path: Option<String>,
     quickjs_path: Option<String>,
     ytdlp_enabled: bool,
+    torrent: TorrentSettings,
 }
 
 struct EngineInner {
@@ -228,6 +287,11 @@ struct EngineInner {
     bg_grabber_sem: Arc<tokio::sync::Semaphore>,
     /// Pending validator commits (`download_id -> PendingSyncCommit`) committed only once the sync download completes.
     pending_sync_commits: Arc<Mutex<HashMap<Uuid, PendingSyncCommit>>>,
+    torrent_runtime: tokio::sync::Mutex<Option<Arc<crate::torrent::runtime::TorrentRuntime>>>,
+    torrent_runtime_active: AtomicBool,
+    torrent_preview_gen: AtomicU64,
+    torrent_preview_cache: Arc<crate::torrent::preview::PreviewCache>,
+    pending_torrent_selections: Mutex<HashMap<Uuid, TorrentSelection>>,
     idle_trim_seq: AtomicU64,
     shutdown: CancellationToken,
 }
@@ -273,6 +337,7 @@ impl DownloadEngine {
             ));
         }
 
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         crate::media::ytdlp::cleanup_stale_temp_cookie_files();
         let extra_ca_refs: Vec<&[u8]> = cfg.extra_ca_der.iter().map(Vec::as_slice).collect();
         let client = if extra_ca_refs.is_empty() {
@@ -319,23 +384,32 @@ impl DownloadEngine {
                 .unwrap_or_else(|| cfg.antivirus.clone())
         };
         let runtime_settings = match persisted_settings.as_ref() {
-            Some(saved) => RuntimeSettings {
-                default_save_dir: if saved.default_save_dir.is_empty() {
-                    cfg.default_save_dir.clone()
-                } else {
-                    PathBuf::from(&saved.default_save_dir)
-                },
-                default_connections: saved.default_connections.clamp(1, 32),
-                auto_route_categories: saved.auto_route_categories,
-                default_proxy: cfg
-                    .default_proxy
-                    .clone()
-                    .or_else(|| saved.default_proxy.clone()),
-                ffmpeg_path: saved.ffmpeg_path.clone(),
-                ytdlp_path: saved.ytdlp_path.clone(),
-                quickjs_path: saved.quickjs_path.clone(),
-                ytdlp_enabled: saved.ytdlp_enabled,
-            },
+            Some(saved) => {
+                let mut torrent = saved.torrent.clone();
+                torrent.max_peers_per_torrent = torrent.max_peers_per_torrent.clamp(5, 200);
+                torrent.default_seeding_policy.ratio_limit_percent = torrent
+                    .default_seeding_policy
+                    .ratio_limit_percent
+                    .min(10_000);
+                RuntimeSettings {
+                    default_save_dir: if saved.default_save_dir.is_empty() {
+                        cfg.default_save_dir.clone()
+                    } else {
+                        PathBuf::from(&saved.default_save_dir)
+                    },
+                    default_connections: saved.default_connections.clamp(1, 32),
+                    auto_route_categories: saved.auto_route_categories,
+                    default_proxy: cfg
+                        .default_proxy
+                        .clone()
+                        .or_else(|| saved.default_proxy.clone()),
+                    ffmpeg_path: saved.ffmpeg_path.clone(),
+                    ytdlp_path: saved.ytdlp_path.clone(),
+                    quickjs_path: saved.quickjs_path.clone(),
+                    ytdlp_enabled: saved.ytdlp_enabled,
+                    torrent,
+                }
+            }
             None => RuntimeSettings {
                 default_save_dir: cfg.default_save_dir.clone(),
                 default_connections: cfg.default_connections.clamp(1, 32),
@@ -345,6 +419,7 @@ impl DownloadEngine {
                 ytdlp_path: None,
                 quickjs_path: None,
                 ytdlp_enabled: true,
+                torrent: TorrentSettings::default(),
             },
         };
         let managed_tools_dir = cfg
@@ -402,6 +477,11 @@ impl DownloadEngine {
             bg_sync_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             bg_grabber_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             pending_sync_commits: Arc::new(Mutex::new(HashMap::new())),
+            torrent_runtime: tokio::sync::Mutex::new(None),
+            torrent_runtime_active: AtomicBool::new(false),
+            torrent_preview_gen: AtomicU64::new(0),
+            torrent_preview_cache: Arc::new(crate::torrent::preview::PreviewCache::new()),
+            pending_torrent_selections: Mutex::new(HashMap::new()),
             idle_trim_seq: AtomicU64::new(0),
             shutdown,
         });
@@ -623,7 +703,7 @@ impl DownloadEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn probe_media_manifest_with_privacy_async(
+    pub async fn probe_media_manifest_with_privacy_async(
         &self,
         manifest_url: &str,
         stream_hint: Option<zing_ipc::MediaStreamKind>,
@@ -700,6 +780,19 @@ impl DownloadEngine {
         cookies: &[CookieSpec],
         proxy: Option<&ProxyConfig>,
     ) -> Result<zing_ipc::MediaPlaylistSummary, CoreError> {
+        self.probe_media_playlist_with_privacy_async(playlist_url, headers, cookies, proxy, false)
+            .await
+    }
+
+    /// Probes a playlist/channel URL while respecting Incognito `ephemeral_session` caching/disk privacy.
+    pub async fn probe_media_playlist_with_privacy_async(
+        &self,
+        playlist_url: &str,
+        headers: &HashMap<String, String>,
+        cookies: &[CookieSpec],
+        proxy: Option<&ProxyConfig>,
+        ephemeral_session: bool,
+    ) -> Result<zing_ipc::MediaPlaylistSummary, CoreError> {
         if !self.inner.ytdlp_enabled() {
             return Err(CoreError::Media(
                 "yt-dlp extractor is disabled in Settings -> General.".to_string(),
@@ -726,7 +819,7 @@ impl DownloadEngine {
             headers,
             cookies,
             &cookie_dir,
-            false,
+            ephemeral_session,
             quickjs_cfg.as_deref(),
             Some(managed_dir),
             self.inner.tools_manager.resource_dir(),
@@ -826,9 +919,7 @@ impl DownloadEngine {
         }
 
         let summary = rec.summary.clone();
-        let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
-            item: summary.clone(),
-        });
+        emit_item_added(&self.inner.events_tx, &summary);
 
         if start_mode == StartMode::Now {
             self.inner.spawn_supervisor(rec, false, None)?;
@@ -845,41 +936,7 @@ impl DownloadEngine {
         &self,
         params: AddDownloadParams,
     ) -> Result<DownloadSummary, CoreError> {
-        let categories = self
-            .inner
-            .db
-            .list_categories_async()
-            .await
-            .unwrap_or_default();
-        let start_mode = params.start_mode;
-        let (rec, vault_entry, ephemeral) = self.inner.prepare_download_record(params, &categories);
-
-        if let Some(entry) = vault_entry {
-            let vault = self.inner.db.vault()?;
-            vault.save_async(entry).await?;
-        }
-
-        self.inner.db.upsert_download_async(rec.clone()).await?;
-
-        if let Some(secrets) = ephemeral
-            && let Ok(mut guard) = self.inner.ephemeral_secrets.lock()
-        {
-            guard.insert(rec.summary.id, secrets);
-        }
-
-        let summary = rec.summary.clone();
-        let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
-            item: summary.clone(),
-        });
-
-        if start_mode == StartMode::Now {
-            self.inner.spawn_supervisor_async(rec, false, None).await?;
-        } else if start_mode == StartMode::Queue {
-            self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
-            self.inner.scheduler_wake.notify_one();
-        }
-
-        Ok(summary)
+        self.inner.add_download_async(params).await
     }
 
     /// Adds a batch of downloads atomically inside a single SQLite transaction.
@@ -925,9 +982,7 @@ impl DownloadEngine {
                 guard.insert(rec.summary.id, secrets);
             }
             let summary = rec.summary.clone();
-            let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
-                item: summary.clone(),
-            });
+            emit_item_added(&self.inner.events_tx, &summary);
             if start_mode == StartMode::Now {
                 self.inner.spawn_supervisor(rec, false, None)?;
             } else if start_mode == StartMode::Queue {
@@ -993,9 +1048,7 @@ impl DownloadEngine {
                 guard.insert(rec.summary.id, secrets);
             }
             let summary = rec.summary.clone();
-            let _ = self.inner.events_tx.send(ServerEvent::ItemAdded {
-                item: summary.clone(),
-            });
+            emit_item_added(&self.inner.events_tx, &summary);
             if start_mode == StartMode::Now {
                 self.inner.spawn_supervisor_async(rec, false, None).await?;
             } else if start_mode == StartMode::Queue {
@@ -1028,7 +1081,27 @@ impl DownloadEngine {
         if let Some(t) = task {
             t.cancel.cancel();
             let _ = t.handle.await;
+            self.inner.maybe_teardown_idle_torrent_runtime().await;
             self.inner.scheduler_wake.notify_one();
+            return Ok(());
+        }
+
+        let seeder_stopped = {
+            let rt = self.inner.torrent_runtime.lock().await.as_ref().cloned();
+            if let Some(rt) = rt {
+                rt.stop_seeding(
+                    id,
+                    &self.inner.db,
+                    &self.inner.active_telemetry,
+                    &self.inner.events_tx,
+                )
+                .await?
+            } else {
+                false
+            }
+        };
+        if seeder_stopped {
+            self.inner.maybe_teardown_idle_torrent_runtime().await;
             return Ok(());
         }
 
@@ -1043,11 +1116,7 @@ impl DownloadEngine {
                 .await?;
             let mut updated = rec.summary;
             updated.state = DownloadState::Paused;
-            let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
-                id,
-                prev_state: DownloadState::Queued,
-                item: updated,
-            });
+            emit_state_changed(&self.inner.events_tx, id, DownloadState::Queued, &updated);
         }
         Ok(())
     }
@@ -1131,11 +1200,7 @@ impl DownloadEngine {
                 self.inner.queued_count.fetch_add(1, Ordering::Relaxed);
                 rec.summary.state = DownloadState::Queued;
                 rec.summary.error = None;
-                let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
-                    id,
-                    prev_state: prev,
-                    item: rec.summary,
-                });
+                emit_state_changed(&self.inner.events_tx, id, prev, &rec.summary);
                 self.inner.scheduler_wake.notify_one();
             }
             return Ok(());
@@ -1163,7 +1228,8 @@ impl DownloadEngine {
             ))
             .await
             .unwrap_or(false);
-        let is_resume = (rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists;
+        let is_resume = ((rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists)
+            || (rec.summary.source_kind == SourceKind::Torrent && rec.summary.downloaded_bytes > 0);
         self.inner
             .spawn_supervisor_async(rec, is_resume, None)
             .await
@@ -1234,11 +1300,7 @@ impl DownloadEngine {
             .map(|r| r.summary)
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
-        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
-            id,
-            prev_state: summary.state,
-            item: summary.clone(),
-        });
+        emit_state_changed(&self.inner.events_tx, id, summary.state, &summary);
         self.inner.scheduler_wake.notify_one();
         Ok(summary)
     }
@@ -1277,11 +1339,7 @@ impl DownloadEngine {
 
         rec.summary.link_refresh_armed = true;
         self.inner.overlay_live_telemetry(&mut rec.summary);
-        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
-            id,
-            prev_state: rec.summary.state,
-            item: rec.summary,
-        });
+        emit_state_changed(&self.inner.events_tx, id, rec.summary.state, &rec.summary);
         Ok(watcher)
     }
 
@@ -1340,7 +1398,18 @@ impl DownloadEngine {
             .load_download_async(id)
             .await?
             .ok_or(CoreError::NotFound(id))?;
+        self.inner.attach_ephemeral_secrets(&mut rec);
         let segments = self.inner.db.load_segments_async(id).await?;
+
+        if rec.summary.downloaded_bytes == 0
+            && let Ok(old_parsed) = url::Url::parse(&rec.summary.url)
+            && old_parsed.origin() != parsed.origin()
+        {
+            return Err(CoreError::InvalidUrl(
+                "cannot change download URL origin on a 0-byte download without canary verification"
+                    .to_string(),
+            ));
+        }
 
         // Merge fresh headers/cookies while keeping existing values for keys not replaced.
         let mut effective_headers = if rec.ephemeral_session {
@@ -1399,7 +1468,12 @@ impl DownloadEngine {
         }
 
         let prev_state = rec.summary.state;
-        rec.summary.url = redact_url_userinfo(&raw_url);
+        let new_safe_url = redact_url_userinfo(&raw_url);
+        rec.summary.url = if rec.ephemeral_session {
+            "ephemeral://redacted".to_string()
+        } else {
+            new_safe_url.clone()
+        };
         rec.summary.link_refresh_armed = false;
         rec.summary.error = None;
         if canary_verified {
@@ -1410,13 +1484,16 @@ impl DownloadEngine {
         }
         if rec.ephemeral_session {
             if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
+                let existing_torrent_selection =
+                    guard.get(&id).and_then(|s| s.torrent_selection.clone());
                 guard.insert(
                     id,
                     EphemeralSecrets {
-                        url: rec.summary.url.clone(),
+                        url: new_safe_url,
                         headers: effective_headers,
                         cookies: effective_cookies,
                         media_selection: rec.media_selection.clone(),
+                        torrent_selection: existing_torrent_selection,
                     },
                 );
             }
@@ -1444,11 +1521,7 @@ impl DownloadEngine {
             .map(|r| r.summary)
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
-        let _ = self.inner.events_tx.send(ServerEvent::StateChanged {
-            id,
-            prev_state,
-            item: summary.clone(),
-        });
+        emit_state_changed(&self.inner.events_tx, id, prev_state, &summary);
         Ok(summary)
     }
 
@@ -1471,13 +1544,23 @@ impl DownloadEngine {
 
         let parsed = url::Url::parse(&effective_url)
             .map_err(|e| CoreError::InvalidUrl(format!("invalid intercepted URL: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps") {
+        if !matches!(
+            parsed.scheme(),
+            "http" | "https" | "ftp" | "ftps" | "magnet"
+        ) {
             return Ok(ExtInterceptResult {
                 action: ExtInterceptAction::Ignore,
                 download_id: None,
                 reason: Some(format!("unsupported_scheme:{}", parsed.scheme())),
             });
         }
+
+        let is_torrent_intercept = parsed.scheme() == "magnet"
+            || crate::torrent::is_torrent_file_url(&effective_url)
+            || params
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("bittorrent"));
 
         let mut merged_headers = params.request_headers.clone();
         if let Some(ref ua) = params.user_agent
@@ -1503,15 +1586,25 @@ impl DownloadEngine {
         let watchers = self.list_refresh_watchers();
         if !watchers.is_empty()
             && !params.ephemeral_session
-            && let Ok(probe) = self
-                .probe_download(
+            && matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps")
+            && crate::link_refresh::might_match_any_refresh_watcher(
+                &watchers,
+                &effective_url,
+                params.tab_url.as_deref(),
+                params.suggested_filename.as_deref(),
+                params.content_length,
+            )
+            && let Ok(Ok(probe)) = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.probe_download(
                     &effective_url,
                     &merged_headers,
                     &params.cookies,
                     None,
                     FtpMode::Passive,
-                )
-                .await
+                ),
+            )
+            .await
         {
             let candidate = RefreshCandidate {
                 url: &effective_url,
@@ -1543,24 +1636,49 @@ impl DownloadEngine {
             }
         }
 
-        // 2. Check user bypass_domains rules
+        // 2. Check user bypass_domains rules (check both target URL host and originating tab host)
         let settings = self.get_settings_async().await.unwrap_or_default();
-        if let Some(host) = parsed.host_str() {
+        let tab_host = params
+            .tab_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(str::to_string));
+        let host_is_bypassed = |host: &str| {
             let host_lower = host.to_ascii_lowercase();
-            let bypassed = settings.bypass_domains.iter().any(|rule| {
+            settings.bypass_domains.iter().any(|rule| {
                 let r = rule.trim().trim_start_matches("*.").to_ascii_lowercase();
                 !r.is_empty() && (host_lower == r || host_lower.ends_with(&format!(".{r}")))
+            })
+        };
+        if parsed.host_str().is_some_and(host_is_bypassed)
+            || tab_host.as_deref().is_some_and(host_is_bypassed)
+        {
+            return Ok(ExtInterceptResult {
+                action: ExtInterceptAction::Ignore,
+                download_id: None,
+                reason: Some("bypass_domain".to_string()),
             });
-            if bypassed {
-                return Ok(ExtInterceptResult {
-                    action: ExtInterceptAction::Ignore,
-                    download_id: None,
-                    reason: Some("bypass_domain".to_string()),
-                });
-            }
         }
 
-        // 3. Create download preserving source_page_url, cookies, headers, and ephemeral_session
+        // 3. For magnet / .torrent prompt_dialog requests, notify UI rather than auto-starting
+        if is_torrent_intercept && params.ui_behavior == "prompt_dialog" {
+            let prompt_input = redact_url_userinfo(&effective_url);
+            let _ = self.inner.events_tx.send(ServerEvent::TorrentPromptRequested {
+                input: prompt_input,
+                source: "extension".to_string(),
+                ephemeral_session: params.ephemeral_session,
+            });
+            let _ = self.inner.events_tx.send(ServerEvent::FocusUi {
+                window: "main".to_string(),
+            });
+            return Ok(ExtInterceptResult {
+                action: ExtInterceptAction::TakeOver,
+                download_id: None,
+                reason: Some("torrent_prompt".to_string()),
+            });
+        }
+
+        // 4. Create download preserving source_page_url, cookies, headers, and ephemeral_session
         let mut add = AddDownloadParams::new(effective_url);
         add.source_page_url = params.tab_url;
         add.filename_override = params.suggested_filename;
@@ -1613,6 +1731,63 @@ impl DownloadEngine {
             if rec.summary.state == DownloadState::Queued {
                 self.inner.decrement_queued();
             }
+            if rec.summary.source_kind == SourceKind::Torrent {
+                let torrent_meta = self.inner.db.load_torrent_metadata_async(id).await.ok().flatten();
+                let rt = self.inner.torrent_runtime.lock().await.as_ref().cloned();
+                if let Some(rt) = rt {
+                    let _ = rt
+                        .stop_seeding(
+                            id,
+                            &self.inner.db,
+                            &self.inner.active_telemetry,
+                            &self.inner.events_tx,
+                        )
+                        .await;
+                    let _ = rt
+                        .forget_and_purge_torrent(
+                            id,
+                            torrent_meta.as_ref().map(|m| m.info_hash.as_str()),
+                            delete_files,
+                        )
+                        .await;
+                } else {
+                    if let Some(data_dir) = self.inner.cfg.db_path.parent() {
+                        let torrent_root = data_dir.join("torrent");
+                        let meta_path = torrent_root.join("meta").join(format!("{id}.torrent"));
+                        let _ = tokio::fs::remove_file(
+                            crate::storage::file::to_windows_extended_path(&meta_path),
+                        )
+                        .await;
+                        if let Some(ref meta) = torrent_meta
+                            && let Ok(hash) = meta.info_hash.parse::<librqbit::dht::Id20>()
+                        {
+                            let session_dir = torrent_root.join("session");
+                            let _ = tokio::fs::remove_file(
+                                crate::storage::file::to_windows_extended_path(
+                                    &session_dir.join(format!("{hash:?}.bitv")),
+                                ),
+                            )
+                            .await;
+                            let _ = tokio::fs::remove_file(
+                                crate::storage::file::to_windows_extended_path(
+                                    &session_dir.join(format!("{hash:?}.torrent")),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    if delete_files && !rec.summary.filename.is_empty() {
+                        let final_path =
+                            PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
+                        let ext_final = crate::storage::file::to_windows_extended_path(&final_path);
+                        if ext_final.is_dir() {
+                            let _ = tokio::fs::remove_dir_all(ext_final).await;
+                        } else {
+                            let _ = tokio::fs::remove_file(ext_final).await;
+                        }
+                    }
+                }
+            }
             if !rec.summary.save_dir.is_empty() {
                 let scratch_dir =
                     PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", id));
@@ -1627,7 +1802,10 @@ impl DownloadEngine {
                 ))
                 .await;
             }
-            if delete_files && !rec.summary.filename.is_empty() {
+            if delete_files
+                && rec.summary.source_kind != SourceKind::Torrent
+                && !rec.summary.filename.is_empty()
+            {
                 let final_path = PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
                 let _ = tokio::fs::remove_file(crate::storage::file::to_windows_extended_path(
                     &final_path,
@@ -1638,12 +1816,16 @@ impl DownloadEngine {
             if let Ok(mut guard) = self.inner.ephemeral_secrets.lock() {
                 guard.remove(&id);
             }
+            if let Ok(mut guard) = self.inner.pending_torrent_selections.lock() {
+                guard.remove(&id);
+            }
             if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
                 guard.remove(&id);
             }
             if let Ok(mut guard) = self.inner.pending_sync_commits.lock() {
                 guard.remove(&id);
             }
+            self.inner.maybe_teardown_idle_torrent_runtime().await;
             let _ = self
                 .inner
                 .events_tx
@@ -1771,6 +1953,137 @@ impl DownloadEngine {
     pub async fn delete_queue_async(&self, id: &str) -> Result<(), CoreError> {
         self.inner.db.delete_queue_async(id.to_string()).await?;
         self.cleanup_deleted_queue_maps(id);
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::ScheduledDownloadsUpdated {
+                queue_id: id.to_string(),
+            });
+        self.inner.scheduler_wake.notify_one();
+        Ok(())
+    }
+
+    /// Validates and persists a future scheduled download link in SQLite, waking the scheduler.
+    pub async fn schedule_download_async(
+        &self,
+        params: CreateScheduledDownloadParams,
+    ) -> Result<ScheduledDownload, CoreError> {
+        let trimmed_url = params.url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return Err(CoreError::InvalidUrl(
+                "scheduled download URL cannot be empty".to_string(),
+            ));
+        }
+        let parsed = url::Url::parse(&trimmed_url)
+            .map_err(|e| CoreError::InvalidUrl(format!("invalid URL: {e}")))?;
+        let scheme = parsed.scheme();
+        if !matches!(scheme, "http" | "https" | "ftp" | "ftps" | "magnet") {
+            return Err(CoreError::InvalidUrl(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
+        if scheme != "magnet" && !parsed.has_host() {
+            return Err(CoreError::InvalidUrl(
+                "URL must include a valid host".to_string(),
+            ));
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        if params.scheduled_at_ms <= now_ms {
+            return Err(CoreError::InvalidUrl(
+                "scheduled date and time must be in the future".to_string(),
+            ));
+        }
+
+        if self
+            .inner
+            .db
+            .get_queue_async(&params.queue_id)
+            .await?
+            .is_none()
+        {
+            return Err(CoreError::ResourceNotFound(format!(
+                "queue '{}' not found",
+                params.queue_id
+            )));
+        }
+
+        if (!parsed.username().is_empty() || parsed.password().is_some())
+            && let Some(host) = parsed.host_str()
+        {
+            let user = percent_decode(parsed.username());
+            if !user.is_empty() {
+                let pass = parsed.password().map(percent_decode).unwrap_or_default();
+                let vault = self.inner.db.vault()?;
+                vault
+                    .save_async(CredentialEntry {
+                        scope: CredentialScope::Site,
+                        host: host.to_string(),
+                        realm: String::new(),
+                        scheme: None,
+                        domain: None,
+                        username: user,
+                        password: pass,
+                    })
+                    .await?;
+            }
+        }
+        let safe_url = redact_url_userinfo(&trimmed_url);
+
+        let item = ScheduledDownload {
+            id: Uuid::now_v7().to_string(),
+            queue_id: params.queue_id,
+            url: safe_url,
+            scheduled_at_ms: params.scheduled_at_ms,
+            speed_limit_bps: params.speed_limit_bps.filter(|&v| v > 0),
+            status: ScheduledDownloadStatus::Pending,
+            download_id: None,
+            error_message: None,
+            created_at_ms: now_ms,
+            triggered_at_ms: None,
+        };
+
+        self.inner
+            .db
+            .insert_scheduled_download_async(item.clone())
+            .await?;
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::ScheduledDownloadsUpdated {
+                queue_id: item.queue_id.clone(),
+            });
+        self.inner.scheduler_wake.notify_one();
+        Ok(item)
+    }
+
+    /// Lists scheduled downloads, optionally filtered to a single `queue_id`.
+    pub async fn list_scheduled_downloads_async(
+        &self,
+        queue_id: Option<String>,
+    ) -> Result<Vec<ScheduledDownload>, CoreError> {
+        self.inner.db.list_scheduled_downloads_async(queue_id).await
+    }
+
+    /// Cancels / deletes a scheduled download entry by ID.
+    pub async fn cancel_scheduled_download_async(&self, id: &str) -> Result<(), CoreError> {
+        let existing = self
+            .inner
+            .db
+            .get_scheduled_download_async(id.to_string())
+            .await?;
+        self.inner
+            .db
+            .delete_scheduled_download_async(id.to_string())
+            .await?;
+        if let Some(item) = existing {
+            let _ = self
+                .inner
+                .events_tx
+                .send(ServerEvent::ScheduledDownloadsUpdated {
+                    queue_id: item.queue_id,
+                });
+        }
         self.inner.scheduler_wake.notify_one();
         Ok(())
     }
@@ -1966,6 +2279,13 @@ impl DownloadEngine {
             preserve_redacted_proxy_passwords(new_proxy, old_proxy, patch_proxy_val);
         }
         updated.default_connections = updated.default_connections.clamp(1, 32);
+        updated.ui_scale_percent = updated.ui_scale_percent.clamp(80, 150);
+        updated.torrent.max_peers_per_torrent = updated.torrent.max_peers_per_torrent.clamp(5, 200);
+        updated.torrent.default_seeding_policy.ratio_limit_percent = updated
+            .torrent
+            .default_seeding_policy
+            .ratio_limit_percent
+            .min(10_000);
 
         if updated.antivirus.enabled || updated.antivirus.executable_path.is_some() {
             crate::antivirus::validate_args_template(&updated.antivirus.args_template)?;
@@ -2041,6 +2361,7 @@ impl DownloadEngine {
             rt.ytdlp_path = updated.ytdlp_path.clone();
             rt.quickjs_path = updated.quickjs_path.clone();
             rt.ytdlp_enabled = updated.ytdlp_enabled;
+            rt.torrent = updated.torrent.clone();
         }
         if let Ok(mut cache) = self.inner.ytdlp_status.lock() {
             *cache = match verified_ytdlp {
@@ -2062,6 +2383,14 @@ impl DownloadEngine {
                 None => YtDlpStatusCache::default(),
             };
         }
+        if let Some(rt) = self.inner.torrent_runtime.lock().await.as_ref().cloned() {
+            rt.apply_rate_limits(
+                updated.global_speed_limit_bps,
+                updated.torrent.global_upload_limit_bps,
+            );
+        }
+        crate::net::proxy::clear_http_client_cache();
+        crate::grabber::clear_grabber_client_cache();
         Ok(updated)
     }
 
@@ -2076,6 +2405,36 @@ impl DownloadEngine {
             window: window.to_string(),
         });
         Ok(())
+    }
+
+    /// Broadcasts forwarded `.torrent` / `magnet:` inputs from a secondary desktop launch
+    /// and focuses the main UI window.
+    pub fn open_torrent_inputs(
+        &self,
+        inputs: &[String],
+        source: &str,
+        ephemeral_session: bool,
+    ) -> Result<usize, CoreError> {
+        let mut count = 0usize;
+        for raw in inputs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _ = self.inner.events_tx.send(ServerEvent::TorrentPromptRequested {
+                input: redact_url_userinfo(trimmed),
+                source: source.to_string(),
+                ephemeral_session,
+            });
+            count += 1;
+        }
+        if count == 0 {
+            return Err(CoreError::InvalidUrl(
+                "no valid torrent inputs provided".to_string(),
+            ));
+        }
+        self.focus_ui("main")?;
+        Ok(count)
     }
 
     // --- Vault, ZIP Preview, Speed Limits & Inspection ---
@@ -2155,6 +2514,17 @@ impl DownloadEngine {
 
     pub fn set_global_speed_limit(&self, bps: Option<u64>) {
         self.inner.global_limiter.set_limit(bps);
+        let ul_bps = self
+            .inner
+            .runtime_settings
+            .lock()
+            .ok()
+            .and_then(|s| s.torrent.global_upload_limit_bps);
+        if let Ok(guard) = self.inner.torrent_runtime.try_lock()
+            && let Some(ref rt) = *guard
+        {
+            rt.apply_rate_limits(bps, ul_bps);
+        }
     }
 
     pub fn global_speed_limit(&self) -> Option<u64> {
@@ -2234,72 +2604,24 @@ impl DownloadEngine {
         Ok(items)
     }
 
-    /// Filtered & cursor-paginated download listing (`download.list`) with live telemetry overlaid.
+    /// Filtered & cursor-paginated download listing (`download.list`) pushed into SQL with live telemetry overlaid.
     pub async fn list_downloads_filtered_async(
         &self,
         query: ListDownloadsQuery,
     ) -> Result<(Vec<DownloadSummary>, Option<String>), CoreError> {
-        let mut summaries = self.inner.db.load_all_download_summaries_async().await?;
-        self.inner.overlay_live_telemetry_batch(&mut summaries);
-        let search_lower = query
-            .search
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-
-        let mut items: Vec<DownloadSummary> = summaries
-            .into_iter()
-            .filter(|s| {
-                if let Some(st) = query.filter_state
-                    && s.state != st
-                {
-                    return false;
-                }
-                if let Some(cat) = query.category
-                    && s.category != cat
-                {
-                    return false;
-                }
-                if let Some(ref qid) = query.queue_id
-                    && s.queue_id != *qid
-                {
-                    return false;
-                }
-                if let Some(ref needle) = search_lower {
-                    let hay_name = s.filename.to_ascii_lowercase();
-                    let hay_url = s.url.to_ascii_lowercase();
-                    let hay_dir = s.save_dir.to_ascii_lowercase();
-                    if !hay_name.contains(needle)
-                        && !hay_url.contains(needle)
-                        && !hay_dir.contains(needle)
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        if let Some(cursor_id) = query.cursor {
-            if let Some(pos) = items.iter().position(|i| i.id == cursor_id) {
-                items = items.split_off(pos + 1);
-            } else {
-                items.clear();
-            }
-        }
-
-        let next_cursor = if let Some(limit) = query.limit {
-            let capped = limit.clamp(1, 1000);
-            if items.len() > capped {
-                items.truncate(capped);
-                items.last().map(|last| last.id.to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let (mut items, next_cursor) = self
+            .inner
+            .db
+            .query_download_summaries_async(
+                query.filter_state,
+                query.category,
+                query.queue_id,
+                query.search,
+                query.cursor,
+                query.limit,
+            )
+            .await?;
+        self.inner.overlay_live_telemetry_batch(&mut items);
         Ok((items, next_cursor))
     }
 
@@ -2316,13 +2638,15 @@ impl DownloadEngine {
             .ok_or(CoreError::NotFound(id))?;
         self.inner.attach_ephemeral_secrets(&mut rec);
         self.inner.overlay_live_telemetry(&mut rec.summary);
+        let is_ephemeral = rec.ephemeral_session;
 
         let segments = self.get_segments_async(id).await?;
         let request_headers: HashMap<String, String> = rec
             .headers
+            .clone()
             .into_iter()
             .map(|(k, v)| {
-                let safe_v = if is_sensitive_header_name(&k) {
+                let safe_v = if is_ephemeral || is_sensitive_header_name(&k) {
                     "[REDACTED]".to_string()
                 } else if k.eq_ignore_ascii_case("referer") {
                     if let Ok(mut parsed) = url::Url::parse(&v) {
@@ -2344,10 +2668,24 @@ impl DownloadEngine {
 
         let mut retry_log = Vec::new();
         if let Some(ref err) = rec.summary.error {
-            retry_log.push(format!(
-                "[{:?}] attempt {}: {}",
-                err.code, err.attempts, err.message
-            ));
+            let msg = if is_ephemeral {
+                scrub_urls_for_ephemeral(&err.message)
+            } else {
+                err.message.clone()
+            };
+            retry_log.push(format!("[{:?}] attempt {}: {}", err.code, err.attempts, msg));
+        }
+
+        let torrent = if rec.summary.source_kind == SourceKind::Torrent {
+            self.inner.build_torrent_inspector_detail(id, &rec).await
+        } else {
+            None
+        };
+
+        if is_ephemeral {
+            rec.summary.url = "ephemeral://redacted".to_string();
+            rec.summary.source_page_url = None;
+            rec.summary.error = rec.summary.error.as_ref().map(redact_error_for_ephemeral);
         }
 
         Ok(DownloadInspectorDetail {
@@ -2356,7 +2694,202 @@ impl DownloadEngine {
             request_headers,
             retry_log,
             mux_log: Vec::new(),
+            torrent,
         })
+    }
+
+    /// Returns `true` when the lazy BitTorrent `TorrentRuntime` is currently initialized.
+    pub fn is_torrent_runtime_active(&self) -> bool {
+        self.inner.torrent_runtime_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the bound BitTorrent TCP listen port if `TorrentRuntime` is active.
+    pub async fn torrent_listen_port_async(&self) -> Option<u16> {
+        self.inner
+            .torrent_runtime
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|rt| rt.listen_port())
+    }
+
+    /// Previews a `.torrent` payload, HTTP(S) `.torrent` URL, or `magnet:` URI.
+    pub async fn preview_torrent_async(
+        &self,
+        input: Option<String>,
+        torrent_base64: Option<String>,
+        headers: HashMap<String, String>,
+        cookies: Vec<CookieSpec>,
+        proxy: Option<ProxyConfig>,
+    ) -> Result<TorrentPreview, CoreError> {
+        let is_magnet = input
+            .as_deref()
+            .is_some_and(crate::torrent::is_magnet_uri)
+            && torrent_base64
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty());
+        struct PreviewTeardownGuard {
+            inner: Option<Arc<EngineInner>>,
+            grace: Duration,
+        }
+        impl Drop for PreviewTeardownGuard {
+            fn drop(&mut self) {
+                if let Some(inner) = self.inner.take() {
+                    inner.schedule_idle_torrent_teardown(self.grace);
+                }
+            }
+        }
+        let _teardown_guard = PreviewTeardownGuard {
+            inner: if is_magnet {
+                Some(self.inner.clone())
+            } else {
+                None
+            },
+            grace: Duration::from_millis(1200),
+        };
+
+        let save_dir = self.inner.default_save_dir();
+        let eff_proxy = proxy.or_else(|| self.inner.default_proxy());
+        let vault = self.inner.db.vault()?;
+        let inner = self.inner.clone();
+        crate::torrent::preview::preview_torrent(
+            input.as_deref(),
+            torrent_base64.as_deref(),
+            &headers,
+            &cookies,
+            eff_proxy.as_ref(),
+            &save_dir,
+            &self.inner.db,
+            &self.inner.torrent_preview_cache,
+            &self.inner.client,
+            Some(&vault),
+            &self.inner.cfg.extra_ca_der,
+            async move { inner.ensure_torrent_runtime().await },
+        )
+        .await
+    }
+
+    /// Updates selected file indices for a persisted BitTorrent download (and live handle if active).
+    pub async fn set_torrent_file_selection_async(
+        &self,
+        id: Uuid,
+        selected_indices: Vec<u32>,
+    ) -> Result<DownloadSummary, CoreError> {
+        if selected_indices.is_empty() {
+            return Err(CoreError::InvalidUrl(
+                "at least one torrent file must be selected".to_string(),
+            ));
+        }
+        let meta = self
+            .inner
+            .db
+            .load_torrent_metadata_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        for &idx in &selected_indices {
+            if idx as usize >= meta.files.len() {
+                return Err(CoreError::TorrentMetadata(format!(
+                    "selected file index {idx} out of range"
+                )));
+            }
+        }
+        self.inner
+            .db
+            .update_torrent_file_selection_async(id, &selected_indices)
+            .await?;
+
+        let summary = self.get_download_async(id).await?;
+        if let Some(rt) = self.inner.torrent_runtime.lock().await.as_ref().cloned()
+            && let Some(handle) = rt.get_handle(id)
+        {
+            let only_set: std::collections::HashSet<usize> =
+                selected_indices.iter().map(|&i| i as usize).collect();
+            if let Ok(sess) = rt.session_for(summary.ephemeral_session).await {
+                let _ = sess.update_only_files(&handle, &only_set).await;
+            }
+        }
+
+        emit_state_changed(&self.inner.events_tx, id, summary.state, &summary);
+        Ok(summary)
+    }
+
+    /// Starts or resumes seeding a completed BitTorrent download.
+    pub async fn start_seeding_async(
+        &self,
+        id: Uuid,
+        policy_override: Option<SeedingPolicy>,
+    ) -> Result<DownloadSummary, CoreError> {
+        let rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if rec.summary.source_kind != SourceKind::Torrent {
+            return Err(CoreError::InvalidUrl(
+                "download is not a BitTorrent item".to_string(),
+            ));
+        }
+        if rec.summary.state != DownloadState::Completed {
+            return Err(CoreError::InvalidStateTransition {
+                from: rec.summary.state,
+                to: DownloadState::Completed,
+            });
+        }
+        let meta = self
+            .inner
+            .db
+            .load_torrent_metadata_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        let rt = self.inner.ensure_torrent_runtime().await?;
+        crate::torrent::supervisor::start_seeding_existing_torrent(
+            &rec,
+            &meta,
+            &rt,
+            &self.inner.db,
+            &self.inner.active_telemetry,
+            &self.inner.events_tx,
+            policy_override,
+        )
+        .await?;
+        self.get_download_async(id).await
+    }
+
+    /// Stops active seeding for a BitTorrent download and checkpoints its counters.
+    pub async fn stop_seeding_async(&self, id: Uuid) -> Result<DownloadSummary, CoreError> {
+        let rt = self.inner.torrent_runtime.lock().await.as_ref().cloned();
+        let stopped = if let Some(rt) = rt {
+            rt.stop_seeding(
+                id,
+                &self.inner.db,
+                &self.inner.active_telemetry,
+                &self.inner.events_tx,
+            )
+            .await?
+        } else {
+            false
+        };
+        if !stopped {
+            if let Ok(Some(meta)) = self.inner.db.load_torrent_metadata_async(id).await
+                && meta.seeding_active
+            {
+                let _ = self
+                    .inner
+                    .db
+                    .update_torrent_seeding_state_async(
+                        id,
+                        false,
+                        meta.uploaded_bytes,
+                        meta.seeding_elapsed_ms,
+                        None,
+                    )
+                    .await;
+            }
+        } else {
+            self.inner.maybe_teardown_idle_torrent_runtime().await;
+        }
+        self.get_download_async(id).await
     }
 
     pub fn get_segments(&self, id: Uuid) -> Result<Vec<SegmentSpan>, CoreError> {
@@ -2419,6 +2952,7 @@ impl DownloadEngine {
     /// Best-effort SQLite idle memory trim (drops pooled read handles, passive WAL checkpoint,
     /// and `PRAGMA shrink_memory`).
     pub async fn trim_idle_memory_async(&self) {
+        self.inner.maybe_teardown_idle_torrent_runtime().await;
         self.inner.db.trim_idle_memory_async().await;
     }
 
@@ -2760,6 +3294,10 @@ impl EngineInner {
         let ytdlp_path = rt.as_ref().and_then(|r| r.ytdlp_path.clone());
         let quickjs_path = rt.as_ref().and_then(|r| r.quickjs_path.clone());
         let ytdlp_enabled = rt.as_ref().map(|r| r.ytdlp_enabled).unwrap_or(true);
+        let torrent_settings = rt
+            .as_ref()
+            .map(|r| r.torrent.clone())
+            .unwrap_or_default();
         drop(rt);
         let antivirus = self
             .antivirus
@@ -2778,8 +3316,215 @@ impl EngineInner {
             ytdlp_path,
             quickjs_path,
             ytdlp_enabled,
+            torrent: torrent_settings,
             ..AppSettings::default()
         }
+    }
+
+    async fn ensure_torrent_runtime(
+        &self,
+    ) -> Result<Arc<crate::torrent::runtime::TorrentRuntime>, CoreError> {
+        self.torrent_preview_gen.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.torrent_runtime.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(existing.clone());
+        }
+        let data_dir = self
+            .cfg
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let default_save_dir = self.default_save_dir();
+        let torrent_settings = self
+            .runtime_settings
+            .lock()
+            .map(|r| r.torrent.clone())
+            .unwrap_or_default();
+        let global_dl_limit = self.global_limiter.limit();
+        let default_proxy = self.default_proxy();
+        let rt = crate::torrent::runtime::TorrentRuntime::new(
+            &data_dir,
+            default_save_dir,
+            &torrent_settings,
+            global_dl_limit,
+            default_proxy.as_ref(),
+            self.shutdown.clone(),
+        )
+        .await?;
+        *guard = Some(rt.clone());
+        self.torrent_runtime_active.store(true, Ordering::Release);
+        Ok(rt)
+    }
+
+    fn schedule_idle_torrent_teardown(self: &Arc<Self>, grace: Duration) {
+        let seq = self.torrent_preview_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let inner = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = inner.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(grace) => {}
+            }
+            if inner.torrent_preview_gen.load(Ordering::Acquire) == seq {
+                inner.maybe_teardown_idle_torrent_runtime().await;
+            }
+        });
+    }
+
+    async fn maybe_teardown_idle_torrent_runtime(&self) {
+        let has_active_torrent_dl = self
+            .running
+            .lock()
+            .map(|g| g.values().any(|t| t.source_kind == SourceKind::Torrent))
+            .unwrap_or(false);
+        if has_active_torrent_dl {
+            return;
+        }
+        let rt_to_stop = {
+            let mut guard = self.torrent_runtime.lock().await;
+            let Some(ref rt) = *guard else {
+                return;
+            };
+            if rt.active_seeder_count() > 0 {
+                return;
+            }
+            let still_active_dl = self
+                .running
+                .lock()
+                .map(|g| g.values().any(|t| t.source_kind == SourceKind::Torrent))
+                .unwrap_or(false);
+            if still_active_dl {
+                return;
+            }
+            self.torrent_runtime_active.store(false, Ordering::Release);
+            guard.take()
+        };
+        if let Some(rt) = rt_to_stop {
+            rt.shutdown(&self.db, &self.active_telemetry, &self.events_tx)
+                .await;
+        }
+    }
+
+    async fn build_torrent_inspector_detail(
+        &self,
+        id: Uuid,
+        rec: &PersistedDownload,
+    ) -> Option<TorrentInspectorDetail> {
+        let meta = self.db.load_torrent_metadata_async(id).await.ok().flatten()?;
+        let rt_opt = self.torrent_runtime.lock().await.as_ref().cloned();
+        let handle = rt_opt.as_ref().and_then(|rt| rt.get_handle(id));
+
+        let files: Vec<TorrentFileInfo> = if let Some(ref h) = handle {
+            let fp = h.stats().file_progress;
+            meta.files
+                .iter()
+                .map(|f| TorrentFileInfo {
+                    index: f.file_index,
+                    path: f.rel_path.clone(),
+                    size_bytes: f.length_bytes,
+                    downloaded_bytes: fp.get(f.file_index as usize).copied().unwrap_or(f.downloaded_bytes),
+                    selected: f.selected,
+                    priority: f.priority,
+                })
+                .collect()
+        } else {
+            meta.files
+                .iter()
+                .map(|f| TorrentFileInfo {
+                    index: f.file_index,
+                    path: f.rel_path.clone(),
+                    size_bytes: f.length_bytes,
+                    downloaded_bytes: f.downloaded_bytes,
+                    selected: f.selected,
+                    priority: f.priority,
+                })
+                .collect()
+        };
+
+        let mut peers_out = Vec::new();
+        let mut trackers_out = Vec::new();
+        let mut upload_bps = 0u64;
+        let mut uploaded_bytes = meta.uploaded_bytes;
+        let mut seeding = meta.seeding_active;
+
+        if let Some(ref h) = handle {
+            let stats = h.stats();
+            uploaded_bytes = uploaded_bytes.max(stats.uploaded_bytes);
+            if let Some(ref live) = stats.live {
+                upload_bps = live.upload_speed.as_bytes();
+            }
+            if let Some(live_state) = h.live() {
+                let snap = live_state.per_peer_stats_snapshot(Default::default());
+                for (addr, ps) in snap.peers {
+                    peers_out.push(TorrentPeerInfo {
+                        addr,
+                        client: ps.client_name,
+                        dl_bps: 0,
+                        up_bps: 0,
+                        progress_percent: 0,
+                        flags: ps.state.to_string(),
+                    });
+                }
+            }
+            for tr in &h.shared().trackers {
+                trackers_out.push(TorrentTrackerInfo {
+                    url: tr.to_string(),
+                    status: "active".to_string(),
+                    peers: None,
+                    seeds: None,
+                    next_announce_secs: None,
+                    last_error: None,
+                });
+            }
+        }
+
+        if let Some(ref rt) = rt_opt
+            && let Some(tel) = rt.active_seeder_telemetry(id)
+        {
+            seeding = tel.seeding.load(Ordering::Relaxed);
+            upload_bps = tel.upload_bps.load(Ordering::Relaxed);
+            uploaded_bytes = tel.uploaded_bytes.load(Ordering::Relaxed);
+        }
+
+        let piece_val = if rec.summary.state == DownloadState::Completed {
+            2u8
+        } else {
+            0u8
+        };
+        let piece_states = vec![piece_val; meta.piece_count as usize];
+        let (dht_enabled, pex_enabled) = self
+            .runtime_settings
+            .lock()
+            .map(|r| (r.torrent.enable_dht, r.torrent.enable_pex))
+            .unwrap_or((true, true));
+
+        Some(TorrentInspectorDetail {
+            info_hash: if rec.ephemeral_session {
+                "ephemeral".to_string()
+            } else {
+                meta.info_hash
+            },
+            magnet_uri: if rec.ephemeral_session {
+                None
+            } else {
+                meta.magnet_uri
+            },
+            piece_count: meta.piece_count,
+            piece_length: meta.piece_length,
+            piece_states,
+            files,
+            peers: peers_out,
+            trackers: trackers_out,
+            dht_enabled: dht_enabled && !meta.private_torrent,
+            pex_enabled: pex_enabled && !meta.private_torrent,
+            uploaded_bytes,
+            upload_bps,
+            seeding,
+            seeding_policy: meta.seeding_policy,
+            sequential: meta.sequential,
+            logs: Vec::new(),
+        })
     }
 
     fn overlay_live_telemetry(&self, summary: &mut DownloadSummary) {
@@ -2802,6 +3547,40 @@ impl EngineInner {
                 apply_active_telemetry(summary, t);
             }
         }
+    }
+
+    async fn add_download_async(
+        self: &Arc<Self>,
+        params: AddDownloadParams,
+    ) -> Result<DownloadSummary, CoreError> {
+        let categories = self.db.list_categories_async().await.unwrap_or_default();
+        let start_mode = params.start_mode;
+        let (rec, vault_entry, ephemeral) = self.prepare_download_record(params, &categories);
+
+        if let Some(entry) = vault_entry {
+            let vault = self.db.vault()?;
+            vault.save_async(entry).await?;
+        }
+
+        self.db.upsert_download_async(rec.clone()).await?;
+
+        if let Some(secrets) = ephemeral
+            && let Ok(mut guard) = self.ephemeral_secrets.lock()
+        {
+            guard.insert(rec.summary.id, secrets);
+        }
+
+        let summary = rec.summary.clone();
+        emit_item_added(&self.events_tx, &summary);
+
+        if start_mode == StartMode::Now {
+            self.spawn_supervisor_async(rec, false, None).await?;
+        } else if start_mode == StartMode::Queue {
+            self.queued_count.fetch_add(1, Ordering::Relaxed);
+            self.scheduler_wake.notify_one();
+        }
+
+        Ok(summary)
     }
 
     fn prepare_download_record(
@@ -2909,7 +3688,11 @@ impl EngineInner {
                 Some(self.tools_manager.managed_dir()),
             )
             .is_some();
-        let source_kind = if safe_url.to_ascii_lowercase().starts_with("ftp://")
+        let is_torrent = params.torrent_selection.is_some()
+            || crate::torrent::is_torrent_input(&safe_url);
+        let source_kind = if is_torrent {
+            SourceKind::Torrent
+        } else if safe_url.to_ascii_lowercase().starts_with("ftp://")
             || safe_url.to_ascii_lowercase().starts_with("ftps://")
         {
             SourceKind::Ftp
@@ -2964,7 +3747,7 @@ impl EngineInner {
                 };
             }
         }
-        let part_path = if filename.is_empty() {
+        let part_path = if source_kind == SourceKind::Torrent || filename.is_empty() {
             String::new()
         } else {
             part_path_for(&PathBuf::from(&save_dir).join(&filename))
@@ -2972,9 +3755,19 @@ impl EngineInner {
                 .into_owned()
         };
 
+        if let Some(ref ts) = params.torrent_selection
+            && let Ok(mut guard) = self.pending_torrent_selections.lock()
+        {
+            guard.insert(id, ts.clone());
+        }
+
         let summary = DownloadSummary {
             id,
-            url: safe_url,
+            url: if ephemeral_session {
+                "ephemeral://redacted".to_string()
+            } else {
+                safe_url.clone()
+            },
             source_page_url: safe_source_page_url,
             filename,
             save_dir,
@@ -2997,14 +3790,17 @@ impl EngineInner {
             link_refresh_armed: false,
             created_at_ms: Utc::now().timestamp_millis(),
             completed_at_ms: None,
+            ephemeral_session,
+            torrent: None,
         };
 
         let ephemeral = if ephemeral_session {
             Some(EphemeralSecrets {
-                url: summary.url.clone(),
+                url: safe_url,
                 headers: headers.clone(),
                 cookies: cookies.clone(),
                 media_selection: params.media_selection.clone(),
+                torrent_selection: params.torrent_selection.clone(),
             })
         } else {
             None
@@ -3043,6 +3839,11 @@ impl EngineInner {
             }
             if rec.media_selection.is_none() {
                 rec.media_selection = secrets.media_selection.clone();
+            }
+            if let Some(ref ts) = secrets.torrent_selection
+                && let Ok(mut pts) = self.pending_torrent_selections.lock()
+            {
+                pts.entry(rec.summary.id).or_insert_with(|| ts.clone());
             }
         }
     }
@@ -3087,6 +3888,11 @@ impl EngineInner {
         for t in tasks {
             let _ = t.handle.await;
         }
+        if let Some(rt) = self.torrent_runtime.lock().await.as_ref().cloned() {
+            rt.pause_seeders_in_queue(queue_id, &self.db, &self.active_telemetry, &self.events_tx)
+                .await;
+        }
+        self.maybe_teardown_idle_torrent_runtime().await;
     }
 
     fn queue_limiter(&self, queue_id: &str, default_bps: Option<u64>) -> Arc<TokenBucket> {
@@ -3291,10 +4097,11 @@ impl EngineInner {
 
     fn spawn_supervisor_inner(
         self: &Arc<Self>,
-        rec: PersistedDownload,
+        mut rec: PersistedDownload,
         is_resume: bool,
         eff_queue: Option<&QueueConfig>,
     ) -> Result<(), CoreError> {
+        self.attach_ephemeral_secrets(&mut rec);
         let id = rec.summary.id;
         let queue_id = rec.summary.queue_id.clone();
         let cancel = self.shutdown.child_token();
@@ -3338,14 +4145,29 @@ impl EngineInner {
                 .or_insert_with(|| Arc::new(AtomicU32::new(0)))
                 .clone()
         };
-        let sup_cfg = SupervisorConfig {
+        let source_kind = rec.summary.source_kind;
+        let pending_torrent_selection = if source_kind == SourceKind::Torrent {
+            self.pending_torrent_selections
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&id))
+        } else {
+            None
+        };
+        let (default_seeding_policy, sequential_default) = self
+            .runtime_settings
+            .lock()
+            .map(|r| (r.torrent.default_seeding_policy, r.torrent.sequential_default))
+            .unwrap_or_default();
+
+        let mut sup_cfg = SupervisorConfig {
             max_retries: eff_queue
                 .map(|q| q.max_retries)
                 .unwrap_or(self.cfg.max_retries),
             retry_base_delay_ms: self.cfg.retry_base_delay_ms,
             checkpoint_interval_ms: self.cfg.checkpoint_interval_ms,
             auto_route_categories: self.auto_route_categories(),
-            antivirus,
+            antivirus: antivirus.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             ytdlp_path: self.ytdlp_path(),
             quickjs_path: self.quickjs_path(),
@@ -3356,6 +4178,8 @@ impl EngineInner {
             pending_sync_commits: self.pending_sync_commits.clone(),
             bulk_client: Some(bulk_client),
             extra_ca_der: self.cfg.extra_ca_der.clone(),
+            torrent_ctx: None,
+            torrent_init_err: None,
         };
 
         // Hold `self.running` across `tokio::spawn` and `guard.insert(id, ...)` so a fast-failing
@@ -3377,6 +4201,33 @@ impl EngineInner {
         let sup_max_conns = max_connections.clone();
         let sup_max_conns_notify = max_connections_notify.clone();
         let handle = tokio::spawn(async move {
+            if source_kind == SourceKind::Torrent
+                && let Some(inner) = inner_weak.upgrade()
+            {
+                match inner.ensure_torrent_runtime().await {
+                    Ok(rt) => {
+                        sup_cfg.torrent_ctx = Some(crate::torrent::supervisor::TorrentSupervisorContext {
+                            runtime: rt,
+                            preview_cache: inner.torrent_preview_cache.clone(),
+                            active_telemetry: inner.active_telemetry.clone(),
+                            shared_client: client.clone(),
+                            default_proxy: default_proxy.clone(),
+                            vault: vault.clone(),
+                            extra_ca_der: sup_cfg.extra_ca_der.clone(),
+                            antivirus,
+                            default_seeding_policy,
+                            sequential_default,
+                            auto_route_categories: sup_cfg.auto_route_categories,
+                            checkpoint_interval_ms: sup_cfg.checkpoint_interval_ms,
+                            pending_selection: pending_torrent_selection,
+                        });
+                    }
+                    Err(err) => {
+                        sup_cfg.torrent_init_err = Some(err);
+                    }
+                }
+            }
+
             let final_summary = run_download_supervisor(
                 rec,
                 is_resume,
@@ -3411,7 +4262,18 @@ impl EngineInner {
                         _ => {}
                     }
                 }
-                let should_evict_ephemeral = final_summary.state == DownloadState::Completed
+                let is_seeding = if source_kind == SourceKind::Torrent {
+                    inner
+                        .torrent_runtime
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|rt| rt.is_seeding(id))
+                } else {
+                    false
+                };
+                let should_evict_ephemeral = (final_summary.state == DownloadState::Completed
+                    && !is_seeding)
                     || (final_summary.state == DownloadState::Error
                         && final_summary.error.as_ref().is_some_and(|e| {
                             matches!(
@@ -3434,7 +4296,9 @@ impl EngineInner {
                 if let Ok(mut guard) = inner.running.lock() {
                     guard.remove(&id);
                 }
-                let became_idle = if let Ok(mut guard) = inner.active_telemetry.lock() {
+                let became_idle = if is_seeding {
+                    false
+                } else if let Ok(mut guard) = inner.active_telemetry.lock() {
                     guard.remove(&id);
                     guard.is_empty()
                 } else {
@@ -3455,6 +4319,7 @@ impl EngineInner {
             id,
             RunningTask {
                 queue_id,
+                source_kind,
                 cancel,
                 handle,
                 item_limiter,
@@ -3489,9 +4354,24 @@ impl EngineInner {
         for t in tasks {
             let _ = t.handle.await;
         }
+        let rt_to_stop = {
+            let mut rt_guard = self.torrent_runtime.lock().await;
+            self.torrent_runtime_active.store(false, Ordering::Release);
+            rt_guard.take()
+        };
+        if let Some(rt) = rt_to_stop {
+            rt.shutdown(&self.db, &self.active_telemetry, &self.events_tx)
+                .await;
+        }
         if let Ok(mut guard) = self.ephemeral_secrets.lock() {
             guard.clear();
         }
+        if let Ok(mut guard) = self.pending_torrent_selections.lock() {
+            guard.clear();
+        }
+        self.db.clear_ephemeral();
+        crate::net::proxy::clear_http_client_cache();
+        crate::grabber::clear_grabber_client_cache();
     }
 }
 
@@ -3501,6 +4381,20 @@ fn apply_active_telemetry(summary: &mut DownloadSummary, t: &ActiveTelemetry) {
     summary.speed_bps = t.speed_bps.load(Ordering::Relaxed);
     summary.eta_seconds = t.eta_seconds();
     summary.state = t.state();
+    if t.is_torrent.load(Ordering::Relaxed)
+        && let Some(ref mut tm) = summary.torrent
+    {
+        tm.seeding = t.seeding.load(Ordering::Relaxed);
+        tm.upload_bps = t.upload_bps.load(Ordering::Relaxed);
+        tm.uploaded_bytes = t.uploaded_bytes.load(Ordering::Relaxed);
+        tm.peers = t.peers.load(Ordering::Relaxed);
+        tm.seeds = t.seeds.load(Ordering::Relaxed);
+        if summary.downloaded_bytes > 0 {
+            tm.ratio_percent = ((u128::from(tm.uploaded_bytes) * 100)
+                / u128::from(summary.downloaded_bytes))
+            .min(u128::from(u32::MAX)) as u32;
+        }
+    }
 }
 
 async fn run_scheduler_loop(inner: Arc<EngineInner>) {
@@ -3516,6 +4410,77 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
         let mut any_running_queue = false;
         let mut earliest_schedule_wake_ms: Option<i64> = None;
         let mut has_recurring_schedule = false;
+
+        // 0. Materialize any due future-scheduled downloads before evaluating queue window promotions.
+        let now_sched = Local::now();
+        let now_sched_ms = now_sched.timestamp_millis();
+        if let Ok(due_items) = inner.db.list_due_scheduled_downloads_async(now_sched_ms).await {
+            for item in due_items {
+                let queue_opt = inner
+                    .db
+                    .get_queue_async(&item.queue_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(queue) = queue_opt else {
+                    let _ = inner
+                        .db
+                        .mark_scheduled_download_failed_async(
+                            item.id,
+                            format!("queue '{}' not found", item.queue_id),
+                            now_sched_ms,
+                        )
+                        .await;
+                    let _ = inner.events_tx.send(ServerEvent::ScheduledDownloadsUpdated {
+                        queue_id: item.queue_id,
+                    });
+                    continue;
+                };
+
+                let decision = evaluate_schedule_window(&queue.schedule, now_sched);
+                let start_mode = match decision {
+                    ScheduleDecision::Disabled => StartMode::Now,
+                    ScheduleDecision::Active => {
+                        if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
+                            sup.remove(&item.queue_id);
+                        }
+                        StartMode::Queue
+                    }
+                    ScheduleDecision::Inactive => StartMode::Queue,
+                };
+
+                let mut add_params = AddDownloadParams::new(item.url.clone());
+                add_params.queue_id = item.queue_id.clone();
+                add_params.speed_limit_bps = item.speed_limit_bps;
+                add_params.start_mode = start_mode;
+
+                match inner.add_download_async(add_params).await {
+                    Ok(summary) => {
+                        let _ = inner
+                            .db
+                            .mark_scheduled_download_triggered_async(
+                                item.id,
+                                summary.id.to_string(),
+                                now_sched_ms,
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = inner
+                            .db
+                            .mark_scheduled_download_failed_async(
+                                item.id,
+                                err.to_string(),
+                                now_sched_ms,
+                            )
+                            .await;
+                    }
+                }
+                let _ = inner.events_tx.send(ServerEvent::ScheduledDownloadsUpdated {
+                    queue_id: item.queue_id,
+                });
+            }
+        }
 
         if let Ok(queues) = inner.db.list_queues_async().await {
             let now = Local::now();
@@ -3684,6 +4649,14 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
             sync_check_needed = false;
         }
 
+        if let Ok(Some(next_sched_dl_ms)) = inner.db.next_pending_scheduled_download_ms_async().await
+        {
+            earliest_schedule_wake_ms = Some(match earliest_schedule_wake_ms {
+                Some(cur) => cur.min(next_sched_dl_ms),
+                None => next_sched_dl_ms,
+            });
+        }
+
         // Compute dynamic next wake duration (0 Hz idle sleep when nothing is running or scheduled).
         let mut sleep_dur: Option<Duration> = if any_running_queue {
             Some(tick_dur)
@@ -3691,19 +4664,20 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
             None
         };
 
-        if sleep_dur.is_none() {
+        if let Some(sched_ms) = earliest_schedule_wake_ms {
+            let delta_ms = (sched_ms - now_ms).max(0).saturating_add(5) as u64;
+            let cand = Duration::from_millis(delta_ms)
+                .max(Duration::from_millis(25))
+                .min(Duration::from_secs(30));
+            sleep_dur = Some(sleep_dur.map_or(cand, |cur| cur.min(cand)));
+        }
+
+        if sleep_dur.is_none() || !any_running_queue {
             if has_recurring_schedule {
                 // Recurring wall-clock windows have 1-minute resolution; wake at least every 15s
                 // (or sooner if `scheduler_tick_ms` is configured larger/smaller).
                 let until_next_min_ms = (60_000 - (now_ms.rem_euclid(60_000))).clamp(250, 15_000);
                 let cand = Duration::from_millis(until_next_min_ms as u64).max(tick_dur);
-                sleep_dur = Some(cand);
-            }
-            if let Some(sched_ms) = earliest_schedule_wake_ms {
-                let delta_ms = (sched_ms - now_ms).max(0) as u64;
-                let cand = Duration::from_millis(delta_ms)
-                    .max(tick_dur)
-                    .min(Duration::from_secs(30));
                 sleep_dur = Some(sleep_dur.map_or(cand, |cur| cur.min(cand)));
             }
             if let Some(sync_ms) = cached_next_sync_ms {
@@ -3964,18 +4938,28 @@ async fn execute_sync_item(
         });
     }
 
-    let client = match inner.default_proxy() {
+    let prev_record = if let Some(prev_id) = item.last_download_id {
+        inner.db.load_download_async(prev_id).await.ok().flatten()
+    } else {
+        None
+    };
+    let (prev_headers, prev_cookies, prev_proxy) = match prev_record.as_ref() {
+        Some(prev) => (prev.headers.clone(), prev.cookies.clone(), prev.proxy.clone()),
+        None => (HashMap::new(), Vec::new(), None),
+    };
+    let eff_proxy = prev_proxy.clone().or_else(|| inner.default_proxy());
+
+    let client = match eff_proxy {
         Some(ref p) => build_http_client_with_proxy(Some(p))?,
         None => inner.client.clone(),
     };
+    let vault = inner.db.vault()?;
 
     // Determine whether the previously downloaded file still exists locally
     let local_exists = if let Some(ref fname) = item.filename {
         crate::storage::file::to_windows_extended_path(&Path::new(&item.save_dir).join(fname))
             .is_file()
-    } else if let Some(prev_id) = item.last_download_id
-        && let Ok(Some(prev)) = inner.db.load_download_async(prev_id).await
-    {
+    } else if let Some(ref prev) = prev_record {
         crate::storage::file::to_windows_extended_path(
             &Path::new(&prev.summary.save_dir).join(&prev.summary.filename),
         )
@@ -3985,7 +4969,16 @@ async fn execute_sync_item(
     };
 
     let now_ms = Utc::now().timestamp_millis();
-    let check_res = crate::sync::check_url_freshness(&client, &item, local_exists).await;
+    let check_res = crate::sync::check_url_freshness_with_context(
+        &client,
+        &item,
+        local_exists,
+        eff_proxy.as_ref(),
+        Some(&vault),
+        &prev_headers,
+        &prev_cookies,
+    )
+    .await;
 
     match check_res {
         Ok(probe) => {
@@ -4023,6 +5016,9 @@ async fn execute_sync_item(
             params.filename_override = item.filename.clone();
             params.save_dir_override = Some(item.save_dir.clone());
             params.queue_id = item.queue_id.clone();
+            params.headers = prev_headers;
+            params.cookies = prev_cookies;
+            params.proxy = prev_proxy;
             params.start_mode = StartMode::Paused;
             params.conflict_policy = ConflictPolicy::Overwrite;
 
@@ -4231,6 +5227,7 @@ fn schedule_debounced_idle_trim(inner: Arc<EngineInner>, delay: Duration) {
         }
         let still_idle = inner.running.lock().ok().is_some_and(|g| g.is_empty());
         if still_idle {
+            inner.maybe_teardown_idle_torrent_runtime().await;
             inner.db.trim_idle_memory_async().await;
         }
     });
@@ -4269,6 +5266,18 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
 
         if cancelled || grace_tok.is_cancelled() {
             return;
+        }
+
+        if matches!(
+            queue.post_action,
+            PostQueueAction::Sleep
+                | PostQueueAction::Hibernate
+                | PostQueueAction::Shutdown
+                | PostQueueAction::ExitApp
+        ) && let Some(rt) = inner.torrent_runtime.lock().await.as_ref().cloned()
+        {
+            rt.pause_all_seeders(&inner.db, &inner.active_telemetry, &inner.events_tx)
+                .await;
         }
 
         let executor = inner.cfg.power_executor.clone();

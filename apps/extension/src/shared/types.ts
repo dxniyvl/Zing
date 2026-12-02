@@ -10,6 +10,8 @@ export type BypassModifier = "alt" | "ctrl_alt" | "shift" | "none";
 export interface ExtensionConfig {
   enabled: boolean;
   showMediaPill: boolean;
+  captureTorrents: boolean;
+  captureMagnets: boolean;
   bypassModifier: BypassModifier;
   minFileSizeBytes: number;
   interceptExtensions: string[];
@@ -24,12 +26,15 @@ export interface PageLinkItem {
   category: "archives" | "video" | "audio" | "documents" | "programs" | "other";
 }
 
+export type DesktopConnectionState = "connected" | "desktop_closed" | "host_missing";
+
 export interface PopupState {
   config: ExtensionConfig;
   currentHost: string | null;
   currentTabId: number | null;
   currentTabUrl: string | null;
   siteBypassed: boolean;
+  connectionState: DesktopConnectionState;
   desktop: ExtStatusResult | null;
   refreshWatchers: LinkRefreshWatcherInfo[];
   mediaStreams?: MediaManifestSummary[];
@@ -39,9 +44,11 @@ export type ExtensionMessage =
   | { type: "modifier_state"; held: boolean; modifier: BypassModifier }
   | { type: "extract_page_links" }
   | { type: "get_popup_state" }
+  | { type: "launch_desktop" }
   | { type: "update_config"; patch: Partial<ExtensionConfig> }
   | { type: "toggle_site_bypass"; host: string }
   | { type: "quick_send_url"; url: string }
+  | { type: "capture_magnet"; url: string; pageUrl?: string | null }
   | { type: "extract_active_tab_links" }
   | { type: "send_batch_links"; urls: string[]; tabUrl?: string | null }
   | {

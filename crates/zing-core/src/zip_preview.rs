@@ -21,7 +21,7 @@ use crate::net::probe::{
     ParsedContentRange, apply_request_headers, parse_content_range, probe_url_with_context,
     send_http_with_auth,
 };
-use crate::storage::file::{finalize_part_file, part_path_for};
+use crate::storage::file::{finalize_part_file, part_path_for, to_windows_extended_path};
 use crate::storage::vault::CredentialVault;
 
 const EOCD_SIG: u32 = 0x0605_4B50;
@@ -155,8 +155,9 @@ pub fn validate_zip_entry_path(name: &str) -> Result<PathBuf, CoreError> {
 /// and any existing symlink component that escapes `root_dir`.
 pub fn resolve_confined_zip_path(root_dir: &Path, entry_name: &str) -> Result<PathBuf, CoreError> {
     let rel = validate_zip_entry_path(entry_name)?;
-    std::fs::create_dir_all(root_dir)?;
-    let canonical_root = std::fs::canonicalize(root_dir)?;
+    let ext_root = to_windows_extended_path(root_dir);
+    std::fs::create_dir_all(&ext_root)?;
+    let canonical_root = std::fs::canonicalize(&ext_root)?;
 
     let mut current = canonical_root.clone();
     for comp in rel.components() {
@@ -164,7 +165,8 @@ pub fn resolve_confined_zip_path(root_dir: &Path, entry_name: &str) -> Result<Pa
             Component::Normal(seg) => {
                 current.push(seg);
                 // Use `symlink_metadata` so even dangling symlinks / NTFS junctions are caught.
-                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                let ext_current = to_windows_extended_path(&current);
+                if let Ok(meta) = std::fs::symlink_metadata(&ext_current) {
                     if meta.file_type().is_symlink() {
                         return Err(CoreError::ZipPreview(format!(
                             "ZIP entry '{entry_name}' traverses symlink component"
@@ -180,7 +182,7 @@ pub fn resolve_confined_zip_path(root_dir: &Path, entry_name: &str) -> Result<Pa
                             )));
                         }
                     }
-                    let canonical_cur = std::fs::canonicalize(&current)?;
+                    let canonical_cur = std::fs::canonicalize(&ext_current)?;
                     if !canonical_cur.starts_with(&canonical_root) {
                         return Err(CoreError::ZipPreview(format!(
                             "ZIP entry '{entry_name}' escapes extraction root via symlink"
@@ -456,7 +458,7 @@ pub async fn extract_zip_entry(
     }
 
     if entry.is_dir {
-        std::fs::create_dir_all(dest_path)?;
+        std::fs::create_dir_all(to_windows_extended_path(dest_path))?;
         return Ok(0);
     }
 
@@ -545,7 +547,7 @@ pub async fn extract_zip_entry(
     //    into a `spawn_blocking` streaming decoder + `BufWriter` + incremental CRC-32 hasher
     //    (constant ~512 KiB RAM even for multi-GB ZIP64 entries; prevents ZIP-bomb OOM).
     if let Some(parent) = dest_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::create_dir_all(to_windows_extended_path(parent)).await?;
     }
     let part_path = part_path_for(dest_path);
 
@@ -560,7 +562,7 @@ pub async fn extract_zip_entry(
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&part_path_c)?;
+            .open(to_windows_extended_path(&part_path_c))?;
         let mut writer = BufWriter::with_capacity(DECOMPRESS_BUF_BYTES, out_file);
         let mut hasher = crc32fast::Hasher::new();
         let mut chan_reader = ChannelReader::new(rx);
@@ -715,11 +717,11 @@ pub async fn extract_zip_entry(
     let (written_bytes, actual_crc) = match (decode_res, stream_res) {
         // Surface decoder errors (e.g. ZIP bomb guard) first when decoder aborted early.
         (Err(dec_err), _) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
             return Err(dec_err);
         }
         (Ok(_), Err(st_err)) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
             return Err(st_err);
         }
         (Ok(res), Ok(())) => res,
@@ -727,7 +729,7 @@ pub async fn extract_zip_entry(
 
     // 4. Verify CRC-32 integrity before exposing destination path.
     if actual_crc != entry.crc32 {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = tokio::fs::remove_file(to_windows_extended_path(&part_path)).await;
         return Err(CoreError::ChecksumMismatch {
             expected: format!("{:08x}", entry.crc32),
             actual: format!("{actual_crc:08x}"),

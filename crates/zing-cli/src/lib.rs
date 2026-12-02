@@ -5,15 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zing_core::ipc_server::serve_named_pipe;
 use zing_core::net::proxy::parse_proxy_url;
+use zing_core::torrent::preview::MAX_TORRENT_BYTES;
+use zing_core::torrent::{is_magnet_uri, is_torrent_file_url};
 use zing_core::{DownloadEngine, EngineConfig};
 use zing_ipc::{
     AddDownloadParams, ClientKind, DownloadState, DownloadSummary, IpcError, PipeClient,
-    SingleInstanceGuard, StartMode, ZipArchivePreview, default_mutex_name, default_pipe_name,
+    SingleInstanceGuard, StartMode, TorrentPreview, TorrentSelection, ZipArchivePreview,
+    default_mutex_name, default_pipe_name,
 };
 
 use crate::args::{
@@ -37,6 +42,7 @@ pub enum CliOutcome {
     },
     Listed(Vec<DownloadSummary>),
     ZipPreviewed(ZipArchivePreview),
+    TorrentPreviewed(TorrentPreview),
     DaemonExited,
     NoOp,
 }
@@ -123,6 +129,22 @@ pub async fn run_from_env() -> Result<()> {
                     );
                 }
             }
+            CliOutcome::TorrentPreviewed(preview) => {
+                println!(
+                    "Torrent '{}' (info_hash={}, total={} bytes, files={}, private={})",
+                    preview.name,
+                    preview.info_hash,
+                    preview.total_bytes,
+                    preview.files.len(),
+                    preview.private_torrent
+                );
+                if !preview.trackers.is_empty() {
+                    println!("  Trackers: {}", preview.trackers.join(", "));
+                }
+                for f in preview.files {
+                    println!("  [{:03}] {:12}  {}", f.index, f.size_bytes, f.path);
+                }
+            }
             CliOutcome::DaemonExited | CliOutcome::NoOp => {}
         }
     }
@@ -130,16 +152,40 @@ pub async fn run_from_env() -> Result<()> {
     Ok(())
 }
 
+/// Computes the deterministic IPC pipe name for a CLI invocation:
+/// - explicit `--pipe` wins
+/// - `--db <path>` without `--pipe` derives an isolated pipe derived from the DB path so custom
+///   `daemon` instances never collide with the primary `zing.engine.v1` pipe
+/// - otherwise falls back to [`default_pipe_name`].
+pub fn resolve_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&Path>) -> String {
+    if let Some(p) = pipe_arg {
+        return p.to_string();
+    }
+    if let Some(db) = db_arg {
+        let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        return format!(r"\\.\pipe\zing.engine.db.{}", &digest[..16]);
+    }
+    default_pipe_name()
+}
+
 /// Core CLI command dispatcher: enforces single-instance ownership via `SingleInstanceGuard`
 /// before ever opening SQLite headlessly, and retries Named Pipe IPC on both `ERROR_PIPE_BUSY`
 /// and `ERROR_FILE_NOT_FOUND` whenever another Zing instance already holds the mutex.
 pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
-    let pipe_name = args.pipe_name.clone().unwrap_or_else(default_pipe_name);
+    if args.add_only && args.wait && !args.start_main_queue {
+        bail!(
+            "--wait cannot be combined with --add-only (/a) unless --start-main-queue (/s) is also specified"
+        );
+    }
+    let pipe_name = resolve_pipe_name(args.pipe_name.as_deref(), args.db_path.as_deref());
     let db_path = args.db_path.clone().unwrap_or_else(default_db_path);
     let default_save_dir = args
         .local_path
         .clone()
-        .unwrap_or_else(default_downloads_dir);
+        .unwrap_or_else(zing_core::storage::file::default_downloads_dir);
     let mutex_name = mutex_name_for(&args, &pipe_name);
     let transfer_timeout = args.timeout_secs.map(Duration::from_secs);
 
@@ -176,7 +222,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
     // Validate arguments early before acquiring mutex or opening IPC/SQLite when possible.
     if args.command.is_none()
-        && args.url.is_none()
+        && args.target_url().is_none()
         && !args.start_main_queue
         && args.limit.is_none()
         && !args.quit_after_done
@@ -186,12 +232,11 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
 
     // Acquire either an active IPC connection to the running daemon OR the exclusive OS mutex
     // for headless SQLite access. Never open SQLite while another instance holds the mutex!
-    let skip_pipe_probe = args.db_path.is_some() && args.pipe_name.is_none();
     let route = resolve_execution_route(
         &mutex_name,
         &pipe_name,
         DAEMON_CONNECT_RETRY_TIMEOUT,
-        skip_pipe_probe,
+        false,
     )
     .await?;
 
@@ -260,11 +305,6 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                                 transfer_timeout,
                             )
                             .await?;
-                            if args.quit_after_done {
-                                let _ = ipc_client
-                                    .call(ClientKind::Cli, "system.shutdown", json!({}))
-                                    .await;
-                            }
                             if done.state == DownloadState::Error {
                                 let detail = done
                                     .error
@@ -272,6 +312,11 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                                     .map(|e| e.message.as_str())
                                     .unwrap_or("download failed");
                                 bail!("Download {uuid} failed: {detail}");
+                            }
+                            if args.quit_after_done {
+                                let _ = ipc_client
+                                    .call(ClientKind::Cli, "system.shutdown", json!({}))
+                                    .await;
                             }
                         }
                         Ok(CliOutcome::ForwardedOverIpc {
@@ -359,6 +404,43 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                     Ok(CliOutcome::ZipPreviewed(preview))
                 }
             },
+            CliSubcommand::TorrentPreview { input } => {
+                let (preview_url, torrent_b64) = read_torrent_preview_input(input).await?;
+                match route {
+                    ExecutionRoute::Ipc(ipc_client) => {
+                        let res = ipc_client
+                            .call(
+                                ClientKind::Cli,
+                                "torrent.preview",
+                                json!({
+                                    "input": preview_url,
+                                    "torrent_base64": torrent_b64,
+                                }),
+                            )
+                            .await?;
+                        let preview: TorrentPreview = serde_json::from_value(res)?;
+                        Ok(CliOutcome::TorrentPreviewed(preview))
+                    }
+                    ExecutionRoute::Headless(guard) => {
+                        let mut cfg = EngineConfig::new(db_path, default_save_dir);
+                        if let Some(proxy_raw) = &args.proxy {
+                            cfg.default_proxy = Some(parse_proxy_url(proxy_raw)?);
+                        }
+                        let engine = DownloadEngine::new_with_guard(cfg, guard)?;
+                        let preview = engine
+                            .preview_torrent_async(
+                                preview_url,
+                                torrent_b64,
+                                Default::default(),
+                                Vec::new(),
+                                None,
+                            )
+                            .await?;
+                        engine.shutdown_graceful().await;
+                        Ok(CliOutcome::TorrentPreviewed(preview))
+                    }
+                }
+            }
             CliSubcommand::Daemon => unreachable!(),
         };
     }
@@ -368,28 +450,45 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         Some(raw) => parse_rate_limit(raw)?,
         None => None,
     };
+    let resolved_policy = args.resolve_seeding_policy()?;
+    let target_url = args.target_url().map(ToOwned::to_owned);
 
-    if args.url.is_none() && !args.start_main_queue {
-        if args.limit.is_some()
-            && let ExecutionRoute::Ipc(ref ipc_client) = route
-        {
-            ipc_client
-                .call(
-                    ClientKind::Cli,
-                    "download.set_speed_limit",
-                    json!({ "bps": speed_limit_bps }),
-                )
-                .await?;
-            if args.quit_after_done {
-                let _ = ipc_client
-                    .call(ClientKind::Cli, "system.shutdown", json!({}))
-                    .await;
-            }
-            return Ok(CliOutcome::ForwardedOverIpc {
-                method: "download.set_speed_limit".to_string(),
-                download_id: None,
-                started_ids: Vec::new(),
-            });
+    if target_url.is_none() && !args.start_main_queue {
+        if args.limit.is_some() {
+            return match route {
+                ExecutionRoute::Ipc(ipc_client) => {
+                    ipc_client
+                        .call(
+                            ClientKind::Cli,
+                            "download.set_speed_limit",
+                            json!({ "bps": speed_limit_bps }),
+                        )
+                        .await?;
+                    if args.quit_after_done {
+                        let _ = ipc_client
+                            .call(ClientKind::Cli, "system.shutdown", json!({}))
+                            .await;
+                    }
+                    Ok(CliOutcome::ForwardedOverIpc {
+                        method: "download.set_speed_limit".to_string(),
+                        download_id: None,
+                        started_ids: Vec::new(),
+                    })
+                }
+                ExecutionRoute::Headless(guard) => {
+                    let cfg = EngineConfig::new(db_path.clone(), default_save_dir);
+                    let engine = DownloadEngine::new_with_guard(cfg, guard)?;
+                    engine
+                        .update_settings_async(json!({ "global_speed_limit_bps": speed_limit_bps }))
+                        .await?;
+                    engine.shutdown_graceful().await;
+                    Ok(CliOutcome::ExecutedHeadless {
+                        download_id: None,
+                        final_state: None,
+                        started_ids: Vec::new(),
+                    })
+                }
+            };
         }
         if args.quit_after_done {
             return match route {
@@ -409,8 +508,9 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         bail!("No download URL (/d), queue action (/s), or subcommand specified. Run with --help.");
     }
 
-    let add_params = if let Some(url) = &args.url {
-        let mut p = AddDownloadParams::new(url.clone());
+    let add_params = if let Some(raw_target) = target_url {
+        let (effective_url, torrent_base64) = resolve_torrent_add_input(&raw_target).await?;
+        let mut p = AddDownloadParams::new(effective_url.clone());
         p.save_dir_override = args
             .local_path
             .as_ref()
@@ -427,6 +527,24 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
             None => None,
         };
         p.ftp_mode = parse_ftp_mode(&args.ftp_mode)?;
+        if torrent_base64.is_some()
+            || is_magnet_uri(&effective_url)
+            || is_torrent_file_url(&effective_url)
+            || args.has_torrent_flags()
+        {
+            p.torrent_selection = Some(TorrentSelection {
+                info_hash: None,
+                selected_file_indices: if args.files.is_empty() {
+                    None
+                } else {
+                    Some(args.files.clone())
+                },
+                torrent_base64,
+                seeding_policy: resolved_policy,
+                sequential: args.sequential,
+                preview_token: None,
+            });
+        }
         // Always keep `StartMode::Queue` when `/a` is specified (even alongside `/s`) so
         // `queue.start` enforces `max_concurrent` rather than bypassing the queue cap.
         p.start_mode = if args.add_only {
@@ -504,7 +622,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         terminal_error = Some(format!("Download {id} failed: {detail}"));
                     }
                 }
-                if args.quit_after_done {
+                if args.quit_after_done && terminal_error.is_none() {
                     let _ = ipc_client
                         .call(ClientKind::Cli, "system.shutdown", json!({}))
                         .await;
@@ -687,7 +805,7 @@ async fn poll_remote_until_terminal(
         {
             bail!("timed out waiting for remote download {id}");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -719,8 +837,76 @@ async fn poll_remote_queue_until_idle(
         {
             bail!("timed out waiting for remote queue '{queue_id}' to become idle");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+async fn read_local_torrent_b64(path: &Path) -> Result<(String, String)> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("failed to access torrent file '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("torrent path is not a file: '{}'", path.display());
+    }
+    if meta.len() == 0 {
+        bail!("torrent file is empty: '{}'", path.display());
+    }
+    if meta.len() > MAX_TORRENT_BYTES as u64 {
+        bail!(
+            "torrent file exceeds {} MiB limit: '{}'",
+            MAX_TORRENT_BYTES / (1024 * 1024),
+            path.display()
+        );
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("failed to read torrent file '{}'", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.torrent")
+        .replace(['\\', '/', '\0'], "_");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok((name, b64))
+}
+
+fn looks_like_remote_or_magnet(raw: &str) -> bool {
+    let t = raw.trim();
+    is_magnet_uri(t)
+        || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("ftp://"))
+        || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("ftps://"))
+        || t.get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("torrent://"))
+}
+
+async fn resolve_torrent_add_input(raw: &str) -> Result<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if looks_like_remote_or_magnet(trimmed) {
+        return Ok((trimmed.to_string(), None));
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
+        let (name, b64) = read_local_torrent_b64(path).await?;
+        return Ok((format!("torrent://local/{name}"), Some(b64)));
+    }
+    Ok((trimmed.to_string(), None))
+}
+
+async fn read_torrent_preview_input(raw: &str) -> Result<(Option<String>, Option<String>)> {
+    let trimmed = raw.trim();
+    if looks_like_remote_or_magnet(trimmed) {
+        return Ok((Some(trimmed.to_string()), None));
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
+        let (_name, b64) = read_local_torrent_b64(path).await?;
+        return Ok((None, Some(b64)));
+    }
+    Ok((Some(trimmed.to_string()), None))
 }
 
 fn mutex_name_for(args: &CliArgs, pipe_name: &str) -> String {
@@ -767,12 +953,6 @@ fn default_db_path() -> PathBuf {
     let custom_env = std::env::var("ZING_DATA_DIR").ok();
     let exe_path = std::env::current_exe().ok();
     resolve_data_dir_from(custom_env.as_deref(), exe_path.as_deref()).join("state.db")
-}
-
-fn default_downloads_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Downloads"))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 fn sanitize_mutex_suffix(raw: &str) -> String {

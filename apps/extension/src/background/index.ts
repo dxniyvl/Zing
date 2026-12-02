@@ -20,15 +20,18 @@ import {
   normalizeExtractorWatchUrl,
   parseContentRangeTotalBytes,
 } from "../shared/media-sniffer";
-import { nativeHost } from "../shared/native";
+import { nativeHost, NativeHostError } from "../shared/native";
 import {
   DEFAULT_EXTENSION_CONFIG,
   isHostBypassed,
+  isMagnetUri,
+  isTorrentCandidate,
   normalizeDomain,
   shouldInterceptDownload,
 } from "../shared/rules";
 import type {
   BypassModifier,
+  DesktopConnectionState,
   ExtensionConfig,
   ExtensionMessage,
   PageLinkItem,
@@ -43,6 +46,7 @@ const IS_FIREFOX =
 interface CachedRequestHeaders {
   headers: Record<string, string>;
   tabId: number;
+  incognito: boolean | null;
   capturedAt: number;
 }
 
@@ -64,18 +68,110 @@ const recentHeaders = new Map<string, CachedRequestHeaders>();
 const HEADER_CACHE_TTL_MS = 60_000;
 const MAX_STREAMS_PER_TAB = 24;
 const APPEARANCE_CACHE_TTL_MS = 5 * 60_000;
+const DESKTOP_OFFLINE_COOLDOWN_MS = 20_000;
+const WATCHER_BG_REFRESH_TTL_MS = 30_000;
 const TAB_MEDIA_SESSION_KEY = "zing.ext.tab_media";
+const EXT_STATE_SESSION_KEY = "zing.ext.session_state";
 const modifierHeldByTab = new Map<number, { held: boolean; modifier: BypassModifier }>();
 const processedDownloadIds = new Set<number>();
 const mediaStreamsByTab = new Map<number, Map<string, MediaManifestSummary>>();
 const incognitoTabIds = new Set<number>();
+const normalTabIds = new Set<number>();
 const mediaMimeByUrl = new Map<string, { mime: string; tabId: number }>();
 const inFlightMediaKeys = new Set<string>();
 let mediaSessionHydrated = false;
+let extSessionHydrated = false;
 let cachedDesktopTheme = "system";
 let cachedDesktopAccent = "#71717A";
 let lastAppearanceRefreshMs = 0;
+let lastWatchersSyncMs = 0;
+let desktopOfflineUntil = 0;
 let persistSessionTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface PersistedExtensionSessionState {
+  cachedDesktopTheme?: string;
+  cachedDesktopAccent?: string;
+  lastAppearanceRefreshMs?: number;
+  activeRefreshWatchers?: LinkRefreshWatcherInfo[];
+  desktopOfflineUntil?: number;
+}
+
+async function hydrateExtensionSessionState(): Promise<void> {
+  if (extSessionHydrated) return;
+  extSessionHydrated = true;
+  const session = getSessionStorage();
+  if (!session) return;
+  try {
+    const data = await session.get(EXT_STATE_SESSION_KEY);
+    const raw = data?.[EXT_STATE_SESSION_KEY] as PersistedExtensionSessionState | undefined;
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.cachedDesktopTheme === "string" && raw.cachedDesktopTheme) {
+      cachedDesktopTheme = raw.cachedDesktopTheme;
+    }
+    if (typeof raw.cachedDesktopAccent === "string" && raw.cachedDesktopAccent) {
+      cachedDesktopAccent = raw.cachedDesktopAccent;
+    }
+    if (typeof raw.lastAppearanceRefreshMs === "number") {
+      lastAppearanceRefreshMs = raw.lastAppearanceRefreshMs;
+    }
+    if (typeof raw.desktopOfflineUntil === "number") {
+      desktopOfflineUntil = raw.desktopOfflineUntil;
+    }
+    if (Array.isArray(raw.activeRefreshWatchers)) {
+      const now = Date.now();
+      activeRefreshWatchers = raw.activeRefreshWatchers.filter(
+        (w) => w && (w.expires_at_ms <= 0 || w.expires_at_ms > now)
+      );
+    }
+  } catch {
+    // Ignore session storage errors in restricted contexts
+  }
+}
+
+function persistExtensionSessionState(): void {
+  const session = getSessionStorage();
+  if (!session) return;
+  const payload: PersistedExtensionSessionState = {
+    cachedDesktopTheme,
+    cachedDesktopAccent,
+    lastAppearanceRefreshMs,
+    activeRefreshWatchers,
+    desktopOfflineUntil,
+  };
+  void session.set({ [EXT_STATE_SESSION_KEY]: payload }).catch(() => {});
+}
+
+function isDesktopOfflineCooldownActive(): boolean {
+  return Date.now() < desktopOfflineUntil;
+}
+
+function markDesktopOfflineCooldown(): void {
+  desktopOfflineUntil = Date.now() + DESKTOP_OFFLINE_COOLDOWN_MS;
+  persistExtensionSessionState();
+}
+
+function clearDesktopOfflineCooldown(): void {
+  if (desktopOfflineUntil !== 0) {
+    desktopOfflineUntil = 0;
+    persistExtensionSessionState();
+  }
+}
+
+nativeHost.setStatusHooks({
+  onReachable: clearDesktopOfflineCooldown,
+  onDesktopClosed: markDesktopOfflineCooldown,
+});
+
+function updateTabIncognitoCache(tab?: Tabs.Tab | null): void {
+  if (!tab || tab.id == null || tab.id < 0) return;
+  if (tab.incognito) {
+    incognitoTabIds.add(tab.id);
+    normalTabIds.delete(tab.id);
+  } else {
+    normalTabIds.add(tab.id);
+    incognitoTabIds.delete(tab.id);
+  }
+}
 
 interface SessionStorageLike {
   get(key: string): Promise<Record<string, unknown>>;
@@ -165,6 +261,8 @@ function addStreamToTabMap(
 }
 
 async function refreshDesktopAppearanceCache(): Promise<void> {
+  await hydrateExtensionSessionState();
+  if (isDesktopOfflineCooldownActive()) return;
   const now = Date.now();
   if (now - lastAppearanceRefreshMs < APPEARANCE_CACHE_TTL_MS) return;
   lastAppearanceRefreshMs = now;
@@ -172,8 +270,35 @@ async function refreshDesktopAppearanceCache(): Promise<void> {
     const status = await nativeHost.getStatus();
     if (status?.theme) cachedDesktopTheme = status.theme;
     if (status?.accent_hex) cachedDesktopAccent = status.accent_hex;
+    persistExtensionSessionState();
   } catch {
     // Keep last known theme/accent
+  }
+}
+
+async function showActionErrorBadge(tabId: number | undefined, reason: string): Promise<void> {
+  try {
+    const actionApi =
+      browser.action ??
+      (browser as unknown as { browserAction?: typeof browser.action }).browserAction;
+    if (!actionApi) return;
+    await actionApi.setBadgeText({ text: "!", tabId });
+    await actionApi.setBadgeBackgroundColor({ color: "#EF4444", tabId });
+    await actionApi.setTitle({ title: `Zing: ${reason}`, tabId });
+    setTimeout(() => {
+      void (async () => {
+        try {
+          if (tabId != null && tabId >= 0) {
+            await updateTabBadge(tabId);
+          } else {
+            await actionApi.setBadgeText({ text: "" });
+          }
+          await actionApi.setTitle({ title: "Zing Download Manager", tabId });
+        } catch {}
+      })();
+    }, 4000);
+  } catch {
+    // Ignore action badge errors
   }
 }
 
@@ -273,6 +398,7 @@ async function handleObservedMediaResponse(
     let tab: Tabs.Tab | null = null;
     try {
       tab = await browser.tabs.get(details.tabId);
+      updateTabIncognitoCache(tab);
     } catch {
       return;
     }
@@ -287,11 +413,12 @@ async function handleObservedMediaResponse(
     }
     if (isHostBypassed(host, config.bypassDomains)) return;
 
+    await hydrateExtensionSessionState();
     const headerEntry = getTabRequestHeaders(details.tabId, details.url);
     const cookies = await collectCookiesForUrl(details.url, tab);
 
     let summary: MediaManifestSummary;
-    if (streamKind === "hls" || streamKind === "dash") {
+    if ((streamKind === "hls" || streamKind === "dash") && !isDesktopOfflineCooldownActive()) {
       try {
         summary = await nativeHost.reportMediaStream({
           tab_id: details.tabId,
@@ -356,7 +483,8 @@ async function probeExtractorWatchPage(
   inFlightMediaKeys.add(flightKey);
 
   try {
-    await hydrateTabMediaStreams();
+    await Promise.all([hydrateTabMediaStreams(), hydrateExtensionSessionState()]);
+    if (isDesktopOfflineCooldownActive()) return;
     let tabMap = mediaStreamsByTab.get(tabId);
     if (tabMap?.has(normalizedUrl)) {
       await notifyTabMediaStreams(tabId);
@@ -366,6 +494,7 @@ async function probeExtractorWatchPage(
     let tab: Tabs.Tab | null = null;
     try {
       tab = await browser.tabs.get(tabId);
+      updateTabIncognitoCache(tab);
     } catch {
       return;
     }
@@ -437,11 +566,16 @@ function purgeTabTransientCaches(tabId: number) {
   }
 }
 
+browser.tabs.onCreated.addListener((tab) => {
+  updateTabIncognitoCache(tab);
+});
+
 browser.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await hydrateTabMediaStreams();
     mediaStreamsByTab.delete(tabId);
     incognitoTabIds.delete(tabId);
+    normalTabIds.delete(tabId);
     modifierHeldByTab.delete(tabId);
     purgeTabTransientCaches(tabId);
     await persistTabMediaStreams();
@@ -449,6 +583,7 @@ browser.tabs.onRemoved.addListener((tabId) => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  updateTabIncognitoCache(tab);
   if (changeInfo.url) {
     const nextUrl = changeInfo.url;
     void (async () => {
@@ -507,12 +642,18 @@ async function saveConfig(patch: Partial<ExtensionConfig>): Promise<ExtensionCon
   return next;
 }
 
-async function syncRefreshWatchers(): Promise<LinkRefreshWatcherInfo[]> {
+async function syncRefreshWatchers(force = false): Promise<LinkRefreshWatcherInfo[]> {
+  await hydrateExtensionSessionState();
+  if (!force && isDesktopOfflineCooldownActive()) {
+    return activeRefreshWatchers;
+  }
   try {
     const res = await nativeHost.getRefreshWatchers();
     activeRefreshWatchers = res.watchers ?? [];
+    lastWatchersSyncMs = Date.now();
+    persistExtensionSessionState();
   } catch {
-    // Desktop may be closed or disconnected; keep empty safely
+    // Desktop may be closed or disconnected; keep cached watchers safely
   }
   return activeRefreshWatchers;
 }
@@ -561,9 +702,14 @@ function recordRequestHeaders(
       break; // Map iterates in insertion order
     }
   }
+  const incognito = incognitoTabIds.has(tabId)
+    ? true
+    : normalTabIds.has(tabId)
+    ? false
+    : null;
   const key = headerCacheKey(tabId, url);
   recentHeaders.delete(key);
-  recentHeaders.set(key, { headers: captured, tabId, capturedAt: now });
+  recentHeaders.set(key, { headers: captured, tabId, incognito, capturedAt: now });
   if (recentHeaders.size > HEADER_CACHE_MAX) {
     const oldestKey = recentHeaders.keys().next().value;
     if (oldestKey) recentHeaders.delete(oldestKey);
@@ -613,7 +759,9 @@ async function collectCookiesForUrl(
 async function resolveActiveTab(): Promise<Tabs.Tab | null> {
   try {
     const tabs = await browser.tabs.query({ active: true, lastFocusedWindow: true });
-    return tabs[0] ?? null;
+    const tab = tabs[0] ?? null;
+    updateTabIncognitoCache(tab);
+    return tab;
   } catch {
     return null;
   }
@@ -633,15 +781,22 @@ async function findDownloadContextAndHeaders(
     }
   }
 
-  // Otherwise scan recentHeaders strictly within the same incognito context (newest first).
+  // Otherwise scan recentHeaders strictly within the same incognito context (newest first),
+  // skipping mismatched incognito entries without issuing sequential `browser.tabs.get` calls.
   const entries = Array.from(recentHeaders.entries()).reverse();
   for (const [key, entry] of entries) {
     const colon = key.indexOf(":");
     if (colon < 0) continue;
     const entryUrl = key.slice(colon + 1);
     if (!urls.includes(entryUrl)) continue;
+    if (entry.incognito !== null && entry.incognito !== itemIncognito) continue;
+    if (activeTab?.id === entry.tabId && Boolean(activeTab.incognito) === itemIncognito) {
+      return { tab: activeTab, headerEntry: entry };
+    }
     try {
       const candidateTab = await browser.tabs.get(entry.tabId);
+      updateTabIncognitoCache(candidateTab);
+      entry.incognito = Boolean(candidateTab.incognito);
       if (Boolean(candidateTab.incognito) === itemIncognito) {
         return { tab: candidateTab, headerEntry: entry };
       }
@@ -664,13 +819,22 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
   const effectiveUrl = item.finalUrl || item.url;
   if (!effectiveUrl || !/^(https?|ftps?):\/\//i.test(effectiveUrl)) return false;
 
-  const config = await loadConfig();
-  await syncRefreshWatchers();
+  await hydrateExtensionSessionState();
+  if (isDesktopOfflineCooldownActive()) return false;
 
-  const { tab, headerEntry } = await findDownloadContextAndHeaders(
-    [effectiveUrl, item.url],
-    Boolean(item.incognito)
-  );
+  const [config, { tab, headerEntry }] = await Promise.all([
+    loadConfig(),
+    findDownloadContextAndHeaders([effectiveUrl, item.url], Boolean(item.incognito)),
+  ]);
+
+  // Opportunistically refresh armed watchers in the background without blocking onDeterminingFilename.
+  if (
+    activeRefreshWatchers.length > 0 &&
+    Date.now() - lastWatchersSyncMs > WATCHER_BG_REFRESH_TTL_MS &&
+    !isDesktopOfflineCooldownActive()
+  ) {
+    void syncRefreshWatchers(false);
+  }
 
   const modState = tab?.id != null ? modifierHeldByTab.get(tab.id) : undefined;
   const isModifierHeld = Boolean(
@@ -712,8 +876,13 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
         cookies
       );
       tookOver = true;
-      await syncRefreshWatchers();
+      void syncRefreshWatchers(true);
     } else {
+      const isTorrent = isTorrentCandidate(
+        effectiveUrl,
+        suggestedName,
+        item.mime ?? null
+      );
       const payload: ExtInterceptParams = {
         url: item.url,
         final_url: item.finalUrl || null,
@@ -728,7 +897,7 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
         request_headers: requestHeaders,
         cookies,
         ephemeral_session: isEphemeral,
-        ui_behavior: "auto_start",
+        ui_behavior: isTorrent ? "prompt_dialog" : "auto_start",
       };
       const ack = await nativeHost.interceptDownload(payload);
       tookOver = ack.action === "take_over" || ack.action === "matched_refresh";
@@ -747,19 +916,23 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
 }
 
 async function sendSingleUrlFromContext(url: string, tab?: Tabs.Tab): Promise<void> {
-  let protocol: string;
-  try {
-    protocol = new URL(url).protocol.toLowerCase();
-  } catch {
-    return;
+  const magnet = isMagnetUri(url);
+  if (!magnet) {
+    let protocol: string;
+    try {
+      protocol = new URL(url).protocol.toLowerCase();
+    } catch {
+      return;
+    }
+    if (protocol !== "http:" && protocol !== "https:" && protocol !== "ftp:" && protocol !== "ftps:") {
+      return;
+    }
   }
-  if (protocol !== "http:" && protocol !== "https:" && protocol !== "ftp:" && protocol !== "ftps:") {
-    return;
-  }
-  const cookies = await collectCookiesForUrl(url, tab);
+  const cookies = magnet ? [] : await collectCookiesForUrl(url, tab);
   const headers: Record<string, string> = {};
-  if (tab?.url) headers["Referer"] = tab.url;
+  if (!magnet && tab?.url) headers["Referer"] = tab.url;
 
+  const isTorrent = magnet || isTorrentCandidate(url);
   await nativeHost.interceptDownload({
     url,
     tab_url: tab?.url ?? null,
@@ -769,7 +942,7 @@ async function sendSingleUrlFromContext(url: string, tab?: Tabs.Tab): Promise<vo
     request_headers: headers,
     cookies,
     ephemeral_session: Boolean(tab?.incognito),
-    ui_behavior: "auto_start",
+    ui_behavior: isTorrent ? "prompt_dialog" : "auto_start",
   });
 }
 
@@ -876,11 +1049,26 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.downloads?.onDetermin
   });
 }
 
+const BATCH_CHUNK_SIZE = 50;
+
+async function addItemsInBatches(items: AddDownloadParams[]): Promise<string[]> {
+  const addedIds: string[] = [];
+  for (let i = 0; i < items.length; i += BATCH_CHUNK_SIZE) {
+    const chunk = items.slice(i, i + BATCH_CHUNK_SIZE);
+    const res = await nativeHost.addBatch(chunk);
+    addedIds.push(...res.added_ids);
+  }
+  return addedIds;
+}
+
 browser.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "zing-download-link") {
     const targetUrl = info.linkUrl || info.srcUrl;
     if (targetUrl) {
-      sendSingleUrlFromContext(targetUrl, tab).catch(() => {});
+      sendSingleUrlFromContext(targetUrl, tab).catch((err) => {
+        const msg = err instanceof Error ? err.message : "Failed to reach Zing";
+        void showActionErrorBadge(tab?.id, msg);
+      });
     }
   } else if (info.menuItemId === "zing-download-all" && tab?.id != null) {
     extractLinksFromTab(tab.id)
@@ -901,14 +1089,18 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
           start_mode: "queue",
           ephemeral_session: Boolean(tab.incognito),
         }));
-        await nativeHost.addBatch(items);
+        await addItemsInBatches(items);
       })
-      .catch(() => {});
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : "Failed to send batch to Zing";
+        void showActionErrorBadge(tab.id, msg);
+      });
   }
 });
 
 const POPUP_ONLY_MESSAGE_TYPES = new Set<string>([
   "get_popup_state",
+  "launch_desktop",
   "update_config",
   "toggle_site_bypass",
   "quick_send_url",
@@ -936,6 +1128,7 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
   return (async () => {
     switch (msg.type) {
       case "get_popup_state": {
+        await hydrateExtensionSessionState();
         const config = await loadConfig();
         const tab = await resolveActiveTab();
         let host: string | null = null;
@@ -948,15 +1141,26 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           } catch {}
         }
         let desktop = null;
+        let connectionState: DesktopConnectionState = "desktop_closed";
         try {
           desktop = await nativeHost.getStatus();
           activeRefreshWatchers = desktop.refresh_watchers ?? [];
-        } catch {
+          lastWatchersSyncMs = Date.now();
+          connectionState = "connected";
+        } catch (err) {
           desktop = null;
+          connectionState =
+            err instanceof NativeHostError && err.kind === "host_missing"
+              ? "host_missing"
+              : "desktop_closed";
         }
         await hydrateTabMediaStreams();
-        if (desktop?.theme) cachedDesktopTheme = desktop.theme;
+        if (desktop?.theme) {
+          cachedDesktopTheme = desktop.theme;
+          lastAppearanceRefreshMs = Date.now();
+        }
         if (desktop?.accent_hex) cachedDesktopAccent = desktop.accent_hex;
+        persistExtensionSessionState();
         const mediaStreams =
           tab?.id != null ? Array.from(mediaStreamsByTab.get(tab.id)?.values() ?? []) : [];
         const state: PopupState = {
@@ -965,11 +1169,17 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           currentTabId: tab?.id ?? null,
           currentTabUrl: tab?.url ?? null,
           siteBypassed: isHostBypassed(host, config.bypassDomains),
+          connectionState,
           desktop,
           refreshWatchers: activeRefreshWatchers,
           mediaStreams,
         };
         return state;
+      }
+
+      case "launch_desktop": {
+        await nativeHost.focusUi("main");
+        return { ok: true };
       }
 
       case "update_config": {
@@ -1004,6 +1214,51 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         return { ok: true };
       }
 
+      case "capture_magnet": {
+        if (!isMagnetUri(msg.url)) {
+          return { ok: false, fallback: true };
+        }
+        const config = await loadConfig();
+        if (!config.enabled || !config.captureMagnets) {
+          return { ok: false, fallback: true };
+        }
+        const tab = sender.tab ?? (await resolveActiveTab());
+        const tabUrl = sender.tab?.url ?? msg.pageUrl ?? tab?.url ?? null;
+        let host: string | null = null;
+        if (tabUrl) {
+          try {
+            host = new URL(tabUrl).hostname;
+          } catch {}
+        }
+        if (isHostBypassed(host, config.bypassDomains)) {
+          return { ok: false, fallback: true };
+        }
+        const tabId = sender.tab?.id ?? tab?.id;
+        const modState = tabId != null ? modifierHeldByTab.get(tabId) : undefined;
+        if (modState?.held && config.bypassModifier !== "none" && modState.modifier === config.bypassModifier) {
+          return { ok: false, fallback: true };
+        }
+        try {
+          const ack = await nativeHost.interceptDownload({
+            url: msg.url,
+            tab_url: tabUrl,
+            tab_title: sender.tab?.title ?? tab?.title ?? null,
+            referrer: tabUrl,
+            user_agent: navigator.userAgent,
+            request_headers: {},
+            cookies: [],
+            ephemeral_session: Boolean(sender.tab?.incognito ?? tab?.incognito),
+            ui_behavior: "prompt_dialog",
+          });
+          if (ack.action === "take_over" || ack.action === "matched_refresh") {
+            return { ok: true };
+          }
+          return { ok: false, fallback: true };
+        } catch {
+          return { ok: false, fallback: true };
+        }
+      }
+
       case "extract_active_tab_links": {
         const tab = await resolveActiveTab();
         if (!tab?.id) {
@@ -1029,8 +1284,8 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           start_mode: "queue",
           ephemeral_session: Boolean(tab?.incognito),
         }));
-        const res = await nativeHost.addBatch(items);
-        return { ok: true, count: res.added_ids.length };
+        const addedIds = await addItemsInBatches(items);
+        return { ok: true, count: addedIds.length };
       }
 
       case "page_url_changed": {
@@ -1052,7 +1307,7 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
       }
 
       case "get_tab_media_streams": {
-        await hydrateTabMediaStreams();
+        await Promise.all([hydrateTabMediaStreams(), hydrateExtensionSessionState()]);
         const tabId = sender.tab?.id;
         const config = await loadConfig();
         const streams =
@@ -1063,7 +1318,8 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           tabId != null &&
           streams.length === 0 &&
           sender.tab?.url &&
-          isExtractorWatchUrl(sender.tab.url)
+          isExtractorWatchUrl(sender.tab.url) &&
+          !isDesktopOfflineCooldownActive()
         ) {
           void probeExtractorWatchPage(tabId, sender.tab.url, sender.tab.title ?? null);
         }
@@ -1150,3 +1406,12 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
 });
 
 loadConfig().catch(() => {});
+hydrateExtensionSessionState().catch(() => {});
+if (browser.tabs?.query) {
+  browser.tabs
+    .query({})
+    .then((tabs) => {
+      for (const t of tabs) updateTabIncognitoCache(t);
+    })
+    .catch(() => {});
+}

@@ -862,9 +862,13 @@ pub fn build_tls_connector_with_roots(extra_ca_der: &[Vec<u8>]) -> Result<TlsCon
                 let _ = root_store.add(cert);
             }
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("valid default rustls TLS protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
             TlsConnector::from(Arc::new(cfg))
         });
         return Ok(connector.clone());
@@ -885,9 +889,13 @@ pub fn build_tls_connector_with_roots(extra_ca_der: &[Vec<u8>]) -> Result<TlsCon
             .map_err(|e| CoreError::Ftp(format!("invalid extra CA certificate: {e}")))?;
     }
 
-    let cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| CoreError::Ftp(format!("invalid TLS protocol configuration: {e}")))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
@@ -1297,9 +1305,14 @@ async fn download_ftp_with_options_and_session(
 fn is_ftp_conn_limit_err(err: &CoreError) -> bool {
     match err {
         CoreError::Ftp(msg) => {
-            msg.contains("(421)") || msg.contains("(530)") || msg.contains("greeting 421")
+            let lower = msg.to_ascii_lowercase();
+            msg.contains("(421)")
+                || msg.contains("(530)")
+                || msg.contains("greeting 421")
+                || lower.contains("too many")
+                || lower.contains("max connections")
+                || lower.contains("connection limit")
         }
-        CoreError::Network(_) | CoreError::Io(_) => true,
         _ => false,
     }
 }
@@ -1592,6 +1605,13 @@ async fn run_ftp_segment_worker(
     if req_start > 0 {
         let (r_code, r_msg) = session.cmd(&format!("REST {req_start}"), cancel).await?;
         if r_code != 350 {
+            if worker_idx > 0
+                && (r_code == 421 || r_code == 530)
+                && claim_step_down(live_cnt)
+            {
+                pool.requeue_segment(seg.clone());
+                return Ok(FtpWorkerStep::SteppedDown);
+            }
             return Err(CoreError::Ftp(format!(
                 "FTP server rejected REST {req_start} ({r_code}): {r_msg}"
             )));
@@ -1618,7 +1638,18 @@ async fn run_ftp_segment_worker(
         )));
     }
 
-    let mut data_stream = session.finalize_data_stream(opener, vault, cancel).await?;
+    let mut data_stream = match session.finalize_data_stream(opener, vault, cancel).await {
+        Ok(ds) => ds,
+        Err(err)
+            if worker_idx > 0
+                && is_ftp_conn_limit_err(&err)
+                && claim_step_down(live_cnt) =>
+        {
+            pool.requeue_segment(seg.clone());
+            return Ok(FtpWorkerStep::SteppedDown);
+        }
+        Err(err) => return Err(err),
+    };
     let cur_active = active_cnt.fetch_add(1, Ordering::AcqRel) + 1;
     telemetry.active_connections.store(cur_active, Ordering::Relaxed);
     guard.counted = true;

@@ -28,6 +28,7 @@ zing-core.workspace = true
 zing-ipc.workspace = true
 
 anyhow.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 reqwest.workspace = true

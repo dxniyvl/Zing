@@ -13,6 +13,7 @@ pub mod nmh_installer;
 pub mod scheduler;
 pub mod storage;
 pub mod sync;
+pub mod torrent;
 pub mod zip_preview;
 
 pub use engine::{DownloadEngine, EngineConfig};

@@ -1,3 +1,50 @@
+# Zing v1.2.0 (`v1.2.0`)
+
+Integrated **BitTorrent & Magnet** downloading, **Scalable UI (`80%–150%`)**, **Windows 10 Solid theme fallback**, and comprehensive security, concurrency, privacy, and reliability upgrades for **Zing** (Windows 10/11 x64).
+
+## What's New in v1.2.0
+
+### Integrated BitTorrent & Magnet Support (`librqbit` v9.1)
+- **Native `.torrent` & `magnet:` transfers**: Lazy-initialized statically linked `librqbit` engine (`rust-tls`, zero OpenSSL/GPL runtime dependencies), supporting selective file picking, DHT/PEX/UPnP, sequential download order, pause/resume with fastresume, configurable upload rate limits, and seeding policies (`stop_at100`, `seed_until_ratio`, `seed_until_time`, `unlimited`).
+- **Desktop & Browser Integration**: Interactive `TorrentPreviewModal`, 4-tab `InspectorDrawer` (**Pieces** map, **Files**, **Peers & Trackers**, **Limits & Seeding**), **Settings -> Torrents**, opt-in per-user `.torrent` and `magnet:` Windows associations with clean uninstaller restoration, Clipboard/Drop Basket magnet capture, and browser extension `.torrent`/`magnet:` interception with `isTrusted` click protection.
+
+### Scalable UI & Windows 10 Appearance Improvements
+- **Scalable UI (`80%–150%`)**: Added an **Interface Scale** slider (`Settings -> Appearance`) backed by crisp native WebView2 zoom (`getCurrentWebview().setZoom(...)`), requestAnimationFrame preview updates, persistent `ui_scale_percent`, and quick `Reset (100%)`.
+- **Windows 10 Solid Theme Fallback**: Automatically activates the crisp **Solid** theme fallback on Windows 10 (`build < 22000`) and greys out/disables Windows 11-only **Mica** and **Acrylic** controls in **Settings** and the appearance popover.
+
+### Hardening & Reliability Fixes
+- **Strict Ephemeral / Incognito Isolation**: `ephemeral_session: true` transfers (HTTP, HLS/DASH, magnet previews, and torrents) remain strictly in memory with zero SQLite, `.bitv`/fastresume, or event-bus URL/filename leaks.
+- **Multi-Track Media & IPC Stability**: Retained `.merged_idx` markers cleanly until post-mux scratch cleanup on multi-track HLS/DASH resume, fixed cold-start boot event ordering, hardened Named Pipe concurrency and fast-fail health probes, and added non-intrusive error toasts for failed desktop RPC actions.
+- **Sync Auth/Proxy, CLI & Browser NMH Fixes**: Routed periodic URL sync freshness checks through `send_http_with_auth` with proxy & DPAPI vault credentials; added headless standalone `--limit` persistence, DB-scoped derived `--pipe` names, Windows Known Folder Downloads resolution, and per-browser Chromium NMH manifest isolation.
+
+---
+
+## Which File Should I Download?
+
+| File | Recommended For | Notes |
+| :--- | :--- | :--- |
+| **`Zing_1.2.0_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing_1.2.0_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing-v1.2.0-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `tools\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
+| **`Zing-Extension-v1.2.0-chrome.zip`** | Chrome / Edge / Brave | Standalone unpacked MV3 extension archive (also included inside all desktop packages under `extension\`). |
+| **`Zing-Extension-v1.2.0-firefox.xpi`** | Firefox 140+ | Standalone Firefox WebExtension package (also included inside all desktop packages under `extension\`). |
+| **`SHA256SUMS.txt`** | Checksum verification | SHA-256 hashes for the installer, portable, and extension release assets. |
+
+---
+
+## Windows SmartScreen & SHA-256 Verification
+
+```powershell
+Get-FileHash .\Zing_1.2.0_x64-setup.exe -Algorithm SHA256
+```
+
+Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.1.0</summary>
+
 # Zing v1.1.0
 
 Bundled stripped LGPL **FFmpeg 9.1** and **QuickJS-NG (`qjs.exe`)**, smaller on-demand media setup (`yt-dlp` only ~23 MB), and reliability updates for **Zing** (Windows 10/11 x64).
@@ -53,6 +100,8 @@ This software uses code of FFmpeg licensed under the LGPLv2.1, and its source ca
 - **FFmpeg 9.1 (stripped shared build + LGPL `libmp3lame`)**: Licensed under **GNU LGPL v2.1+** — matching source tarballs (`ffmpeg-9.1.tar.xz`, `lame-3.100.tar.gz`), `COPYING.LGPLv2.1`, `COPYING`, `NOTICE.txt`, and `MEDIA_TOOLS_SHA256SUMS.txt` are published alongside this release at [github.com/dxniyvl/Zing/releases/tag/v1.1.0](https://github.com/dxniyvl/Zing/releases/tag/v1.1.0).
 - **QuickJS-NG (`qjs.exe`)**: Licensed under the **MIT License** ([github.com/quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs)).
 - **yt-dlp** (downloaded on demand): Released into the public domain (**The Unlicense**).
+
+</details>
 
 ---
 

@@ -136,24 +136,40 @@ pub fn current_user_sid() -> String {
         .collect()
 }
 
-/// Returns the default per-user Windows Named Pipe path: `\\.\pipe\zing-ipc-v1-<UserSID>`.
+/// Returns the default per-user, per-session Windows Named Pipe path:
+/// `\\.\pipe\zing-ipc-v1-<UserSID>-s<SessionID>`.
 pub fn default_pipe_name() -> String {
-    format!(r"\\.\pipe\zing-ipc-v1-{}", current_user_sid())
+    #[cfg(windows)]
+    {
+        format!(
+            r"\\.\pipe\zing-ipc-v1-{}-s{}",
+            current_user_sid(),
+            windows_impl::current_session_id()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(r"\\.\pipe\zing-ipc-v1-{}", current_user_sid())
+    }
 }
 
-/// Returns the default per-user Windows Named Mutex name: `Local\Zing.Instance.<UserSID>`.
+/// Returns the default per-user, per-session Windows Named Mutex name: `Local\Zing.Instance.<UserSID>`.
 pub fn default_mutex_name() -> String {
     format!(r"Local\Zing.Instance.{}", current_user_sid())
 }
 
 #[cfg(windows)]
-pub use windows_impl::{PipeClient, PipeServer, SingleInstanceGuard};
+pub use windows_impl::{
+    PipeClient, PipePeerInfo, PipeServer, SingleInstanceGuard, query_pipe_peer_info,
+};
 
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError,
@@ -164,12 +180,75 @@ mod windows_impl {
         SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenSessionId, TokenUser,
     };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcess, OpenProcessToken,
+        CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
+
+    pub(super) fn current_session_id() -> u32 {
+        // SAFETY: Standard Win32 token query for `TokenSessionId` into a `u32` buffer.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return 0;
+            }
+            let mut session_id: u32 = 0;
+            let mut needed: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenSessionId,
+                (&mut session_id as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 { 0 } else { session_id }
+        }
+    }
+
+    /// OS-verified identity of a connected Windows Named Pipe client process.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PipePeerInfo {
+        pub pid: u32,
+        pub exe_path: Option<PathBuf>,
+    }
+
+    /// Queries the connecting Named Pipe peer's PID (`GetNamedPipeClientProcessId`) and
+    /// full executable image path (`QueryFullProcessImageNameW`).
+    pub fn query_pipe_peer_info(stream: &NamedPipeServer) -> Option<PipePeerInfo> {
+        let mut pid: u32 = 0;
+        // SAFETY: `stream` is a live `NamedPipeServer` handle and `pid` is a valid out-pointer.
+        let ok = unsafe { GetNamedPipeClientProcessId(stream.as_raw_handle() as HANDLE, &mut pid) };
+        if ok == 0 || pid == 0 {
+            return None;
+        }
+        let exe_path = query_process_image_path(pid);
+        Some(PipePeerInfo { pid, exe_path })
+    }
+
+    fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+        // SAFETY: Opens the target PID with minimal `PROCESS_QUERY_LIMITED_INFORMATION` rights,
+        // queries its Win32 image path into a stack buffer, and closes the handle before returning.
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 4096];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(proc_handle);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let os = std::ffi::OsString::from_wide(&buf[..len as usize]);
+            Some(PathBuf::from(os))
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -280,20 +359,24 @@ mod windows_impl {
         }
     }
 
-    /// Multi-client Windows Named Pipe IPC server.
+    /// Multi-client Windows Named Pipe IPC server maintaining a standby listening handle
+    /// so concurrent CLI/NMH clients never experience a zero-handle gap across `accept()`.
     pub struct PipeServer {
         pipe_name: String,
         next_instance: NamedPipeServer,
+        standby_instance: NamedPipeServer,
     }
 
     impl PipeServer {
-        /// Binds the initial Named Pipe instance at `pipe_name`.
+        /// Binds the initial two Named Pipe instances at `pipe_name`.
         pub fn bind(pipe_name: impl Into<String>) -> std::io::Result<Self> {
             let pipe_name = pipe_name.into();
             let first = create_secured_pipe_instance(&pipe_name, true)?;
+            let second = create_secured_pipe_instance(&pipe_name, false)?;
             Ok(Self {
                 pipe_name,
                 next_instance: first,
+                standby_instance: second,
             })
         }
 
@@ -301,24 +384,99 @@ mod windows_impl {
             &self.pipe_name
         }
 
-        /// Waits for the next client connection and immediately pre-creates the following
-        /// pipe instance so concurrent CLI/NMH clients never see `ERROR_FILE_NOT_FOUND`.
+        /// Waits for the next client connection while keeping `standby_instance` listening at
+        /// all times so concurrent CLI/NMH clients never observe `ERROR_FILE_NOT_FOUND`.
         pub async fn accept(&mut self) -> std::io::Result<NamedPipeServer> {
-            self.next_instance.connect().await?;
-            let replacement = create_secured_pipe_instance(&self.pipe_name, false)?;
-            Ok(std::mem::replace(&mut self.next_instance, replacement))
+            let connect_res = self.next_instance.connect().await;
+            let mut replacement_res = create_secured_pipe_instance(&self.pipe_name, false);
+            if replacement_res.is_err() {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    replacement_res = create_secured_pipe_instance(&self.pipe_name, false);
+                    if replacement_res.is_ok() {
+                        break;
+                    }
+                }
+            }
+            let replacement = replacement_res?;
+            let next_listening = std::mem::replace(&mut self.standby_instance, replacement);
+            let current = std::mem::replace(&mut self.next_instance, next_listening);
+            connect_res?;
+            Ok(current)
         }
     }
 
-    /// Windows Named Pipe RPC client.
+    const MAX_POOLED_STREAMS: usize = 8;
+    const POOLED_STREAM_MAX_IDLE: Duration = Duration::from_secs(25);
+
+    struct PooledPipeStream {
+        stream: tokio::net::windows::named_pipe::NamedPipeClient,
+        last_used: std::time::Instant,
+    }
+
+    /// Windows Named Pipe RPC client with a bounded pool of reusable persistent streams.
+    #[derive(Clone)]
     pub struct PipeClient {
         pipe_name: String,
+        pool: std::sync::Arc<std::sync::Mutex<Vec<PooledPipeStream>>>,
+    }
+
+    const DEFAULT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn is_idempotent_rpc_method(method: &str) -> bool {
+        matches!(
+            method,
+            "system.ping"
+                | "system.focus_ui"
+                | "ext.get_status"
+                | "ext.get_refresh_watchers"
+                | "download.get"
+                | "download.list"
+                | "download.inspect"
+                | "download.probe"
+                | "queue.list"
+                | "zip.preview"
+                | "torrent.preview"
+                | "media.probe_manifest"
+                | "media.probe_playlist"
+        )
+    }
+
+    enum StreamSendOutcome {
+        Ok(Value),
+        Rpc(RpcError),
+        WriteIo(std::io::Error),
+        PostWriteIo(std::io::Error),
+        Other(IpcError),
     }
 
     impl PipeClient {
         pub fn new(pipe_name: impl Into<String>) -> Self {
             Self {
                 pipe_name: pipe_name.into(),
+                pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn pop_pooled_stream(&self) -> Option<tokio::net::windows::named_pipe::NamedPipeClient> {
+            let mut guard = self.pool.lock().ok()?;
+            while let Some(entry) = guard.pop() {
+                if entry.last_used.elapsed() < POOLED_STREAM_MAX_IDLE {
+                    return Some(entry.stream);
+                }
+            }
+            None
+        }
+
+        fn return_pooled_stream(&self, stream: tokio::net::windows::named_pipe::NamedPipeClient) {
+            if let Ok(mut guard) = self.pool.lock() {
+                guard.retain(|e| e.last_used.elapsed() < POOLED_STREAM_MAX_IDLE);
+                if guard.len() < MAX_POOLED_STREAMS {
+                    guard.push(PooledPipeStream {
+                        stream,
+                        last_used: std::time::Instant::now(),
+                    });
+                }
             }
         }
 
@@ -331,8 +489,15 @@ mod windows_impl {
             method: impl Into<String>,
             params: Value,
         ) -> Result<Value, IpcError> {
-            self.call_with_retry_options(client, method, params, Duration::from_secs(3), true)
-                .await
+            self.call_with_retry_options(
+                client,
+                method,
+                params,
+                Duration::from_secs(3),
+                true,
+                DEFAULT_RPC_READ_TIMEOUT,
+            )
+            .await
         }
 
         /// Sends a single RPC request with an explicit connection retry timeout.
@@ -343,8 +508,86 @@ mod windows_impl {
             params: Value,
             timeout: Duration,
         ) -> Result<Value, IpcError> {
-            self.call_with_retry_options(client, method, params, timeout, true)
-                .await
+            self.call_with_retry_options(
+                client,
+                method,
+                params,
+                timeout,
+                true,
+                timeout.max(DEFAULT_RPC_READ_TIMEOUT),
+            )
+            .await
+        }
+
+        /// Sends a single RPC request failing immediately (`<1ms`) on `ERROR_FILE_NOT_FOUND`
+        /// while still retrying transient `ERROR_PIPE_BUSY` up to `busy_timeout`.
+        pub async fn call_fast_fail(
+            &self,
+            client: ClientKind,
+            method: impl Into<String>,
+            params: Value,
+            busy_timeout: Duration,
+        ) -> Result<Value, IpcError> {
+            self.call_with_retry_options(
+                client,
+                method,
+                params,
+                busy_timeout,
+                false,
+                busy_timeout.max(Duration::from_secs(12)),
+            )
+            .await
+        }
+
+        async fn send_on_stream(
+            stream: &mut tokio::net::windows::named_pipe::NamedPipeClient,
+            client: ClientKind,
+            method: &str,
+            params: &Value,
+            read_timeout: Duration,
+        ) -> StreamSendOutcome {
+            let (req_id, req_msg) = WireMessage::request(client, method, params.clone());
+            if let Err(err) = write_frame(stream, &req_msg).await {
+                return match err {
+                    IpcError::Io(io_err) => StreamSendOutcome::WriteIo(io_err),
+                    other => StreamSendOutcome::Other(other),
+                };
+            }
+
+            let read_res = match tokio::time::timeout(read_timeout, read_frame(stream)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return StreamSendOutcome::PostWriteIo(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out after {}ms awaiting reply for '{method}'",
+                            read_timeout.as_millis()
+                        ),
+                    ));
+                }
+            };
+
+            match read_res {
+                Ok(Some(WireMessage::Res {
+                    id,
+                    ok: true,
+                    result,
+                    ..
+                })) if id == req_id => StreamSendOutcome::Ok(result.unwrap_or(Value::Null)),
+                Ok(Some(WireMessage::Res {
+                    id,
+                    ok: false,
+                    error: Some(err),
+                    ..
+                })) if id == req_id => StreamSendOutcome::Rpc(err),
+                Ok(None) => StreamSendOutcome::PostWriteIo(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "named pipe closed by peer",
+                )),
+                Ok(Some(_)) => StreamSendOutcome::Other(IpcError::UnexpectedFrame),
+                Err(IpcError::Io(io_err)) => StreamSendOutcome::PostWriteIo(io_err),
+                Err(other) => StreamSendOutcome::Other(other),
+            }
         }
 
         async fn call_with_retry_options(
@@ -354,37 +597,57 @@ mod windows_impl {
             params: Value,
             timeout: Duration,
             retry_not_found: bool,
+            read_timeout: Duration,
         ) -> Result<Value, IpcError> {
-            let mut stream = self.connect_with_retry(timeout, retry_not_found).await?;
-            let (req_id, req_msg) = WireMessage::request(client, method, params);
-            write_frame(&mut stream, &req_msg).await?;
+            let method = method.into();
+            if let Some(mut pooled) = self.pop_pooled_stream() {
+                match Self::send_on_stream(&mut pooled, client, &method, &params, read_timeout).await
+                {
+                    StreamSendOutcome::Ok(val) => {
+                        self.return_pooled_stream(pooled);
+                        return Ok(val);
+                    }
+                    StreamSendOutcome::Rpc(err) => {
+                        self.return_pooled_stream(pooled);
+                        return Err(IpcError::Rpc(err));
+                    }
+                    // Pre-write IO failure: request was never transmitted, safe to retry any method.
+                    StreamSendOutcome::WriteIo(_) => {}
+                    // Post-write EOF/reset on pooled pipe: only safe to retry idempotent reads.
+                    StreamSendOutcome::PostWriteIo(io_err) => {
+                        if !is_idempotent_rpc_method(&method) {
+                            return Err(IpcError::Io(io_err));
+                        }
+                    }
+                    StreamSendOutcome::Other(other) => return Err(other),
+                }
+            }
 
-            match read_frame(&mut stream).await? {
-                Some(WireMessage::Res {
-                    id,
-                    ok: true,
-                    result,
-                    ..
-                }) if id == req_id => Ok(result.unwrap_or(Value::Null)),
-                Some(WireMessage::Res {
-                    id,
-                    ok: false,
-                    error: Some(err),
-                    ..
-                }) if id == req_id => Err(IpcError::Rpc(err)),
-                _ => Err(IpcError::UnexpectedFrame),
+            let mut stream = self.connect_with_retry(timeout, retry_not_found).await?;
+            match Self::send_on_stream(&mut stream, client, &method, &params, read_timeout).await {
+                StreamSendOutcome::Ok(val) => {
+                    self.return_pooled_stream(stream);
+                    Ok(val)
+                }
+                StreamSendOutcome::Rpc(err) => {
+                    self.return_pooled_stream(stream);
+                    Err(IpcError::Rpc(err))
+                }
+                StreamSendOutcome::WriteIo(io_err) | StreamSendOutcome::PostWriteIo(io_err) => {
+                    Err(IpcError::Io(io_err))
+                }
+                StreamSendOutcome::Other(other) => Err(other),
             }
         }
 
         /// Probes whether a Zing server is currently listening on this Named Pipe without
         /// waiting for a non-existent pipe to appear (retries `ERROR_PIPE_BUSY` only).
         pub async fn is_running(&self) -> bool {
-            self.call_with_retry_options(
+            self.call_fast_fail(
                 ClientKind::Cli,
                 "system.ping",
                 Value::Object(Default::default()),
-                Duration::from_millis(250),
-                false,
+                Duration::from_millis(150),
             )
             .await
             .is_ok()
@@ -399,6 +662,7 @@ mod windows_impl {
                 Value::Object(Default::default()),
                 timeout,
                 true,
+                timeout.max(DEFAULT_RPC_READ_TIMEOUT),
             )
             .await
             .map(|_| ())
@@ -410,20 +674,27 @@ mod windows_impl {
             retry_not_found: bool,
         ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, IpcError> {
             let deadline = tokio::time::Instant::now() + timeout;
-            let mut backoff_ms = 15u64;
+            let mut not_found_backoff_ms = 15u64;
+            let mut busy_backoff_ms = 2u64;
             loop {
                 match ClientOptions::new().open(&self.pipe_name) {
                     Ok(client) => return Ok(client),
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(IpcError::Io(e));
+                        }
+                        tokio::time::sleep(Duration::from_millis(busy_backoff_ms)).await;
+                        busy_backoff_ms = (busy_backoff_ms * 2).min(10);
+                    }
                     Err(e)
-                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                            || (retry_not_found
-                                && e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)) =>
+                        if retry_not_found
+                            && e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
                     {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(IpcError::Io(e));
                         }
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms + 10).min(50);
+                        tokio::time::sleep(Duration::from_millis(not_found_backoff_ms)).await;
+                        not_found_backoff_ms = (not_found_backoff_ms + 10).min(50);
                     }
                     Err(e) => return Err(IpcError::Io(e)),
                 }
@@ -554,5 +825,102 @@ mod tests {
         assert!(matches!(err, Err(IpcError::AlreadyRunning)));
         drop(g1);
         let _g2 = SingleInstanceGuard::acquire(&name).expect("re-acquire after drop");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_client_fast_fail_and_connection_pool_reuse_and_reconnect() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Fast-fail on ERROR_FILE_NOT_FOUND completes well under 50ms
+        let missing_pipe = format!(r"\\.\pipe\zing-missing-{}", uuid::Uuid::now_v7());
+        let missing_client = PipeClient::new(&missing_pipe);
+        let t0 = std::time::Instant::now();
+        let err = missing_client
+            .call_fast_fail(
+                ClientKind::NmhChrome,
+                "ext.get_status",
+                serde_json::json!({}),
+                Duration::from_millis(150),
+            )
+            .await
+            .expect_err("missing pipe should fail");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "fast-fail took {:?}, expected <50ms",
+            t0.elapsed()
+        );
+        assert!(matches!(err, IpcError::Io(ref io) if io.raw_os_error() == Some(2)));
+
+        // 2. Pooled connection reuse & transparent reconnect on server drop
+        let pipe_name = format!(r"\\.\pipe\zing-pool-test-{}", uuid::Uuid::now_v7());
+        let mut server = PipeServer::bind(&pipe_name).expect("bind test pipe");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let drop_after_next = Arc::new(tokio::sync::Notify::new());
+        let accept_count_srv = accept_count.clone();
+        let drop_signal = drop_after_next.clone();
+
+        let srv_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let mut conn = server.accept().await.expect("accept");
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    tokio::select! {
+                        _ = drop_signal.notified(), if idx == 0 => {
+                            // Drop first persistent connection to simulate idle timeout/restart
+                            break;
+                        }
+                        frame = read_frame(&mut conn) => {
+                            let Ok(Some(WireMessage::Req { id, .. })) = frame else {
+                                break;
+                            };
+                            let reply = WireMessage::ok_response(id, serde_json::json!({ "ok": true }));
+                            if write_frame(&mut conn, &reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let client = PipeClient::new(&pipe_name);
+        for _ in 0..10 {
+            let res = client
+                .call_fast_fail(
+                    ClientKind::NmhChrome,
+                    "system.ping",
+                    serde_json::json!({}),
+                    Duration::from_millis(150),
+                )
+                .await
+                .expect("pooled rpc");
+            assert_eq!(res["ok"], true);
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "10 sequential calls must reuse 1 persistent pipe connection"
+        );
+
+        // Drop the server-side stream; client must transparently reconnect on the next call
+        drop_after_next.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let res_after_drop = client
+            .call_fast_fail(
+                ClientKind::NmhChrome,
+                "system.ping",
+                serde_json::json!({}),
+                Duration::from_millis(250),
+            )
+            .await
+            .expect("transparent reconnect after server drop");
+        assert_eq!(res_after_drop["ok"], true);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 }

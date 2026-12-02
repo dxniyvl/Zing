@@ -22,6 +22,13 @@
           document.documentElement.setAttribute("data-theme", effective);
           var savedBackdrop = localStorage.getItem("zing.backdrop") || "mica";
           document.documentElement.setAttribute("data-backdrop", savedBackdrop);
+          var savedScale = localStorage.getItem("zing.uiScalePercent");
+          if (savedScale) {
+            var parsedScale = Math.min(150, Math.max(80, Math.round(Number(savedScale))));
+            if (!Number.isNaN(parsedScale)) {
+              document.documentElement.setAttribute("data-ui-scale", String(parsedScale));
+            }
+          }
         } catch (_) {}
       })();
     </script>

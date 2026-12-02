@@ -2,19 +2,24 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use zing_ipc::{CategoryKind, FtpMode};
+use zing_ipc::{CategoryKind, FtpMode, SeedingMode, SeedingPolicy};
 
 /// Normalized CLI representation supporting both IDM-style slash flags (`/d`, `/p`, `/f`, `/n`, `/q`, `/s`, `/a`)
 /// and modern long options (`--limit`, `--segments`, `--category`, `--proxy`) and subcommands.
 #[derive(Debug, Parser)]
 #[command(
     about = "Zing Download Manager CLI (IDM-compatible /d /p /f /n /q /s + modern subcommands)",
-    version
+    version,
+    subcommand_precedence_over_arg = true
 )]
 pub struct CliArgs {
-    /// Download URL (also accepted via IDM `/d <URL>`)
+    /// Download URL, magnet URI, or `.torrent` file path (also accepted via IDM `/d <URL>`)
     #[arg(long = "url")]
     pub url: Option<String>,
+
+    /// Optional positional download URL, magnet URI, or local `.torrent` file path
+    #[arg(conflicts_with = "url")]
+    pub input: Option<String>,
 
     /// Destination directory (also accepted via IDM `/p <local_path>`)
     #[arg(long = "path")]
@@ -76,8 +81,81 @@ pub struct CliArgs {
     #[arg(long = "timeout")]
     pub timeout_secs: Option<u64>,
 
+    /// BitTorrent: seed after completion until reaching this upload/download ratio (e.g. `1.5`)
+    #[arg(long = "seed-ratio", conflicts_with = "no_seed")]
+    pub seed_ratio: Option<f64>,
+
+    /// BitTorrent: seed after completion for up to this many seconds
+    #[arg(long = "seed-time", conflicts_with_all = ["no_seed", "seed_ratio"])]
+    pub seed_time: Option<u64>,
+
+    /// BitTorrent: stop immediately upon completing 100% of selected files (`StopAt100`)
+    #[arg(long = "no-seed")]
+    pub no_seed: bool,
+
+    /// BitTorrent: prioritize pieces sequentially from start to end
+    #[arg(long = "sequential")]
+    pub sequential: bool,
+
+    /// BitTorrent: comma-separated zero-based file indices to download (e.g. `0,2,5`)
+    #[arg(long = "files", value_delimiter = ',')]
+    pub files: Vec<u32>,
+
     #[command(subcommand)]
     pub command: Option<CliSubcommand>,
+}
+
+impl CliArgs {
+    /// Returns the explicit `--url`/`/d` argument or positional `<input>` fallback.
+    pub fn target_url(&self) -> Option<&str> {
+        self.url.as_deref().or(self.input.as_deref())
+    }
+
+    /// Returns `true` when any BitTorrent-specific transfer option was passed.
+    pub fn has_torrent_flags(&self) -> bool {
+        self.no_seed
+            || self.seed_ratio.is_some()
+            || self.seed_time.is_some()
+            || self.sequential
+            || !self.files.is_empty()
+    }
+
+    /// Resolves an explicit CLI `--seed-ratio` / `--seed-time` / `--no-seed` policy override.
+    pub fn resolve_seeding_policy(&self) -> Result<Option<SeedingPolicy>> {
+        if self.no_seed {
+            return Ok(Some(SeedingPolicy {
+                mode: SeedingMode::StopAt100,
+                ratio_limit_percent: 100,
+                time_limit_secs: 0,
+            }));
+        }
+        if let Some(ratio) = self.seed_ratio {
+            if !ratio.is_finite() || ratio < 0.0 {
+                bail!("--seed-ratio must be a finite non-negative number (got {ratio})");
+            }
+            let pct = (ratio * 100.0).round() as u32;
+            if pct == 0 {
+                return Ok(Some(SeedingPolicy {
+                    mode: SeedingMode::StopAt100,
+                    ratio_limit_percent: 100,
+                    time_limit_secs: 0,
+                }));
+            }
+            return Ok(Some(SeedingPolicy {
+                mode: SeedingMode::SeedUntilRatio,
+                ratio_limit_percent: pct.clamp(1, 10_000),
+                time_limit_secs: 3600,
+            }));
+        }
+        if let Some(secs) = self.seed_time {
+            return Ok(Some(SeedingPolicy {
+                mode: SeedingMode::SeedUntilTime,
+                ratio_limit_percent: 100,
+                time_limit_secs: secs,
+            }));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,6 +174,8 @@ pub enum CliSubcommand {
     },
     /// Inspect entries inside a remote `.zip` / ZIP64 archive using Range requests
     ZipPreview { url: String },
+    /// Inspect metadata and file list of a `.torrent` file, URL, or `magnet:` URI
+    TorrentPreview { input: String },
     /// Run a headless Zing engine + Named Pipe IPC daemon
     Daemon,
 }
@@ -152,7 +232,8 @@ where
             "/s" => out.push("--start-queue".to_string()),
             "/a" => out.push("--add-only".to_string()),
             "--url" | "--path" | "--filename" | "--db" | "--pipe" | "--limit" | "--segments"
-            | "-c" | "--category" | "--proxy" | "--ftp-mode" | "--timeout" => {
+            | "-c" | "--category" | "--proxy" | "--ftp-mode" | "--timeout" | "--seed-ratio"
+            | "--seed-time" | "--files" => {
                 out.push(token);
                 expect_value = true;
             }
@@ -323,5 +404,68 @@ mod tests {
         assert!(args2.add_only);
         assert!(args2.start_main_queue);
         assert!(args2.quit_after_done);
+    }
+
+    #[test]
+    fn parses_torrent_flags_and_positional_input() {
+        let a1 = parse_cli_args([
+            "zing",
+            "/d",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "--no-seed",
+            "--sequential",
+        ])
+        .expect("parse magnet + --no-seed");
+        assert_eq!(
+            a1.target_url(),
+            Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+        );
+        assert!(a1.no_seed);
+        assert!(a1.sequential);
+        assert_eq!(
+            a1.resolve_seeding_policy().unwrap(),
+            Some(SeedingPolicy {
+                mode: SeedingMode::StopAt100,
+                ratio_limit_percent: 100,
+                time_limit_secs: 0,
+            })
+        );
+
+        let a2 = parse_cli_args([
+            "zing",
+            r"C:\Downloads\ubuntu.torrent",
+            "--seed-ratio",
+            "1.5",
+            "--files",
+            "0,1,4",
+        ])
+        .expect("parse positional torrent + --seed-ratio + --files");
+        assert_eq!(a2.target_url(), Some(r"C:\Downloads\ubuntu.torrent"));
+        assert_eq!(a2.files, vec![0, 1, 4]);
+        assert_eq!(
+            a2.resolve_seeding_policy().unwrap(),
+            Some(SeedingPolicy {
+                mode: SeedingMode::SeedUntilRatio,
+                ratio_limit_percent: 150,
+                time_limit_secs: 3600,
+            })
+        );
+
+        let conflict = parse_cli_args([
+            "zing",
+            "/d",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "--no-seed",
+            "--seed-ratio",
+            "1.5",
+        ]);
+        assert!(conflict.is_err(), "--no-seed must conflict with --seed-ratio");
+
+        let sub = parse_cli_args(["zing", "torrent-preview", r"C:\tmp\test.torrent"])
+            .expect("parse torrent-preview subcommand");
+        assert!(matches!(
+            sub.command,
+            Some(CliSubcommand::TorrentPreview { ref input }) if input == r"C:\tmp\test.torrent"
+        ));
     }
 }

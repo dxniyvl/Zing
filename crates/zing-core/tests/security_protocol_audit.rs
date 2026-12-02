@@ -732,16 +732,19 @@ async fn dpapi_encrypts_sqlite_secrets_ephemeral_mode_redacts_debug_and_strips_u
         .expect("wait ephemeral");
     assert_eq!(eph_done.state, DownloadState::Completed);
 
-    let (eph_src, eph_hb, eph_cb): (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>) = raw_conn
+    use rusqlite::OptionalExtension;
+    let eph_row: Option<String> = raw_conn
         .query_row(
-            "SELECT source_page_url, headers_blob, cookies_blob FROM downloads WHERE id = ?1",
+            "SELECT url FROM downloads WHERE id = ?1",
             rusqlite::params![eph_added.id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.get(0),
         )
+        .optional()
         .expect("query ephemeral row");
-    assert!(eph_src.is_none(), "ephemeral source_page_url must not be persisted");
-    assert!(eph_hb.is_none(), "ephemeral headers_blob must be NULL in SQLite");
-    assert!(eph_cb.is_none(), "ephemeral cookies_blob must be NULL in SQLite");
+    assert!(
+        eph_row.is_none(),
+        "ephemeral download must never be persisted to SQLite downloads table, got {eph_row:?}"
+    );
 
     // Verify server actually received the RAM-only headers & cookies!
     {
@@ -2336,4 +2339,802 @@ async fn filenames_reserved_spaces_overlong_and_quoted_semicolons() {
 
     let _ = stop_tx.send(());
     engine.shutdown_graceful().await;
+}
+
+// ============================================================================
+// 8. P0.1: Ephemeral / Incognito Zero Leaks Across HTTP, HLS, Magnet/Torrent,
+//    Media Probe Cache, Scheduled Downloads, Disk Artifacts, and EventBus
+// ============================================================================
+
+#[tokio::test]
+async fn p0_1_incognito_ephemeral_zero_leaks_across_http_hls_torrent_schedule_and_restart() {
+    use librqbit::spawn_utils::BlockingSpawner;
+    use librqbit::{CreateTorrentOptions, create_torrent};
+    use rusqlite::OptionalExtension;
+    use serde_json::json;
+    use std::sync::atomic::AtomicU16;
+    use zing_core::ipc_server::dispatch_rpc;
+    use zing_ipc::{
+        CreateScheduledDownloadParams, MediaSelection, MediaStreamKind, SeedingMode, SeedingPolicy,
+        TorrentSelection,
+    };
+
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    let seeder_root = tmp.path().join("seeder");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+    std::fs::create_dir_all(&seeder_root).expect("mkdir seeder");
+
+    // 1. Local HTTP + HLS server
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+    let http_addr = listener.local_addr().expect("addr");
+    let http_body = vec![0x42u8; 32 * 1024];
+    let http_body_srv = http_body.clone();
+    let (http_stop_tx, mut http_stop_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut http_stop_rx => break,
+                res = listener.accept() => {
+                    let Ok((stream, _)) = res else { break; };
+                    let body_clone = http_body_srv.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let (ct, payload): (&str, Vec<u8>) = if path == "/secret_hls/master.m3u8" {
+                            (
+                                "application/vnd.apple.mpegurl",
+                                b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\n/secret_hls/media.m3u8\n".to_vec(),
+                            )
+                        } else if path == "/secret_hls/media.m3u8" {
+                            (
+                                "application/vnd.apple.mpegurl",
+                                b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/secret_hls/seg.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                            )
+                        } else if path == "/secret_hls/seg.ts" {
+                            ("video/mp2t", vec![0x47u8; 188 * 4])
+                        } else {
+                            ("application/octet-stream", body_clone)
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = w.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = w.write_all(&payload).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // 2. Local BitTorrent tracker + seeder engine for multi-file torrent & magnet preview
+    let tracker_stop = Arc::new(AtomicBool::new(false));
+    let tracker_port_ref = Arc::new(AtomicU16::new(0));
+    let tracker_stop_srv = Arc::clone(&tracker_stop);
+    let tracker_port_srv = Arc::clone(&tracker_port_ref);
+    let tracker_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tracker");
+    let tracker_addr = tracker_listener.local_addr().expect("tracker addr");
+    let tracker_handle = tokio::spawn(async move {
+        while !tracker_stop_srv.load(Ordering::Acquire) {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_millis(100), tracker_listener.accept()).await
+            else {
+                continue;
+            };
+            let peer_port_ref = Arc::clone(&tracker_port_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let Ok(n) = stream.read(&mut buf[filled..]).await else {
+                        return;
+                    };
+                    if n == 0 || buf[..filled + n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    filled += n;
+                }
+                let port = peer_port_ref.load(Ordering::Acquire);
+                let mut body = Vec::new();
+                if port > 0 {
+                    body.extend_from_slice(b"d8:intervali2e5:peers6:");
+                    body.extend_from_slice(&[127, 0, 0, 1, (port >> 8) as u8, (port & 0xff) as u8]);
+                    body.push(b'e');
+                } else {
+                    body.extend_from_slice(b"d8:intervali1e5:peers0:e");
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    let tracker_url = format!("http://{tracker_addr}/announce");
+
+    let torrent_files_dir = seeder_root.join("src_bundle");
+    std::fs::create_dir_all(torrent_files_dir.join("sub")).unwrap();
+    std::fs::write(torrent_files_dir.join("eph_torrent_f1.bin"), vec![0xAAu8; 64 * 1024]).unwrap();
+    std::fs::write(
+        torrent_files_dir.join("sub/eph_torrent_f2.bin"),
+        vec![0xBBu8; 32 * 1024],
+    )
+    .unwrap();
+    let spawner = BlockingSpawner::new(1);
+    let created = create_torrent(
+        &torrent_files_dir,
+        CreateTorrentOptions {
+            name: Some("ephemeral_secret_bundle"),
+            trackers: vec![tracker_url.clone()],
+            piece_length: Some(16 * 1024),
+        },
+        &spawner,
+    )
+    .await
+    .expect("create multi-file torrent");
+    let info_hash = created.info_hash().as_string();
+    let torrent_bytes = created.as_bytes().expect("torrent bytes");
+    let torrent_file_on_srv = seeder_root.join("seed.torrent");
+    std::fs::write(&torrent_file_on_srv, &torrent_bytes).unwrap();
+
+    let seeder_save = seeder_root.join("downloads");
+    let seeder_bundle_dir = seeder_save.join("ephemeral_secret_bundle");
+    std::fs::create_dir_all(seeder_bundle_dir.join("sub")).unwrap();
+    std::fs::write(seeder_bundle_dir.join("eph_torrent_f1.bin"), vec![0xAAu8; 64 * 1024]).unwrap();
+    std::fs::write(
+        seeder_bundle_dir.join("sub/eph_torrent_f2.bin"),
+        vec![0xBBu8; 32 * 1024],
+    )
+    .unwrap();
+
+    let seeder =
+        DownloadEngine::new(EngineConfig::new(seeder_root.join("seed.db"), seeder_save.clone()))
+            .expect("seeder");
+    seeder
+        .update_settings_async(json!({
+            "auto_route_categories": false,
+            "torrent": {
+                "default_seeding_policy": SeedingPolicy { mode: SeedingMode::Unlimited, ratio_limit_percent: 100, time_limit_secs: 600 },
+                "enable_dht": false,
+                "enable_pex": false,
+                "enable_upnp": false,
+                "max_peers_per_torrent": 20,
+                "sequential_default": false
+            }
+        }))
+        .await
+        .expect("seeder settings");
+    let seed_b64 = B64.encode(&torrent_bytes);
+    let mut seed_p = AddDownloadParams::new(format!("magnet:?xt=urn:btih:{info_hash}"));
+    seed_p.save_dir_override = Some(seeder_save.to_string_lossy().into_owned());
+    seed_p.conflict_policy = zing_ipc::ConflictPolicy::Overwrite;
+    seed_p.start_mode = StartMode::Now;
+    seed_p.torrent_selection = Some(TorrentSelection {
+        info_hash: Some(info_hash.clone()),
+        torrent_base64: Some(seed_b64.clone()),
+        selected_file_indices: None,
+        sequential: false,
+        seeding_policy: Some(SeedingPolicy {
+            mode: SeedingMode::Unlimited,
+            ratio_limit_percent: 100,
+            time_limit_secs: 600,
+        }),
+        preview_token: None,
+    });
+    let seed_added = seeder.add_download_async(seed_p).await.expect("add seeder");
+    // Wait until seeder is seeding and publish its listen port to tracker.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(det) = seeder.inspect_download_async(seed_added.id).await
+            && det.item.state == DownloadState::Completed
+            && det.item.torrent.as_ref().is_some_and(|t| t.seeding)
+            && let Some(listen_port) = seeder.torrent_listen_port_async().await
+            && listen_port > 0
+        {
+            tracker_port_ref.store(listen_port, Ordering::Release);
+            break;
+        }
+        assert!(Instant::now() < deadline, "seeder failed to bind/seed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Target engine under test
+    let engine =
+        DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir.clone())).expect("engine");
+    engine
+        .update_settings_async(json!({
+            "auto_route_categories": false,
+            "torrent": {
+                "default_seeding_policy": SeedingPolicy { mode: SeedingMode::StopAt100, ratio_limit_percent: 0, time_limit_secs: 0 },
+                "enable_dht": false,
+                "enable_pex": false,
+                "enable_upnp": false,
+                "max_peers_per_torrent": 20,
+                "sequential_default": false
+            }
+        }))
+        .await
+        .expect("target settings");
+
+    let mut events_rx = engine.subscribe_events();
+    let collected_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let collected_ref = Arc::clone(&collected_events);
+    let evt_task = tokio::spawn(async move {
+        while let Ok(ev) = events_rx.recv().await {
+            if let Ok(js) = serde_json::to_string(&ev) {
+                collected_ref.lock().unwrap().push(js);
+            }
+        }
+    });
+
+    // A) Ephemeral HTTP transfer
+    let mut http_p = AddDownloadParams::new(format!("http://{http_addr}/secret_token_url.bin"));
+    http_p.filename_override = Some("ephemeral_secret_http.bin".to_string());
+    http_p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    http_p.source_page_url = Some("https://private.example.invalid/secret-page".to_string());
+    http_p.ephemeral_session = true;
+    let http_added = engine.add_download_async(http_p).await.expect("add eph http");
+    assert_eq!(http_added.url, "ephemeral://redacted");
+    assert!(http_added.source_page_url.is_none());
+    let http_done = engine
+        .wait_for_terminal(http_added.id, Duration::from_secs(10))
+        .await
+        .expect("wait eph http");
+    assert_eq!(http_done.state, DownloadState::Completed);
+
+    // B) Ephemeral HLS probe & transfer
+    let hls_url = format!("http://{http_addr}/secret_hls/master.m3u8");
+    let _hls_probe = engine
+        .probe_media_manifest_with_privacy_async(
+            &hls_url,
+            Some(MediaStreamKind::Hls),
+            Some("ephemeral_hls_title"),
+            &HashMap::new(),
+            &[],
+            None,
+            true,
+        )
+        .await
+        .expect("probe eph hls");
+    let mut hls_p = AddDownloadParams::new(&hls_url);
+    hls_p.filename_override = Some("ephemeral_hls_title.mp4".to_string());
+    hls_p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    hls_p.ephemeral_session = true;
+    hls_p.media_selection = Some(MediaSelection {
+        stream_key: "hls_eph".to_string(),
+        video_variant_id: None,
+        audio_track_id: None,
+        subtitle_track_ids: vec![],
+        container: "mp4".to_string(),
+    });
+    let hls_added = engine.add_download_async(hls_p).await.expect("add eph hls");
+    let _hls_done = engine
+        .wait_for_terminal(hls_added.id, Duration::from_secs(10))
+        .await
+        .expect("wait eph hls");
+
+    // Verify media.probe_playlist RPC with ephemeral_session: true does not crash or poison cache.
+    let eph_playlist_url = "https://private.example.invalid/ephemeral_playlist?list=PLsecret";
+    let shutdown_tok = CancellationToken::new();
+    let _ = dispatch_rpc(
+        &engine,
+        "media.probe_playlist",
+        json!({
+            "url": eph_playlist_url,
+            "ephemeral_session": true
+        }),
+        Instant::now(),
+        &shutdown_tok,
+    )
+    .await;
+    assert!(
+        !zing_core::media::ytdlp::ytdlp_info_cache_contains_url_for_test(eph_playlist_url),
+        "ephemeral media.probe_playlist must never populate YTDLP_INFO_CACHE"
+    );
+
+    // C) Ephemeral magnet preview + multi-file torrent transfer
+    let magnet_uri = format!(
+        "magnet:?xt=urn:btih:{info_hash}&dn=ephemeral_secret_bundle&tr={}",
+        urlencoding_pct(&tracker_url)
+    );
+    let preview = engine
+        .preview_torrent_async(
+            Some(magnet_uri.clone()),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("magnet preview");
+    assert_eq!(preview.info_hash, info_hash);
+    assert_eq!(preview.files.len(), 2);
+
+    let mut tor_p = AddDownloadParams::new(magnet_uri);
+    tor_p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    tor_p.ephemeral_session = true;
+    tor_p.torrent_selection = Some(TorrentSelection {
+        info_hash: Some(info_hash.clone()),
+        torrent_base64: Some(seed_b64),
+        selected_file_indices: Some(vec![0, 1]),
+        sequential: false,
+        seeding_policy: None,
+        preview_token: None,
+    });
+    let tor_added = engine.add_download_async(tor_p).await.expect("add eph torrent");
+    assert_eq!(tor_added.url, "ephemeral://redacted");
+    let tor_done = engine
+        .wait_for_terminal(tor_added.id, Duration::from_secs(20))
+        .await
+        .expect("wait eph torrent");
+    assert_eq!(tor_done.state, DownloadState::Completed, "err={:?}", tor_done.error);
+
+    // D) Schedule download userinfo scrubbing
+    let scheduled = engine
+        .schedule_download_async(CreateScheduledDownloadParams {
+            queue_id: "main".to_string(),
+            url: format!("http://sched_user:sched_super_secret@{http_addr}/scheduled.bin"),
+            scheduled_at_ms: 9_999_999_999_999,
+            speed_limit_bps: None,
+        })
+        .await
+        .expect("schedule download");
+    assert!(!scheduled.url.contains("sched_user"));
+    assert!(!scheduled.url.contains("sched_super_secret"));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engine.shutdown_graceful().await;
+    evt_task.abort();
+
+    // Simulate an interrupted ephemeral row left behind on crash and restart engine to verify purge.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        let crash_id = Uuid::now_v7().to_string();
+        raw_conn
+            .execute(
+                "INSERT INTO downloads (id, url, source_page_url, filename, save_dir, part_path, category, queue_id, state, total_bytes, downloaded_bytes, resumable, max_connections, speed_limit_bps, source_kind, etag, last_modified, expected_checksum_json, error_json, headers_json, cookies_json, link_refresh_armed, created_at_ms, completed_at_ms, proxy_blob, ftp_mode, conflict_policy, explicit_save_dir, headers_blob, cookies_blob, ephemeral_session, explicit_category, media_selection_json) \
+                 VALUES (?1, 'ephemeral://redacted', NULL, 'crashed_ephemeral.bin', ?2, '', 'other', 'main', 'downloading', 100, 10, 1, 4, NULL, 'http', NULL, NULL, NULL, NULL, '{}', '[]', 0, 1, NULL, NULL, 'passive', 'rename', 0, NULL, NULL, 1, 0, NULL)",
+                rusqlite::params![crash_id, save_dir.to_string_lossy().into_owned()],
+            )
+            .expect("insert crashed ephemeral row");
+    }
+    let restarted = DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir.clone()))
+        .expect("restart engine");
+    restarted.shutdown_graceful().await;
+
+    // Verify SQLite has ZERO ephemeral rows, URLs, filenames, infohashes, torrent_files, or userinfo.
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("open sqlite verify");
+    let dl_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dl_count, 0, "no ephemeral or crashed rows may survive in downloads");
+    let tor_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tor_count, 0, "no rows may exist in torrents");
+    let tf_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM torrent_files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tf_count, 0, "no rows may exist in torrent_files");
+
+    let sched_url: Option<String> = raw_conn
+        .query_row("SELECT url FROM scheduled_downloads LIMIT 1", [], |r| r.get(0))
+        .optional()
+        .unwrap();
+    let sched_url = sched_url.expect("scheduled row exists");
+    assert!(!sched_url.contains("sched_user") && !sched_url.contains("sched_super_secret"));
+
+    // Verify <data_dir>/torrent/ contains ZERO session.json, .bitv, .torrent, or infohash artifacts.
+    let torrent_data_dir = tmp.path().join("torrent");
+    if torrent_data_dir.exists() {
+        let mut stack = vec![torrent_data_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let s = p.to_string_lossy().to_ascii_lowercase();
+                    assert!(
+                        !s.ends_with(".bitv")
+                            && !s.ends_with(".torrent")
+                            && !s.ends_with("session.json")
+                            && !s.contains(&info_hash.to_ascii_lowercase()),
+                        "forbidden ephemeral torrent artifact found on disk: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify global EventBus logs leaked zero ephemeral filenames, secret URLs, or infohashes.
+    let all_events = collected_events.lock().unwrap().join("\n");
+    for secret in [
+        "ephemeral_secret_http.bin",
+        "secret_token_url",
+        "secret_hls",
+        "ephemeral_hls_title",
+        "eph_torrent_f1.bin",
+        "eph_torrent_f2.bin",
+        "ephemeral_secret_bundle",
+        &info_hash,
+    ] {
+        assert!(
+            !all_events.contains(secret),
+            "EventBus leaked secret '{secret}' in logs: {all_events}"
+        );
+    }
+
+    tracker_stop.store(true, Ordering::Release);
+    tracker_handle.abort();
+    let _ = http_stop_tx.send(());
+    seeder.shutdown_graceful().await;
+}
+
+fn urlencoding_pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 9. P0.2: Named Pipe ClientKind Verification, Tightened NMH Validation, and
+//    Zero-Byte Cross-Origin Refresh Guard
+// ============================================================================
+
+#[tokio::test]
+async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refresh() {
+    use serde_json::json;
+    use zing_core::ipc_server::{dispatch_pipe_rpc, serve_named_pipe};
+    use zing_ipc::{ClientKind, PipeClient};
+
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+    let engine = Arc::new(
+        DownloadEngine::new(EngineConfig::new(db_path, save_dir.clone())).expect("engine"),
+    );
+
+    let pipe_name = format!(r"\\.\pipe\zing-p02-audit-{}", Uuid::now_v7());
+    let shutdown = CancellationToken::new();
+    let srv_pipe = pipe_name.clone();
+    let srv_engine = Arc::clone(&engine);
+    let srv_shutdown = shutdown.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_named_pipe(srv_pipe, srv_engine, srv_shutdown).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 1. Over production `serve_named_pipe`, the Cargo test runner executable is NOT `zing.exe`,
+    //    `zing-cli.exe`, `idmctl.exe`, or `zing-desktop.exe`, so claiming `Cli` or `UiMain` MUST
+    //    be denied by OS `GetNamedPipeClientProcessId` image verification.
+    let pipe_client = PipeClient::new(pipe_name);
+    for (method, params) in [
+        ("system.shutdown", json!({})),
+        ("download.list", json!({})),
+        (
+            "download.remove",
+            json!({ "id": Uuid::now_v7().to_string(), "delete_files": true }),
+        ),
+    ] {
+        let err = pipe_client
+            .call(ClientKind::Cli, method, params)
+            .await
+            .expect_err(&format!("spoofed Cli {method} must be rejected"));
+        let err_s = err.to_string().to_ascii_lowercase();
+        assert!(
+            err_s.contains("permission") || err_s.contains("not permitted"),
+            "unexpected error for spoofed Cli {method}: {err}"
+        );
+    }
+
+    let ui_err = pipe_client
+        .call(ClientKind::UiMain, "system.focus_ui", json!({}))
+        .await
+        .expect_err("spoofed UiMain over pipe must be rejected");
+    let ui_err_s = ui_err.to_string().to_ascii_lowercase();
+    assert!(
+        ui_err_s.contains("permission") || ui_err_s.contains("not permitted"),
+        "unexpected error for spoofed UiMain: {ui_err}"
+    );
+
+    // 2. Even authenticated `NmhChrome` must fail `InvalidParams` on tightened external rules.
+    let proxy_val = json!({
+        "kind": "http",
+        "host": "127.0.0.1",
+        "port": 8888
+    });
+    let invalid_nmh_calls = [
+        (
+            "download.add",
+            json!({
+                "url": "https://example.com/file.bin",
+                "conflict_policy": "resume_existing"
+            }),
+        ),
+        (
+            "download.add",
+            json!({
+                "url": "https://example.com/file.bin",
+                "proxy": proxy_val
+            }),
+        ),
+        (
+            "download.add",
+            json!({
+                "url": "https://example.com/file.bin",
+                "torrent_selection": { "selected_file_indices": [0] }
+            }),
+        ),
+        (
+            "download.add",
+            json!({ "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }),
+        ),
+        (
+            "download.add",
+            json!({ "url": "torrent://local/test.torrent" }),
+        ),
+        (
+            "download.probe",
+            json!({ "url": "https://example.com/file.bin", "proxy": proxy_val }),
+        ),
+        (
+            "media.probe_manifest",
+            json!({ "url": "https://example.com/master.m3u8", "proxy": proxy_val }),
+        ),
+        (
+            "media.probe_playlist",
+            json!({ "url": "https://example.com/playlist", "proxy": proxy_val }),
+        ),
+    ];
+    for (method, params) in invalid_nmh_calls {
+        let rpc_err = dispatch_pipe_rpc(
+            &engine,
+            ClientKind::NmhChrome,
+            method,
+            params,
+            Instant::now(),
+            &shutdown,
+        )
+        .await
+        .expect_err(&format!("NmhChrome {method} must reject unsafe param"));
+        assert_eq!(rpc_err.code, ErrorCode::InvalidParams, "for {method}");
+    }
+
+    // Batch > 200 items from NmhChrome must reject with InvalidParams.
+    let oversized_items: Vec<_> = (0..201)
+        .map(|i| json!({ "url": format!("https://example.com/f_{i}.bin") }))
+        .collect();
+    let batch_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "download.add_batch",
+        json!({ "items": oversized_items }),
+        Instant::now(),
+        &shutdown,
+    )
+    .await
+    .expect_err("NmhChrome >200 batch items must reject");
+    assert_eq!(batch_err.code, ErrorCode::InvalidParams);
+
+    // 3. `download.refresh_address` on a 0-byte download must reject cross-origin URL swaps.
+    let mut p0 = AddDownloadParams::new("http://127.0.0.1:41001/original.bin");
+    p0.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p0.start_mode = StartMode::Paused;
+    let zero_added = engine.add_download_async(p0).await.expect("add 0-byte");
+    let refresh_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "download.refresh_address",
+        json!({
+            "download_id": zero_added.id.to_string(),
+            "new_url": "http://127.0.0.1:41002/swapped.bin",
+            "headers": {},
+            "cookies": []
+        }),
+        Instant::now(),
+        &shutdown,
+    )
+    .await
+    .expect_err("0-byte cross-origin refresh must fail");
+    assert_eq!(refresh_err.code, ErrorCode::InvalidParams);
+
+    shutdown.cancel();
+    let _ = srv_handle.await;
+    engine.shutdown_graceful().await;
+}
+
+// ============================================================================
+// 10. P0.5: Cancellable AV Scanning & File Hashing, and Windows >260 Paths
+// ============================================================================
+
+#[tokio::test]
+async fn p0_5_cancellable_av_hash_and_long_windows_paths() {
+    use zing_core::antivirus::scan_file_cancellable;
+    use zing_core::storage::file::compute_sha256_file_cancellable;
+
+    let tmp = TempDir::new().expect("tmp");
+
+    // 1. Slow AV binary compiled in TempDir (sleeps 10s) must cancel promptly on `cancel.cancel()`.
+    let src = tmp.path().join("slow_av.rs");
+    let exe = tmp.path().join(if cfg!(windows) {
+        "slow_av.exe"
+    } else {
+        "slow_av"
+    });
+    std::fs::write(
+        &src,
+        r#"fn main() { std::thread::sleep(std::time::Duration::from_secs(10)); }"#,
+    )
+    .unwrap();
+    let rustc_out = std::process::Command::new("rustc")
+        .arg("-O")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("compile mock slow av");
+    assert!(
+        rustc_out.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+
+    let scan_target = tmp.path().join("payload.bin");
+    std::fs::write(&scan_target, b"clean-bytes").unwrap();
+    let av_cfg = AntivirusConfig {
+        enabled: true,
+        executable_path: Some(exe.to_string_lossy().into_owned()),
+        args_template: vec!["{file}".to_string()],
+        quarantine_on_detect: false,
+        timeout_secs: 30,
+    };
+    let cancel_av = CancellationToken::new();
+    let cancel_av_trigger = cancel_av.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_av_trigger.cancel();
+    });
+    let started = Instant::now();
+    let av_res = scan_file_cancellable(&av_cfg, &scan_target, &cancel_av).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(av_res, Err(CoreError::Cancelled)),
+        "expected Cancelled, got {av_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "slow AV scan did not abort promptly on cancel ({elapsed:?})"
+    );
+
+    // 2. Cancellable SHA-256 hashing over a large file aborts immediately when cancelled.
+    let big_file = tmp.path().join("big_zero.bin");
+    {
+        let f = std::fs::File::create(&big_file).unwrap();
+        f.set_len(64 * 1024 * 1024).unwrap();
+    }
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let hash_res = compute_sha256_file_cancellable(&big_file, &pre_cancelled);
+    assert!(
+        matches!(hash_res, Err(CoreError::Cancelled)),
+        "expected Cancelled for cancelled SHA-256 task, got {hash_res:?}"
+    );
+
+    // 3. >260-char Windows extended path quarantine in `scan_file` and ZIP extraction in `extract_zip_entry_to_root`.
+    let infected_src = tmp.path().join("infected_av.rs");
+    let infected_exe = tmp.path().join(if cfg!(windows) {
+        "infected_av.exe"
+    } else {
+        "infected_av"
+    });
+    std::fs::write(&infected_src, r#"fn main() { std::process::exit(2); }"#).unwrap();
+    let rc2 = std::process::Command::new("rustc")
+        .arg(&infected_src)
+        .arg("-o")
+        .arg(&infected_exe)
+        .output()
+        .unwrap();
+    assert!(rc2.status.success());
+
+    let deep_dir = tmp
+        .path()
+        .join("a".repeat(80))
+        .join("b".repeat(80))
+        .join("c".repeat(80))
+        .join("deep_quarantine");
+    assert!(
+        deep_dir.to_string_lossy().len() > 260,
+        "test long path must exceed 260 chars: {}",
+        deep_dir.display()
+    );
+    std::fs::create_dir_all(zing_core::storage::file::to_windows_extended_path(&deep_dir)).unwrap();
+    let infected_file = deep_dir.join("eicar_long_path.bin");
+    std::fs::write(
+        zing_core::storage::file::to_windows_extended_path(&infected_file),
+        b"bad-bytes",
+    )
+    .unwrap();
+    let q_cfg = AntivirusConfig {
+        enabled: true,
+        executable_path: Some(infected_exe.to_string_lossy().into_owned()),
+        args_template: vec!["{file}".to_string()],
+        quarantine_on_detect: true,
+        timeout_secs: 15,
+    };
+    let outcome = scan_file(&q_cfg, &infected_file)
+        .await
+        .expect("scan_file under >260-char path");
+    assert!(
+        matches!(outcome, AntivirusScanOutcome::ThreatDetected { .. }),
+        "expected ThreatDetected outcome, got {outcome:?}"
+    );
+
+    let zip_payload = b"hello-long-win-path";
+    let long_zip = build_custom_zip(&RawZipSpec {
+        name: "nested/long_entry.txt",
+        method: 0,
+        compressed: zip_payload,
+        declared_uncomp: zip_payload.len() as u64,
+        crc32: crc32fast::hash(zip_payload),
+        use_zip64: false,
+        omit_zip64_extra: false,
+        comment: b"",
+    });
+    let (zip_url, _, _zip_srv) = start_static_zip_server(long_zip, false).await;
+    let client = reqwest::Client::new();
+    let preview = zip_preview(&client, &zip_url, &HashMap::new(), &[], None, None)
+        .await
+        .expect("zip preview");
+    let extract_root = tmp
+        .path()
+        .join("x".repeat(80))
+        .join("y".repeat(80))
+        .join("z".repeat(80))
+        .join("extract_root");
+    assert!(extract_root.to_string_lossy().len() > 260);
+    let extracted = extract_zip_entry_to_root(
+        &client,
+        &zip_url,
+        &HashMap::new(),
+        &[],
+        None,
+        None,
+        &preview.entries[0],
+        &extract_root,
+    )
+    .await
+    .expect("extract zip entry under >260-char root");
+    assert_eq!(
+        std::fs::read(zing_core::storage::file::to_windows_extended_path(&extracted)).unwrap(),
+        zip_payload
+    );
 }

@@ -12,6 +12,8 @@ import {
   extractUrlExtension,
   findMatchingRefreshWatcher,
   isHostBypassed,
+  isMagnetUri,
+  isTorrentCandidate,
   parseExtensionList,
   shouldInterceptDownload,
 } from "../shared/rules";
@@ -116,6 +118,15 @@ describe("@zing/extension capture rules & bypasses", () => {
     );
     expect(decision.intercept).toBe(true);
     expect(decision.matchedRefreshId).toBe(watcher.download_id);
+
+    // Unrelated origin with matching filename must NOT match or hijack an armed refresh watcher
+    const unrelatedMatch = findMatchingRefreshWatcher([watcher], {
+      url: "https://evil.org/phish/backup-2026.7z",
+      tabUrl: "https://evil.org/downloads",
+      filename: "backup-2026.7z",
+      totalBytes: 4_000_000,
+    });
+    expect(unrelatedMatch).toBeNull();
   });
 
   it("parses extension lists, resolves URL extensions, and deduplicates extracted page links", () => {
@@ -134,6 +145,65 @@ describe("@zing/extension capture rules & bypasses", () => {
     expect(links.length).toBe(2);
     expect(links[0].category).toBe("archives");
     expect(links[1].category).toBe("video");
+  });
+
+  it("handles .torrent MIME/extension capture, captureTorrents opt-out, bypass, and magnet validation", () => {
+    expect(DEFAULT_EXTENSION_CONFIG.captureTorrents).toBe(true);
+    expect(DEFAULT_EXTENSION_CONFIG.captureMagnets).toBe(true);
+
+    // .torrent extension and application/x-bittorrent MIME are captured even below minFileSizeBytes
+    const byExt = shouldInterceptDownload(
+      {
+        url: "https://releases.ubuntu.com/24.04/ubuntu.torrent",
+        filename: "ubuntu.torrent",
+        fileSize: 45_000,
+      },
+      { ...DEFAULT_EXTENSION_CONFIG, minFileSizeBytes: 5_000_000 },
+      false
+    );
+    expect(byExt).toEqual({ intercept: true, reason: "matched_ext:torrent" });
+
+    const byMime = shouldInterceptDownload(
+      {
+        url: "https://tracker.example.com/download?id=42",
+        mimeType: "application/x-bittorrent",
+      },
+      DEFAULT_EXTENSION_CONFIG,
+      false
+    );
+    expect(byMime).toEqual({
+      intercept: true,
+      reason: "matched_mime:application/x-bittorrent",
+    });
+
+    // Alt bypass suppresses .torrent interception
+    expect(
+      shouldInterceptDownload(
+        { url: "https://releases.ubuntu.com/ubuntu.torrent" },
+        DEFAULT_EXTENSION_CONFIG,
+        true
+      )
+    ).toEqual({ intercept: false, reason: "bypass_modifier_held" });
+
+    // captureTorrents == false returns torrents_disabled even when interceptExtensions is empty ("all")
+    expect(
+      shouldInterceptDownload(
+        {
+          url: "https://releases.ubuntu.com/ubuntu.torrent",
+          mimeType: "application/x-bittorrent",
+        },
+        { ...DEFAULT_EXTENSION_CONFIG, captureTorrents: false, interceptExtensions: [] },
+        false
+      )
+    ).toEqual({ intercept: false, reason: "torrents_disabled" });
+
+    // Magnet URI validation & torrent candidate classifier
+    expect(isMagnetUri("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")).toBe(true);
+    expect(isMagnetUri("magnet:?dn=missingxt")).toBe(false);
+    expect(isMagnetUri("https://example.com/a.torrent")).toBe(false);
+    expect(isTorrentCandidate("https://example.com/a.torrent")).toBe(true);
+    expect(isTorrentCandidate("https://example.com/dl", "file.bin", "application/x-bittorrent")).toBe(true);
+    expect(isTorrentCandidate("magnet:?xt=urn:btih:0123456789abcdef")).toBe(true);
   });
 });
 

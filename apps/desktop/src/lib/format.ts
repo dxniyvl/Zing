@@ -82,3 +82,41 @@ export function extractDomain(rawUrl: string): string {
     return "";
   }
 }
+
+export function formatRatio(ratioPercent: number | null | undefined): string {
+  if (ratioPercent == null || !Number.isFinite(ratioPercent) || ratioPercent < 0) return "0.0x";
+  const rounded = Math.round(ratioPercent);
+  const ratio = rounded / 100;
+  return rounded % 10 === 0 ? `${ratio.toFixed(1)}x` : `${ratio.toFixed(2)}x`;
+}
+
+export function formatInfoHashShort(
+  infoHash: string | null | undefined,
+  head = 8,
+  tail = 4
+): string {
+  const clean = (infoHash ?? "").trim();
+  if (!clean) return "--";
+  if (clean.toLowerCase() === "ephemeral") return "ephemeral";
+  if (clean.length <= head + tail + 1) return clean;
+  return `${clean.slice(0, head)}…${clean.slice(-tail)}`;
+}
+
+export function isMagnetUri(raw: string): boolean {
+  return /^\s*magnet:\?/i.test(raw);
+}
+
+export function isTorrentUrlOrMagnet(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (isMagnetUri(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.pathname.toLowerCase().endsWith(".torrent")
+    );
+  } catch {
+    return false;
+  }
+}

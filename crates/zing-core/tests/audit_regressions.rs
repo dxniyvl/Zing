@@ -226,9 +226,13 @@ async fn resume_existing_preserves_and_resumes_existing_zingpart() {
         .expect("lock")
         .clone();
     assert!(!starts.is_empty(), "expected range requests for remaining bytes");
+    let canary_tail_start = prefix_len.saturating_sub(64);
     assert!(
-        starts.iter().all(|&s| s >= prefix_len),
-        "ResumeExisting re-downloaded bytes below preserved prefix {prefix_len}: starts={starts:?}"
+        starts
+            .iter()
+            .filter(|&&s| s != 0 && s != canary_tail_start)
+            .all(|&s| s >= prefix_len),
+        "ResumeExisting re-downloaded bulk bytes below preserved prefix {prefix_len}: starts={starts:?}"
     );
 
     // Case 2: Paused download in SQLite + new download targeting same filename with ResumeExisting.
@@ -743,6 +747,369 @@ async fn resuming_with_more_segments_than_max_connections_completes_every_byte_r
         compute_sha256_file(&save_dir.join("many_segs.bin")).expect("sha"),
         expected_hash
     );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn p0_3_orphan_part_weak_etag_content_range_overwrite_and_unknown_size_guards() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // 1. Orphan sparse-zero `.zingpart` under `ResumeExisting` must be rejected by canary check
+    //    and re-downloaded cleanly from byte 0 without leaving zeros in final file.
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let orphan_size: u64 = 512 * 1024;
+    let expected_orphan_hash = expected_sha256(0xDEAD_BEEF_1337_C0DE, orphan_size);
+    let orphan_final = save_dir.join("orphan_zero.bin");
+    let orphan_part = part_path_for(&orphan_final);
+    std::fs::write(&orphan_part, vec![0u8; 128 * 1024]).expect("write zero orphan part");
+
+    let engine =
+        DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir.clone())).expect("engine");
+    let mut p_orphan =
+        AddDownloadParams::new(server.url(&format!("/range/{orphan_size}")));
+    p_orphan.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_orphan.filename_override = Some("orphan_zero.bin".to_string());
+    p_orphan.conflict_policy = ConflictPolicy::ResumeExisting;
+    let added_orphan = engine.add_download(p_orphan).expect("add orphan");
+    let done_orphan = engine
+        .wait_for_terminal(added_orphan.id, Duration::from_secs(15))
+        .await
+        .expect("wait orphan");
+    assert_eq!(done_orphan.state, DownloadState::Completed, "err={:?}", done_orphan.error);
+    assert_eq!(
+        compute_sha256_file(&orphan_final).expect("orphan sha"),
+        expected_orphan_hash
+    );
+
+    // 2. Weak ETag `W/"weak-1"` must NOT be sent in `If-Range`, and resume still succeeds.
+    let weak_payload: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| (i.wrapping_mul(29) ^ (i >> 8)) as u8)
+        .collect();
+    let weak_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&weak_payload))
+    };
+    let saw_weak_if_range = Arc::new(AtomicBool::new(false));
+    let saw_weak_srv = Arc::clone(&saw_weak_if_range);
+    let weak_data = Arc::new(weak_payload);
+    let weak_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind weak");
+    let weak_addr = weak_listener.local_addr().expect("addr");
+    let weak_data_srv = Arc::clone(&weak_data);
+    let weak_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = weak_listener.accept().await {
+            let data = Arc::clone(&weak_data_srv);
+            let saw_weak = Arc::clone(&saw_weak_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_hdr = None;
+                let mut if_range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("Range") {
+                            range_hdr = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("If-Range") {
+                            if_range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                if let Some(ir) = if_range_hdr
+                    && (ir.starts_with("W/") || ir.starts_with("w/"))
+                {
+                    saw_weak.store(true, Ordering::Release);
+                    // Per RFC 9110 §13.1.5, weak ETag in If-Range must fail conditional range and return 200 OK.
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"weak-1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(&data).await;
+                    }
+                    return;
+                }
+                if let Some(rg) = range_hdr
+                    && let Some(spec) = rg.strip_prefix("bytes=")
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let Ok(start) = s_str.parse::<usize>()
+                {
+                    let end = e_str
+                        .parse::<usize>()
+                        .unwrap_or(data.len() - 1)
+                        .min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: W/\"weak-1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(slice).await;
+                    }
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"weak-1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = w.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    // Seed a paused download with weak ETag + valid prefix in .zingpart, then resume it.
+    let mut p_weak = AddDownloadParams::new(format!("http://{weak_addr}/weak.bin"));
+    p_weak.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_weak.filename_override = Some("weak.bin".to_string());
+    p_weak.start_mode = StartMode::Paused;
+    let weak_added = engine.add_download(p_weak).expect("add paused weak");
+    let weak_final = save_dir.join("weak.bin");
+    let weak_part = part_path_for(&weak_final);
+    let mut weak_part_bytes = vec![0u8; weak_data.len()];
+    weak_part_bytes[..65_536].copy_from_slice(&weak_data[..65_536]);
+    std::fs::write(&weak_part, &weak_part_bytes).expect("write weak part");
+    let db = StateDb::open_with_save_dir(&db_path, &save_dir).expect("open db");
+    let mut weak_rec = db.load_download(weak_added.id).unwrap().unwrap();
+    weak_rec.summary.total_bytes = Some(weak_data.len() as u64);
+    weak_rec.summary.downloaded_bytes = 65_536;
+    weak_rec.summary.resumable = true;
+    weak_rec.summary.etag = Some("W/\"weak-1\"".to_string());
+    weak_rec.part_path = weak_part.to_string_lossy().into_owned();
+    db.upsert_download(&weak_rec).unwrap();
+    db.checkpoint_segments(
+        weak_added.id,
+        65_536,
+        &[SegmentSpan {
+            index: 0,
+            start_byte: 0,
+            end_byte: weak_data.len() as u64,
+            downloaded_bytes: 65_536,
+            active: false,
+        }],
+    )
+    .unwrap();
+
+    engine.resume(weak_added.id).expect("resume weak");
+    let weak_done = engine
+        .wait_for_terminal(weak_added.id, Duration::from_secs(15))
+        .await
+        .expect("wait weak");
+    assert_eq!(weak_done.state, DownloadState::Completed, "err={:?}", weak_done.error);
+    assert!(
+        !saw_weak_if_range.load(Ordering::Acquire),
+        "weak ETag W/\"...\" must never be sent in If-Range header"
+    );
+    assert_eq!(compute_sha256_file(&weak_final).expect("weak sha"), weak_hash);
+    weak_srv.abort();
+
+    // 3. `ConflictPolicy::Overwrite` targeting an active/paused download's `part_path` must fail with
+    //    `FileConflict` and NOT truncate the paused download's `.zingpart`.
+    let mut p_paused = AddDownloadParams::new(server.url(&format!("/range/{orphan_size}")));
+    p_paused.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_paused.filename_override = Some("paused_owned.bin".to_string());
+    p_paused.start_mode = StartMode::Paused;
+    let paused_owned = engine.add_download(p_paused).expect("add paused owned");
+    let paused_part = part_path_for(&save_dir.join("paused_owned.bin"));
+    std::fs::write(&paused_part, vec![0xABu8; 4096]).expect("write paused part");
+    let mut owned_rec = db.load_download(paused_owned.id).unwrap().unwrap();
+    owned_rec.part_path = paused_part.to_string_lossy().into_owned();
+    db.upsert_download(&owned_rec).unwrap();
+
+    let mut p_overwrite = AddDownloadParams::new(server.url(&format!("/range/{orphan_size}")));
+    p_overwrite.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_overwrite.filename_override = Some("paused_owned.bin".to_string());
+    p_overwrite.conflict_policy = ConflictPolicy::Overwrite;
+    let ow_added = engine.add_download(p_overwrite).expect("add overwrite");
+    let ow_done = engine
+        .wait_for_terminal(ow_added.id, Duration::from_secs(10))
+        .await
+        .expect("wait ow");
+    assert_eq!(ow_done.state, DownloadState::Error);
+    assert_eq!(
+        ow_done.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::FileConflict)
+    );
+    assert_eq!(
+        std::fs::read(&paused_part).expect("paused part preserved"),
+        vec![0xABu8; 4096]
+    );
+
+    // 4. Unknown-size (`total_bytes = None`) resume with a shorter server response must truncate stale tail bytes,
+    //    and Content-Range exceeding requested `req_end` must error cleanly.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bad");
+    let bad_addr = bad_listener.local_addr().expect("addr");
+    let bad_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = bad_listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let mut has_range = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                if path == "/short-unknown" {
+                    let _ = w
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                        .await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(&vec![0x5Eu8; 1024]).await;
+                    }
+                    return;
+                }
+                if has_range && method != "HEAD" {
+                    // Claim end_inclusive way beyond requested end!
+                    let body = vec![0x33u8; 1000];
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-999999/1000\r\nContent-Length: 1000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    let _ = w.write_all(&body).await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(&vec![0x33u8; 1000]).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut p_unknown_short =
+        AddDownloadParams::new(format!("http://{bad_addr}/short-unknown"));
+    p_unknown_short.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_unknown_short.filename_override = Some("unknown_short.bin".to_string());
+    p_unknown_short.start_mode = StartMode::Paused;
+    let short_added = engine.add_download(p_unknown_short).expect("add unknown short");
+    let short_final = save_dir.join("unknown_short.bin");
+    let short_part = part_path_for(&short_final);
+    std::fs::write(&short_part, vec![0xCCu8; 16_384]).expect("write longer stale part");
+    let mut short_rec = db.load_download(short_added.id).unwrap().unwrap();
+    short_rec.summary.downloaded_bytes = 16_384;
+    short_rec.summary.total_bytes = None;
+    short_rec.part_path = short_part.to_string_lossy().into_owned();
+    db.upsert_download(&short_rec).unwrap();
+    engine.resume(short_added.id).expect("resume short");
+    let short_done = engine
+        .wait_for_terminal(short_added.id, Duration::from_secs(10))
+        .await
+        .expect("wait short");
+    assert_eq!(short_done.state, DownloadState::Completed);
+    assert_eq!(std::fs::read(&short_final).expect("read short"), vec![0x5Eu8; 1024]);
+
+    let mut p_cr_overflow = AddDownloadParams::new(format!("http://{bad_addr}/cr-overflow"));
+    p_cr_overflow.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_cr_overflow.filename_override = Some("cr_overflow.bin".to_string());
+    let cr_added = engine.add_download(p_cr_overflow).expect("add cr overflow");
+    let cr_done = engine
+        .wait_for_terminal(cr_added.id, Duration::from_secs(10))
+        .await
+        .expect("wait cr overflow");
+    assert_eq!(cr_done.state, DownloadState::Error);
+
+    bad_srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn p1_4_sql_filtered_download_list_and_like_escape_and_cursor_pagination() {
+    use zing_ipc::CategoryKind;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+
+    for (name, cat, q, eph) in [
+        ("alpha_100%_report.pdf", CategoryKind::Documents, "main", false),
+        ("beta_other_file.zip", CategoryKind::Compressed, "main", false),
+        ("alpha_200%_secret.pdf", CategoryKind::Documents, "main", true),
+    ] {
+        let mut p = AddDownloadParams::new(format!("https://example.invalid/{name}"));
+        p.filename_override = Some(name.to_string());
+        p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+        p.category_override = Some(cat);
+        p.queue_id = q.to_string();
+        p.start_mode = StartMode::Paused;
+        p.ephemeral_session = eph;
+        engine.add_download(p).expect("add paused item");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Search for literal "100%" MUST NOT match "200%" (tests SQL LIKE escaping!)
+    let (matched, cursor) = engine
+        .list_downloads_filtered_async(zing_core::engine::ListDownloadsQuery {
+            filter_state: Some(DownloadState::Paused),
+            category: Some(CategoryKind::Documents),
+            queue_id: Some("main".to_string()),
+            search: Some("100%".to_string()),
+            cursor: None,
+            limit: Some(10),
+        })
+        .await
+        .expect("filtered query");
+    assert!(cursor.is_none());
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].filename, "alpha_100%_report.pdf");
+
+    // Cursor pagination page 1 (limit 2) + page 2 (remaining 1) across persistent + ephemeral rows
+    let (page1, cur1) = engine
+        .list_downloads_filtered_async(zing_core::engine::ListDownloadsQuery {
+            filter_state: Some(DownloadState::Paused),
+            category: None,
+            queue_id: None,
+            search: None,
+            cursor: None,
+            limit: Some(2),
+        })
+        .await
+        .expect("page 1");
+    assert_eq!(page1.len(), 2);
+    let cur1_uuid = uuid::Uuid::parse_str(cur1.as_deref().expect("next cursor")).unwrap();
+    let (page2, cur2) = engine
+        .list_downloads_filtered_async(zing_core::engine::ListDownloadsQuery {
+            filter_state: Some(DownloadState::Paused),
+            category: None,
+            queue_id: None,
+            search: None,
+            cursor: Some(cur1_uuid),
+            limit: Some(2),
+        })
+        .await
+        .expect("page 2");
+    assert_eq!(page2.len(), 1);
+    assert!(cur2.is_none());
 
     engine.shutdown_graceful().await;
 }

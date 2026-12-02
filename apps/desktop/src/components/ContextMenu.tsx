@@ -29,6 +29,8 @@ interface ContextMenuProps {
   onResume: () => void;
   onPause: () => void;
   onRetry: () => void;
+  onStartSeeding: () => void;
+  onStopSeeding: () => void;
   onRefreshAddress: () => void;
   onOpenFile: () => void;
   onOpenFolder: () => void;
@@ -51,6 +53,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onResume,
   onPause,
   onRetry,
+  onStartSeeding,
+  onStopSeeding,
   onRefreshAddress,
   onOpenFile,
   onOpenFolder,
@@ -91,6 +95,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     item.state === "scanning";
   const isCompleted = item.state === "completed";
   const isError = item.state === "error";
+  const isTorrent = item.source_kind === "torrent";
+  const isSeeding = isTorrent && isCompleted && (item.torrent?.seeding ?? false);
 
   const entry = (
     label: string,
@@ -148,14 +154,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         {!isCompleted && !isActive && entry(t("context.resume"), Play, onResume)}
         {isActive && entry(t("context.pause"), Pause, onPause)}
         {isError && entry(t("context.retry"), RotateCw, onRetry)}
-        {entry(t("context.refreshAddress"), RefreshCw, onRefreshAddress, false, isCompleted)}
+        {isTorrent && isCompleted && isSeeding && entry(t("context.stopSeeding"), Pause, onStopSeeding)}
+        {isTorrent && isCompleted && !isSeeding && entry(t("context.startSeeding"), Play, onStartSeeding)}
+        {!isTorrent &&
+          entry(t("context.refreshAddress"), RefreshCw, onRefreshAddress, false, isCompleted)}
 
         <div className="my-1 border-t border-[var(--border-subtle)]" />
 
         {entry(t("context.openFile"), ExternalLink, onOpenFile, false, !isCompleted)}
         {entry(t("context.openFolder"), FolderOpen, onOpenFolder)}
-        {entry(t("context.zipPreview"), Archive, onZipPreview)}
-        {entry(t("context.trackSync"), RefreshCw, onTrackSync)}
+        {!isTorrent && entry(t("context.zipPreview"), Archive, onZipPreview)}
+        {!isTorrent && entry(t("context.trackSync"), RefreshCw, onTrackSync)}
         {entry(t("context.properties"), Info, onInspect)}
 
         {/* Move to Queue submenu */}
@@ -210,7 +219,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
         <div className="my-1 border-t border-[var(--border-subtle)]" />
 
-        {entry(t("context.copyUrl"), Copy, onCopyUrl)}
+        {entry(isTorrent ? t("context.copyMagnet") : t("context.copyUrl"), Copy, onCopyUrl)}
         {entry(t("context.remove"), Trash2, () => onRemove(false))}
         {entry(t("context.removeAndDelete"), Trash2, () => onRemove(true), true)}
       </motion.div>

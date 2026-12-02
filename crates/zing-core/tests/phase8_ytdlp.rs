@@ -1058,18 +1058,19 @@ async fn p1_hardening_incognito_redaction_bounded_json_js_hint_utf8_and_live_rat
         incog_args.lines().any(|l| l == "--no-cache-dir"),
         "ephemeral yt-dlp run must pass --no-cache-dir; got:\n{incog_args}"
     );
+    use rusqlite::OptionalExtension;
     let raw_conn = rusqlite::Connection::open(dir.path().join("state.db")).unwrap();
-    let (db_url, db_sel): (String, Option<String>) = raw_conn
+    let db_row: Option<String> = raw_conn
         .query_row(
-            "SELECT url, media_selection_json FROM downloads WHERE id = ?1",
+            "SELECT url FROM downloads WHERE id = ?1",
             rusqlite::params![incog_added.id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
+        .optional()
         .unwrap();
-    assert_eq!(db_url, "ephemeral://redacted");
     assert!(
-        db_sel.is_none(),
-        "ephemeral media_selection_json must not be persisted to SQLite"
+        db_row.is_none(),
+        "ephemeral download must not be persisted to SQLite downloads table, got {db_row:?}"
     );
 
     // P1-6: PYTHONUTF8=1 / PYTHONIOENCODING=utf-8 and non-UTF-8 stdout lines do not break progress/final-path

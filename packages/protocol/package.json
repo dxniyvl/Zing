@@ -1,6 +1,6 @@
 {
   "name": "@zing/protocol",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Shared TypeScript IPC, Native Messaging, and state-machine contracts mirroring crates/zing-ipc",

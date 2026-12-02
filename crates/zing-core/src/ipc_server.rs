@@ -13,13 +13,86 @@ use zing_ipc::{
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
-use zing_ipc::{PipeServer, WireMessage, read_frame, write_frame};
+use zing_ipc::{
+    PipePeerInfo, PipeServer, WireMessage, query_pipe_peer_info, read_frame, write_frame,
+};
 
 use crate::engine::{DownloadEngine, ListDownloadsQuery};
 use crate::error::CoreError;
 
 /// Maximum time a Named Pipe client connection may remain idle or mid-frame before closing.
 pub const DEFAULT_PIPE_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Peer executable verification policy applied to accepted Windows Named Pipe connections.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipePeerPolicy {
+    /// Production default: verifies `GetNamedPipeClientProcessId` + executable path against
+    /// known sibling binaries (`zing.exe`, `idmctl.exe`, `zing-desktop.exe`, `zing-nmh.exe`).
+    StrictExecutable,
+    /// Integration-test helper allowing same-PID test runners to exercise `Cli`/`UiMain` RPCs.
+    TrustSameProcessForTest,
+}
+
+/// Verified trust classification of an accepted Named Pipe peer process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipePeerTrust {
+    VerifiedCli,
+    VerifiedUiMain,
+    VerifiedNmh,
+    Unverified,
+}
+
+#[cfg(windows)]
+fn classify_pipe_peer(
+    peer: Option<&PipePeerInfo>,
+    claimed: zing_ipc::ClientKind,
+    policy: PipePeerPolicy,
+) -> PipePeerTrust {
+    let Some(info) = peer else {
+        return PipePeerTrust::Unverified;
+    };
+    if policy == PipePeerPolicy::TrustSameProcessForTest && info.pid == std::process::id() {
+        return match claimed {
+            zing_ipc::ClientKind::Cli => PipePeerTrust::VerifiedCli,
+            zing_ipc::ClientKind::UiMain => PipePeerTrust::VerifiedUiMain,
+            zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox => {
+                PipePeerTrust::VerifiedNmh
+            }
+            zing_ipc::ClientKind::UiBasket | zing_ipc::ClientKind::UiDialog => {
+                PipePeerTrust::Unverified
+            }
+        };
+    }
+
+    let Some(ref raw_exe) = info.exe_path else {
+        return PipePeerTrust::Unverified;
+    };
+    let canon_exe = std::fs::canonicalize(raw_exe).unwrap_or_else(|_| raw_exe.clone());
+    let Some(fname) = canon_exe.file_name().and_then(|s| s.to_str()) else {
+        return PipePeerTrust::Unverified;
+    };
+    let lower_name = fname.to_ascii_lowercase();
+
+    let server_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let same_install_dir = match (server_dir.as_deref(), canon_exe.parent()) {
+        (Some(srv_d), Some(peer_d)) => srv_d == peer_d,
+        _ => false,
+    };
+    if !same_install_dir {
+        return PipePeerTrust::Unverified;
+    }
+
+    match lower_name.as_str() {
+        "zing.exe" | "idmctl.exe" | "zing-cli.exe" => PipePeerTrust::VerifiedCli,
+        "zing-desktop.exe" => PipePeerTrust::VerifiedUiMain,
+        "zing-nmh.exe" => PipePeerTrust::VerifiedNmh,
+        _ => PipePeerTrust::Unverified,
+    }
+}
 
 /// Hosts the local Windows Named Pipe JSON-RPC server backed by `DownloadEngine`.
 #[cfg(windows)]
@@ -37,6 +110,43 @@ pub async fn serve_named_pipe(
     .await
 }
 
+/// Test-only Named Pipe server allowing same-PID Cargo integration tests to exercise `Cli`/`UiMain`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub async fn serve_named_pipe_for_test(
+    pipe_name: String,
+    engine: Arc<DownloadEngine>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let server = PipeServer::bind(pipe_name)?;
+    serve_bound_named_pipe_with_policy(
+        server,
+        engine,
+        shutdown,
+        DEFAULT_PIPE_CLIENT_IDLE_TIMEOUT,
+        PipePeerPolicy::TrustSameProcessForTest,
+    )
+    .await
+}
+
+/// Hosts an already-bound Windows Named Pipe JSON-RPC server backed by `DownloadEngine`.
+/// Allows callers (such as `zing-desktop`) to bind the pipe synchronously during early boot
+/// before spawning the accept loop.
+#[cfg(windows)]
+pub async fn serve_bound_named_pipe(
+    server: PipeServer,
+    engine: Arc<DownloadEngine>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    serve_bound_named_pipe_with_timeout(
+        server,
+        engine,
+        shutdown,
+        DEFAULT_PIPE_CLIENT_IDLE_TIMEOUT,
+    )
+    .await
+}
+
 /// Hosts the Windows Named Pipe JSON-RPC server with a configurable per-client idle read/write
 /// timeout so half-written frames or stalled peers cannot leak handles or Tokio tasks.
 #[cfg(windows)]
@@ -46,18 +156,64 @@ pub async fn serve_named_pipe_with_timeout(
     shutdown: CancellationToken,
     idle_timeout: Duration,
 ) -> std::io::Result<()> {
-    let mut server = PipeServer::bind(pipe_name)?;
+    let server = PipeServer::bind(pipe_name)?;
+    serve_bound_named_pipe_with_timeout(server, engine, shutdown, idle_timeout).await
+}
+
+#[cfg(windows)]
+fn pipe_rpc_timeout(client: zing_ipc::ClientKind, method: &str) -> Duration {
+    if matches!(
+        client,
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
+    ) {
+        return match method {
+            "ext.get_status" | "ext.get_refresh_watchers" | "system.ping" => {
+                Duration::from_millis(2000)
+            }
+            "ext.report_media_stream" | "media.probe_manifest" | "media.probe_playlist" => {
+                Duration::from_millis(9000)
+            }
+            "ext.intercept_download"
+            | "download.add"
+            | "download.add_batch"
+            | "download.refresh_address"
+            | "system.focus_ui" => Duration::from_millis(8500),
+            _ => Duration::from_secs(10),
+        };
+    }
+    Duration::from_secs(60)
+}
+
+/// Hosts an already-bound Windows Named Pipe JSON-RPC server with a configurable idle timeout.
+#[cfg(windows)]
+pub async fn serve_bound_named_pipe_with_timeout(
+    server: PipeServer,
+    engine: Arc<DownloadEngine>,
+    shutdown: CancellationToken,
+    idle_timeout: Duration,
+) -> std::io::Result<()> {
+    serve_bound_named_pipe_with_policy(
+        server,
+        engine,
+        shutdown,
+        idle_timeout,
+        PipePeerPolicy::StrictExecutable,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub async fn serve_bound_named_pipe_with_policy(
+    mut server: PipeServer,
+    engine: Arc<DownloadEngine>,
+    shutdown: CancellationToken,
+    idle_timeout: Duration,
+    peer_policy: PipePeerPolicy,
+) -> std::io::Result<()> {
     let started_at = Instant::now();
-    let client_permits = Arc::new(tokio::sync::Semaphore::new(64));
+    let client_permits = Arc::new(tokio::sync::Semaphore::new(128));
 
     loop {
-        let permit = tokio::select! {
-            _ = shutdown.cancelled() => break,
-            res = client_permits.clone().acquire_owned() => match res {
-                Ok(p) => p,
-                Err(_) => break,
-            },
-        };
         let conn = tokio::select! {
             _ = shutdown.cancelled() => break,
             res = server.accept() => match res {
@@ -70,6 +226,13 @@ pub async fn serve_named_pipe_with_timeout(
             },
         };
 
+        let Ok(permit) = client_permits.clone().try_acquire_owned() else {
+            tracing::warn!("Named Pipe client capacity reached (128); dropping excess connection");
+            drop(conn);
+            continue;
+        };
+
+        let peer_info = query_pipe_peer_info(&conn);
         let engine = engine.clone();
         let shutdown_clone = shutdown.clone();
         tokio::spawn(async move {
@@ -99,11 +262,13 @@ pub async fn serve_named_pipe_with_timeout(
                     break;
                 };
 
+                let peer_trust = classify_pipe_peer(peer_info.as_ref(), client, peer_policy);
                 let reply = match tokio::time::timeout(
-                    Duration::from_secs(60),
-                    dispatch_pipe_rpc(
+                    pipe_rpc_timeout(client, &method),
+                    dispatch_pipe_rpc_with_peer(
                         &engine,
                         client,
+                        peer_trust,
                         &method,
                         params,
                         started_at,
@@ -196,33 +361,65 @@ pub fn is_nmh_method_allowed(method: &str) -> bool {
     )
 }
 
+const MAX_EXTERNAL_BATCH_ITEMS: usize = 200;
+
 /// Strict RPC method allowlist for external Windows Named Pipe callers (CLI & NMH).
 ///
 /// Privileged UI-only RPCs (`settings.*`, `zip.extract`, `queue.upsert`/`update`/`delete`,
 /// `grabber.*`, `category.upsert`/`delete`, `credential.*`, `tools.*`, `batch.*`) are ONLY
 /// accessible via in-process Tauri commands calling [`dispatch_rpc`] directly.
 pub fn is_pipe_method_allowed(client: zing_ipc::ClientKind, method: &str) -> bool {
-    if matches!(
-        client,
-        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
-    ) {
-        return is_nmh_method_allowed(method);
-    }
-
-    is_nmh_method_allowed(method)
-        || matches!(
+    match client {
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox => {
+            is_nmh_method_allowed(method)
+        }
+        zing_ipc::ClientKind::UiMain => matches!(
             method,
-            "system.shutdown"
-                | "download.get"
-                | "download.list"
-                | "download.pause"
-                | "download.resume"
-                | "download.remove"
-                | "download.set_speed_limit"
-                | "queue.start"
-                | "queue.list"
-                | "zip.preview"
-        )
+            "system.ping" | "system.focus_ui" | "system.open_torrent_inputs"
+        ),
+        zing_ipc::ClientKind::UiBasket | zing_ipc::ClientKind::UiDialog => false,
+        zing_ipc::ClientKind::Cli => {
+            is_nmh_method_allowed(method)
+                || matches!(
+                    method,
+                    "system.shutdown"
+                        | "system.open_torrent_inputs"
+                        | "download.get"
+                        | "download.list"
+                        | "download.pause"
+                        | "download.resume"
+                        | "download.remove"
+                        | "download.set_speed_limit"
+                        | "queue.start"
+                        | "queue.list"
+                        | "zip.preview"
+                        | "torrent.preview"
+                        | "torrent.set_file_selection"
+                        | "torrent.start_seeding"
+                        | "torrent.stop_seeding"
+                )
+        }
+    }
+}
+
+/// Checks both the claimed [`ClientKind`] allowlist AND the OS-verified [`PipePeerTrust`].
+pub fn is_pipe_method_allowed_for_peer(
+    client: zing_ipc::ClientKind,
+    peer_trust: PipePeerTrust,
+    method: &str,
+) -> bool {
+    match client {
+        zing_ipc::ClientKind::Cli => {
+            peer_trust == PipePeerTrust::VerifiedCli && is_pipe_method_allowed(client, method)
+        }
+        zing_ipc::ClientKind::UiMain => {
+            peer_trust == PipePeerTrust::VerifiedUiMain && is_pipe_method_allowed(client, method)
+        }
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox => {
+            is_nmh_method_allowed(method)
+        }
+        zing_ipc::ClientKind::UiBasket | zing_ipc::ClientKind::UiDialog => false,
+    }
 }
 
 fn validate_external_add_params(
@@ -239,15 +436,110 @@ fn validate_external_add_params(
     if matches!(
         client,
         zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
-    ) && p.save_dir_override.is_some()
-    {
+    ) {
+        if p.conflict_policy == zing_ipc::ConflictPolicy::ResumeExisting {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "conflict_policy 'resume_existing' is not permitted from browser Native Messaging",
+                false,
+            ));
+        }
+        if p.save_dir_override.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "save_dir_override is not permitted from browser Native Messaging",
+                false,
+            ));
+        }
+        if p.proxy.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "proxy override is not permitted from browser Native Messaging",
+                false,
+            ));
+        }
+        if p.torrent_selection.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "torrent_selection is not permitted in download.add from browser Native Messaging",
+                false,
+            ));
+        }
+        let trimmed = p.url.trim_start();
+        let lower_prefix: String = trimmed.chars().take(12).collect::<String>().to_ascii_lowercase();
+        if crate::torrent::is_magnet_uri(trimmed)
+            || lower_prefix.starts_with("torrent://")
+            || lower_prefix.starts_with("file://")
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "magnet/torrent/file URLs are not permitted in download.add from browser Native Messaging",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Dispatches a JSON-RPC method received over the external Windows Named Pipe,
+/// verifying both OS peer executable trust (`GetNamedPipeClientProcessId`) and parameter limits.
+pub async fn dispatch_pipe_rpc_with_peer(
+    engine: &DownloadEngine,
+    client: zing_ipc::ClientKind,
+    peer_trust: PipePeerTrust,
+    method: &str,
+    params: Value,
+    started_at: Instant,
+    shutdown: &CancellationToken,
+) -> Result<Value, RpcError> {
+    if !is_pipe_method_allowed_for_peer(client, peer_trust, method) {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "save_dir_override is not permitted from browser Native Messaging",
+            format!("method '{method}' is not permitted for client '{client:?}' over external IPC"),
             false,
         ));
     }
-    Ok(())
+
+    let is_nmh = matches!(
+        client,
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox
+    );
+
+    match method {
+        "download.add" => {
+            let parsed: AddDownloadParams = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            validate_external_add_params(client, &parsed)?;
+        }
+        "download.add_batch" => {
+            let parsed: AddBatchParams = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            if parsed.items.len() > MAX_EXTERNAL_BATCH_ITEMS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "download.add_batch exceeds maximum of {MAX_EXTERNAL_BATCH_ITEMS} items"
+                    ),
+                    false,
+                ));
+            }
+            for item in &parsed.items {
+                validate_external_add_params(client, item)?;
+            }
+        }
+        "download.probe" | "media.probe_manifest" | "media.probe_playlist" if is_nmh => {
+            if params.get("proxy").is_some_and(|v| !v.is_null()) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "proxy override is not permitted from browser Native Messaging",
+                    false,
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    dispatch_rpc(engine, method, params, started_at, shutdown).await
 }
 
 /// Dispatches a JSON-RPC method received over the external Windows Named Pipe.
@@ -264,31 +556,26 @@ pub async fn dispatch_pipe_rpc(
     started_at: Instant,
     shutdown: &CancellationToken,
 ) -> Result<Value, RpcError> {
-    if !is_pipe_method_allowed(client, method) {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            format!("method '{method}' is not permitted over external IPC"),
-            false,
-        ));
-    }
-
-    match method {
-        "download.add" => {
-            let parsed: AddDownloadParams = serde_json::from_value(params.clone())
-                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
-            validate_external_add_params(client, &parsed)?;
+    let default_trust = match client {
+        zing_ipc::ClientKind::Cli => PipePeerTrust::VerifiedCli,
+        zing_ipc::ClientKind::UiMain => PipePeerTrust::VerifiedUiMain,
+        zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox => {
+            PipePeerTrust::VerifiedNmh
         }
-        "download.add_batch" => {
-            let parsed: AddBatchParams = serde_json::from_value(params.clone())
-                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
-            for item in &parsed.items {
-                validate_external_add_params(client, item)?;
-            }
+        zing_ipc::ClientKind::UiBasket | zing_ipc::ClientKind::UiDialog => {
+            PipePeerTrust::Unverified
         }
-        _ => {}
-    }
-
-    dispatch_rpc(engine, method, params, started_at, shutdown).await
+    };
+    dispatch_pipe_rpc_with_peer(
+        engine,
+        client,
+        default_trust,
+        method,
+        params,
+        started_at,
+        shutdown,
+    )
+    .await
 }
 
 fn redact_proxy_json_value(proxy_val: &mut Value) {
@@ -340,10 +627,7 @@ pub async fn dispatch_rpc(
             }))
         }
         "tools.status" => {
-            let check_updates = params
-                .get("check_updates")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let check_updates = parse_optional_bool(&params, "check_updates", false)?;
             let status = engine.tools_status_async(check_updates).await;
             serde_json::to_value(status)
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
@@ -374,12 +658,35 @@ pub async fn dispatch_rpc(
             Ok(json!({ "cancelled": cancelled }))
         }
         "system.focus_ui" => {
-            let window = params
-                .get("window")
-                .and_then(Value::as_str)
-                .unwrap_or("main");
+            let window = parse_optional_str(&params, "window")?.unwrap_or("main");
             engine.focus_ui(window).map_err(core_err_to_rpc)?;
             Ok(json!({ "ok": true }))
+        }
+        "system.open_torrent_inputs" => {
+            #[derive(Deserialize)]
+            struct OpenTorrentInputsReq {
+                inputs: Vec<String>,
+                #[serde(default = "default_open_torrent_source")]
+                source: String,
+                #[serde(default)]
+                ephemeral_session: bool,
+            }
+            fn default_open_torrent_source() -> String {
+                "cli_open".to_string()
+            }
+            let req: OpenTorrentInputsReq = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            if req.inputs.len() > 32 {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "too many torrent inputs (max 32)",
+                    false,
+                ));
+            }
+            let accepted = engine
+                .open_torrent_inputs(&req.inputs, &req.source, req.ephemeral_session)
+                .map_err(core_err_to_rpc)?;
+            Ok(json!({ "accepted": accepted, "ok": true }))
         }
         "system.shutdown" => {
             shutdown.cancel();
@@ -499,10 +806,7 @@ pub async fn dispatch_rpc(
         }
         "download.resume" => {
             let ids = parse_uuid_array(&params, "ids")?;
-            let force = params
-                .get("force")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let force = parse_optional_bool(&params, "force", true)?;
             for id in &ids {
                 engine
                     .resume_async(*id, force)
@@ -556,9 +860,7 @@ pub async fn dispatch_rpc(
         }
         "download.refresh_address" => {
             let id = parse_uuid_field(&params, "id")?;
-            let new_url = params
-                .get("new_url")
-                .and_then(Value::as_str)
+            let new_url = parse_optional_str(&params, "new_url")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
@@ -574,10 +876,7 @@ pub async fn dispatch_rpc(
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
-            let resume = params
-                .get("resume")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let resume = parse_optional_bool(&params, "resume", true)?;
             let item = engine
                 .refresh_download_address_with_context_async(id, new_url, headers, cookies, resume)
                 .await
@@ -624,17 +923,20 @@ pub async fn dispatch_rpc(
                 cookies: Vec<CookieSpec>,
                 #[serde(default)]
                 proxy: Option<ProxyConfig>,
+                #[serde(default)]
+                ephemeral_session: bool,
             }
             let req: MediaProbeReq = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
             let summary = engine
-                .probe_media_manifest_async(
+                .probe_media_manifest_with_privacy_async(
                     &req.url,
                     req.stream_type,
                     req.title.as_deref(),
                     &req.headers,
                     &req.cookies,
                     req.proxy.as_ref(),
+                    req.ephemeral_session,
                 )
                 .await
                 .map_err(core_err_to_rpc)?;
@@ -651,15 +953,18 @@ pub async fn dispatch_rpc(
                 cookies: Vec<CookieSpec>,
                 #[serde(default)]
                 proxy: Option<ProxyConfig>,
+                #[serde(default)]
+                ephemeral_session: bool,
             }
             let req: PlaylistProbeReq = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
             let summary = engine
-                .probe_media_playlist_async(
+                .probe_media_playlist_with_privacy_async(
                     &req.url,
                     &req.headers,
                     &req.cookies,
                     req.proxy.as_ref(),
+                    req.ephemeral_session,
                 )
                 .await
                 .map_err(core_err_to_rpc)?;
@@ -688,10 +993,7 @@ pub async fn dispatch_rpc(
         }
         "download.remove" => {
             let ids = parse_uuid_array(&params, "ids")?;
-            let delete_files = params
-                .get("delete_files")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let delete_files = parse_optional_bool(&params, "delete_files", false)?;
             for id in &ids {
                 engine
                     .remove(*id, delete_files)
@@ -701,8 +1003,8 @@ pub async fn dispatch_rpc(
             Ok(json!({ "removed": ids }))
         }
         "download.set_speed_limit" => {
-            let bps = params.get("bps").and_then(Value::as_u64);
-            if let Some(id_val) = params.get("id").and_then(Value::as_str) {
+            let bps = parse_optional_u64(&params, "bps")?;
+            if let Some(id_val) = parse_optional_str(&params, "id")? {
                 let id = Uuid::parse_str(id_val)
                     .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
                 engine
@@ -716,12 +1018,9 @@ pub async fn dispatch_rpc(
         }
         "download.set_connections" => {
             let id = parse_uuid_field(&params, "id")?;
-            let max_conns_raw = params
-                .get("max_connections")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    RpcError::new(ErrorCode::InvalidParams, "missing 'max_connections'", false)
-                })?;
+            let max_conns_raw = parse_optional_u64(&params, "max_connections")?.ok_or_else(|| {
+                RpcError::new(ErrorCode::InvalidParams, "missing 'max_connections'", false)
+            })?;
             if !(1..=32).contains(&max_conns_raw) {
                 return Err(RpcError::new(
                     ErrorCode::InvalidParams,
@@ -763,10 +1062,7 @@ pub async fn dispatch_rpc(
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
         "queue.start" => {
-            let queue_id = params
-                .get("queue_id")
-                .and_then(Value::as_str)
-                .unwrap_or("main");
+            let queue_id = parse_optional_str(&params, "queue_id")?.unwrap_or("main");
             let (queue, started) = engine
                 .start_queue_with_state(queue_id)
                 .await
@@ -775,10 +1071,7 @@ pub async fn dispatch_rpc(
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
         "queue.stop" => {
-            let queue_id = params
-                .get("queue_id")
-                .and_then(Value::as_str)
-                .unwrap_or("main");
+            let queue_id = parse_optional_str(&params, "queue_id")?.unwrap_or("main");
             let queue = engine
                 .stop_queue_with_state(queue_id)
                 .await
@@ -802,10 +1095,7 @@ pub async fn dispatch_rpc(
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
         "queue.cancel_post_action" => {
-            let queue_id = params
-                .get("queue_id")
-                .and_then(Value::as_str)
-                .unwrap_or("main");
+            let queue_id = parse_optional_str(&params, "queue_id")?.unwrap_or("main");
             let cancelled = engine.cancel_post_queue_action(queue_id);
             Ok(json!({ "cancelled": cancelled }))
         }
@@ -816,6 +1106,36 @@ pub async fn dispatch_rpc(
                 .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'id'", false))?;
             engine
                 .delete_queue_async(id)
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok(json!({ "ok": true }))
+        }
+        "scheduler.list_downloads" => {
+            let queue_id = parse_optional_str(&params, "queue_id")?.map(str::to_string);
+            let items = engine
+                .list_scheduled_downloads_async(queue_id)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(json!({ "items": items }))
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
+        "scheduler.schedule_download" => {
+            let p: zing_ipc::CreateScheduledDownloadParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            let item = engine
+                .schedule_download_async(p)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(json!({ "item": item }))
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
+        "scheduler.cancel_download" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'id'", false))?;
+            engine
+                .cancel_scheduled_download_async(id)
                 .await
                 .map_err(core_err_to_rpc)?;
             Ok(json!({ "ok": true }))
@@ -990,10 +1310,7 @@ pub async fn dispatch_rpc(
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'id'", false))?;
-            let wait = params
-                .get("wait")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let wait = parse_optional_bool(&params, "wait", false)?;
             if wait {
                 let report = engine
                     .run_grabber_project_async(id)
@@ -1059,11 +1376,118 @@ pub async fn dispatch_rpc(
             serde_json::to_value(outcome)
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
+        "torrent.preview" => {
+            #[derive(Default, Deserialize)]
+            #[serde(default)]
+            struct TorrentPreviewParams {
+                input: Option<String>,
+                url: Option<String>,
+                torrent_base64: Option<String>,
+                headers: HashMap<String, String>,
+                cookies: Vec<CookieSpec>,
+                proxy: Option<ProxyConfig>,
+            }
+            let p: TorrentPreviewParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            let preview = engine
+                .preview_torrent_async(
+                    p.input.or(p.url),
+                    p.torrent_base64,
+                    p.headers,
+                    p.cookies,
+                    p.proxy,
+                )
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(preview)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
+        "torrent.set_file_selection" => {
+            let id = parse_uuid_field(&params, "id")?;
+            let indices: Vec<u32> = params
+                .get("selected_indices")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::InvalidParams, "missing 'selected_indices'", false)
+                })?;
+            let summary = engine
+                .set_torrent_file_selection_async(id, indices)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(summary)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
+        "torrent.start_seeding" => {
+            let id = parse_uuid_field(&params, "id")?;
+            let seeding_policy: Option<zing_ipc::SeedingPolicy> = params
+                .get("seeding_policy")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            let summary = engine
+                .start_seeding_async(id, seeding_policy)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(summary)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
+        "torrent.stop_seeding" => {
+            let id = parse_uuid_field(&params, "id")?;
+            let summary = engine
+                .stop_seeding_async(id)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(summary)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
         _ => Err(RpcError::new(
             ErrorCode::InvalidParams,
             format!("unknown RPC method '{method}'"),
             false,
         )),
+    }
+}
+
+fn parse_optional_bool(params: &Value, field: &str, default: bool) -> Result<bool, RpcError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("'{field}' must be a boolean"),
+            false,
+        )),
+    }
+}
+
+fn parse_optional_u64(params: &Value, field: &str) -> Result<Option<u64>, RpcError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("'{field}' must be a non-negative integer or null"),
+                false,
+            )
+        }),
+    }
+}
+
+fn parse_optional_str<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>, RpcError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("'{field}' must be a string or null"),
+                false,
+            )
+        }),
     }
 }
 
@@ -1101,4 +1525,70 @@ fn parse_uuid_array(params: &Value, field: &str) -> Result<Vec<Uuid>, RpcError> 
 fn core_err_to_rpc(err: CoreError) -> RpcError {
     let info = err.to_error_info(0);
     RpcError::new(info.code, info.message, err.is_retryable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EngineConfig;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn rejects_malformed_optional_typed_rpc_params_with_invalid_params() {
+        let tmp = TempDir::new().expect("tmp");
+        let engine = DownloadEngine::new(EngineConfig::new(
+            tmp.path().join("state.db"),
+            tmp.path().to_path_buf(),
+        ))
+        .expect("engine");
+        let shutdown = CancellationToken::new();
+        let started_at = Instant::now();
+
+        let err = dispatch_rpc(
+            &engine,
+            "download.set_speed_limit",
+            json!({ "bps": "fast" }),
+            started_at,
+            &shutdown,
+        )
+        .await
+        .expect_err("non-integer bps must fail with InvalidParams");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        let neg_err = dispatch_rpc(
+            &engine,
+            "download.set_speed_limit",
+            json!({ "bps": -10 }),
+            started_at,
+            &shutdown,
+        )
+        .await
+        .expect_err("negative bps must fail with InvalidParams");
+        assert_eq!(neg_err.code, ErrorCode::InvalidParams);
+
+        let bad_bool = dispatch_rpc(
+            &engine,
+            "tools.status",
+            json!({ "check_updates": "yes" }),
+            started_at,
+            &shutdown,
+        )
+        .await
+        .expect_err("non-bool check_updates must fail with InvalidParams");
+        assert_eq!(bad_bool.code, ErrorCode::InvalidParams);
+
+        // Null clears the speed limit cleanly
+        let ok = dispatch_rpc(
+            &engine,
+            "download.set_speed_limit",
+            json!({ "bps": null }),
+            started_at,
+            &shutdown,
+        )
+        .await
+        .expect("null bps clears speed limit");
+        assert_eq!(ok["ok"], json!(true));
+
+        engine.shutdown_graceful().await;
+    }
 }

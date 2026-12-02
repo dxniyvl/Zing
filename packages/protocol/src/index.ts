@@ -17,6 +17,8 @@ export type ErrorCode =
   | "CHECKSUM_MISMATCH"
   | "ANTIVIRUS_DETECTED"
   | "FILE_CONFLICT"
+  | "TORRENT_METADATA_FAILED"
+  | "TORRENT_PEER_ERROR"
   | "INTERNAL_ERROR";
 
 export interface RpcError {
@@ -44,7 +46,7 @@ export type CategoryKind =
   | "video"
   | "general";
 
-export type SourceKind = "http" | "ftp" | "hls" | "dash" | "batch" | "yt_dlp";
+export type SourceKind = "http" | "ftp" | "hls" | "dash" | "batch" | "yt_dlp" | "torrent";
 
 export type ProxyKind = "system" | "none" | "http" | "https" | "socks4" | "socks5";
 
@@ -100,6 +102,118 @@ export interface MediaSelection {
   container?: string;
 }
 
+export type SeedingMode = "stop_at100" | "seed_until_ratio" | "seed_until_time" | "unlimited";
+
+export interface SeedingPolicy {
+  mode: SeedingMode;
+  ratio_limit_percent: number;
+  time_limit_secs: number;
+}
+
+export interface TorrentSettings {
+  default_seeding_policy: SeedingPolicy;
+  global_upload_limit_bps: number | null;
+  listen_port: number | null;
+  enable_dht: boolean;
+  enable_pex: boolean;
+  enable_upnp: boolean;
+  max_peers_per_torrent: number;
+  clipboard_capture_magnets: boolean;
+  sequential_default: boolean;
+}
+
+export interface TorrentFileInfo {
+  index: number;
+  path: string;
+  size_bytes: number;
+  downloaded_bytes: number;
+  selected: boolean;
+  priority: number;
+}
+
+export interface TorrentPreview {
+  info_hash: string;
+  name: string;
+  total_bytes: number;
+  selected_bytes: number;
+  piece_length: number;
+  piece_count: number;
+  private_torrent: boolean;
+  trackers: string[];
+  files: TorrentFileInfo[];
+  disk_free_bytes?: number | null;
+  duplicate_of_id?: string | null;
+  preview_token: string;
+}
+
+export interface TorrentSelection {
+  info_hash?: string | null;
+  selected_file_indices?: number[] | null;
+  torrent_base64?: string | null;
+  seeding_policy?: SeedingPolicy | null;
+  sequential: boolean;
+  preview_token?: string | null;
+}
+
+export interface TorrentSummaryMeta {
+  info_hash: string;
+  seeding: boolean;
+  uploaded_bytes: number;
+  upload_bps: number;
+  ratio_percent: number;
+  peers: number;
+  seeds: number;
+  piece_count: number;
+  pieces_completed: number;
+  seeding_policy: SeedingPolicy;
+  private_torrent: boolean;
+}
+
+export interface TorrentPeerInfo {
+  addr: string;
+  client?: string | null;
+  dl_bps: number;
+  up_bps: number;
+  progress_percent: number;
+  flags: string;
+}
+
+export interface TorrentTrackerInfo {
+  url: string;
+  status: string;
+  peers?: number | null;
+  seeds?: number | null;
+  next_announce_secs?: number | null;
+  last_error?: string | null;
+}
+
+export interface TorrentInspectorDetail {
+  info_hash: string;
+  magnet_uri?: string | null;
+  piece_count: number;
+  piece_length: number;
+  piece_states: number[];
+  files: TorrentFileInfo[];
+  peers: TorrentPeerInfo[];
+  trackers: TorrentTrackerInfo[];
+  dht_enabled: boolean;
+  pex_enabled: boolean;
+  uploaded_bytes: number;
+  upload_bps: number;
+  seeding: boolean;
+  seeding_policy: SeedingPolicy;
+  sequential: boolean;
+  logs: string[];
+}
+
+export interface TorrentAssociationStatus {
+  is_portable: boolean;
+  torrent_registered: boolean;
+  magnet_registered: boolean;
+  registered_command?: string | null;
+  current_exe: string;
+}
+
 export interface AddDownloadParams {
   url: string;
   source_page_url?: string | null;
@@ -118,6 +232,7 @@ export interface AddDownloadParams {
   conflict_policy?: ConflictPolicy;
   ephemeral_session?: boolean;
   media_selection?: MediaSelection | null;
+  torrent_selection?: TorrentSelection | null;
 }
 
 export interface DownloadSummary {
@@ -145,6 +260,8 @@ export interface DownloadSummary {
   link_refresh_armed: boolean;
   created_at_ms: number;
   completed_at_ms: number | null;
+  ephemeral_session?: boolean;
+  torrent?: TorrentSummaryMeta | null;
 }
 
 export interface SegmentSpan {
@@ -174,6 +291,7 @@ export interface DownloadInspectorDetail {
   request_headers: Record<string, string>;
   retry_log: string[];
   mux_log: string[];
+  torrent?: TorrentInspectorDetail | null;
 }
 
 export interface ZipEntryInfo {
@@ -239,6 +357,28 @@ export interface QueueConfig {
   running: boolean;
 }
 
+export type ScheduledDownloadStatus = "pending" | "triggered" | "failed";
+
+export interface ScheduledDownload {
+  id: string;
+  queue_id: string;
+  url: string;
+  scheduled_at_ms: number;
+  speed_limit_bps?: number | null;
+  status: ScheduledDownloadStatus;
+  download_id?: string | null;
+  error_message?: string | null;
+  created_at_ms: number;
+  triggered_at_ms?: number | null;
+}
+
+export interface CreateScheduledDownloadParams {
+  queue_id: string;
+  url: string;
+  scheduled_at_ms: number;
+  speed_limit_bps?: number | null;
+}
+
 export interface BatchPreviewItem {
   url: string;
   suggested_filename: string;
@@ -274,6 +414,7 @@ export interface AppSettings {
   locale: string;
   backdrop_mode: BackdropMode | string;
   reduced_motion: ReducedMotionMode | string;
+  ui_scale_percent?: number;
   default_save_dir: string;
   default_connections: number;
   global_speed_limit_bps: number | null;
@@ -292,6 +433,7 @@ export interface AppSettings {
   ytdlp_path?: string | null;
   quickjs_path?: string | null;
   ytdlp_enabled?: boolean;
+  torrent: TorrentSettings;
 }
 
 export type TelemetryMode =
@@ -309,6 +451,11 @@ export interface ProgressDelta {
   eta_s: number | null;
   conn: number;
   stage_pct: number | null;
+  up_bps?: number;
+  peers?: number;
+  seeds?: number;
+  seeding?: boolean;
+  uploaded_bytes?: number;
 }
 
 export interface InspectedSegments {
@@ -335,6 +482,7 @@ export type ServerEvent =
     }
   | { topic: "evt.item_removed"; payload: { ids: string[] } }
   | { topic: "evt.queue_updated"; payload: { queue: QueueConfig } }
+  | { topic: "evt.scheduled_downloads_updated"; payload: { queue_id: string } }
   | {
       topic: "evt.post_queue_action_pending";
       payload: { queue_id: string; action: PostQueueAction; grace_secs: number };
@@ -344,6 +492,10 @@ export type ServerEvent =
   | { topic: "evt.grabber_updated"; payload: { project: GrabberProject } }
   | { topic: "evt.sync_updated"; payload: { item: SyncTrackedUrl } }
   | { topic: "evt.tools_install_progress"; payload: ToolsInstallProgressEvent }
+  | {
+      topic: "evt.torrent_prompt_requested";
+      payload: { input: string; source: string; ephemeral_session: boolean };
+    }
   | { topic: "evt.progress_tick"; payload: ProgressTick };
 
 export type MediaToolKind = "ytdlp" | "ffmpeg" | "quickjs";
@@ -445,6 +597,9 @@ export interface BrowserRegistrationStatus {
   installed: boolean;
   manifest_exists: boolean;
   host_binary_exists: boolean;
+  path_matches_current: boolean;
+  registered_host_path?: string | null;
+  issue?: string | null;
 }
 
 export interface BrowserIntegrationStatus {

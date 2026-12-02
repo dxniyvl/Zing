@@ -65,13 +65,14 @@ pub fn registry_subkey_for(browser: BrowserTarget) -> String {
     }
 }
 
-/// Returns the manifest filename written for a browser target.
+/// Returns the per-browser manifest filename written for a browser target so Chromium-family
+/// installations (Chrome, Edge, Brave) stay isolated and never clobber one another.
 pub fn manifest_path_for(manifest_dir: &Path, browser: BrowserTarget) -> PathBuf {
     let filename = match browser {
         BrowserTarget::Firefox => format!("{NATIVE_HOST_NAME}.firefox.json"),
-        BrowserTarget::Chrome | BrowserTarget::Edge | BrowserTarget::Brave => {
-            format!("{NATIVE_HOST_NAME}.chromium.json")
-        }
+        BrowserTarget::Chrome => format!("{NATIVE_HOST_NAME}.chrome.json"),
+        BrowserTarget::Edge => format!("{NATIVE_HOST_NAME}.edge.json"),
+        BrowserTarget::Brave => format!("{NATIVE_HOST_NAME}.brave.json"),
     };
     manifest_dir.join(filename)
 }
@@ -171,8 +172,16 @@ pub fn discover_nmh_binary_path() -> PathBuf {
 pub fn install_native_messaging_hosts(
     opts: &NmhInstallOptions,
 ) -> Result<BrowserIntegrationStatus, CoreError> {
+    if !opts.dry_run && !opts.host_binary_path.is_file() {
+        return Err(CoreError::Internal(format!(
+            "Native Messaging host binary not found at '{}'",
+            opts.host_binary_path.display()
+        )));
+    }
     std::fs::create_dir_all(&opts.manifest_dir)?;
 
+    let host_exists = opts.host_binary_path.is_file();
+    let host_path_str = opts.host_binary_path.to_string_lossy().to_string();
     let mut statuses = Vec::with_capacity(opts.browsers.len());
     for &browser in &opts.browsers {
         let manifest_path = manifest_path_for(&opts.manifest_dir, browser);
@@ -199,14 +208,21 @@ pub fn install_native_messaging_hosts(
             registry_key: format!(r"HKCU\{subkey}"),
             manifest_path: manifest_path.to_string_lossy().to_string(),
             installed,
-            manifest_exists: manifest_path.exists(),
-            host_binary_exists: opts.host_binary_path.exists(),
+            manifest_exists: manifest_path.is_file(),
+            host_binary_exists: host_exists,
+            path_matches_current: host_exists,
+            registered_host_path: Some(host_path_str.clone()),
+            issue: if host_exists {
+                None
+            } else {
+                Some("Host binary does not exist".to_string())
+            },
         });
     }
 
     Ok(BrowserIntegrationStatus {
         host_name: NATIVE_HOST_NAME.to_string(),
-        host_binary_path: opts.host_binary_path.to_string_lossy().to_string(),
+        host_binary_path: host_path_str,
         browsers: statuses,
     })
 }
@@ -221,19 +237,9 @@ pub fn uninstall_native_messaging_hosts(
         let subkey = registry_subkey_for(browser);
 
         if !opts.dry_run {
-            let _ = delete_hkcu_subkey(&subkey);
+            delete_hkcu_subkey(&subkey)?;
         }
-        let keep_shared_chromium = matches!(
-            browser,
-            BrowserTarget::Chrome | BrowserTarget::Edge | BrowserTarget::Brave
-        ) && [BrowserTarget::Chrome, BrowserTarget::Edge, BrowserTarget::Brave]
-            .into_iter()
-            .any(|other| {
-                !opts.browsers.contains(&other)
-                    && !opts.dry_run
-                    && read_hkcu_default_string(&registry_subkey_for(other)).is_some()
-            });
-        if !keep_shared_chromium && manifest_path.exists() {
+        if manifest_path.exists() {
             let _ = std::fs::remove_file(&manifest_path);
         }
 
@@ -243,7 +249,10 @@ pub fn uninstall_native_messaging_hosts(
             manifest_path: manifest_path.to_string_lossy().to_string(),
             installed: false,
             manifest_exists: manifest_path.exists(),
-            host_binary_exists: opts.host_binary_path.exists(),
+            host_binary_exists: opts.host_binary_path.is_file(),
+            path_matches_current: false,
+            registered_host_path: None,
+            issue: None,
         });
     }
 
@@ -252,6 +261,115 @@ pub fn uninstall_native_messaging_hosts(
         host_binary_path: opts.host_binary_path.to_string_lossy().to_string(),
         browsers: statuses,
     })
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn validate_manifest_file(
+    browser: BrowserTarget,
+    manifest_file: &Path,
+    expected_host_binary: &Path,
+) -> (Option<String>, bool, Option<String>) {
+    let Ok(raw) = std::fs::read_to_string(manifest_file) else {
+        return (
+            None,
+            false,
+            Some("Manifest file is missing or unreadable".to_string()),
+        );
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, false, Some("Manifest file is not valid JSON".to_string()));
+    };
+
+    let registered_host = val
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if val.get("name").and_then(serde_json::Value::as_str) != Some(NATIVE_HOST_NAME) {
+        return (
+            registered_host,
+            false,
+            Some(format!("Manifest 'name' must be '{NATIVE_HOST_NAME}'")),
+        );
+    }
+    if val.get("type").and_then(serde_json::Value::as_str) != Some("stdio") {
+        return (
+            registered_host,
+            false,
+            Some("Manifest 'type' must be 'stdio'".to_string()),
+        );
+    }
+
+    match browser {
+        BrowserTarget::Firefox => {
+            let has_canonical_ext = val
+                .get("allowed_extensions")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|id| id == FIREFOX_EXTENSION_ID)
+                });
+            if !has_canonical_ext {
+                return (
+                    registered_host,
+                    false,
+                    Some(format!(
+                        "Manifest 'allowed_extensions' missing '{FIREFOX_EXTENSION_ID}'"
+                    )),
+                );
+            }
+        }
+        BrowserTarget::Chrome | BrowserTarget::Edge | BrowserTarget::Brave => {
+            let expected_origin = format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/");
+            let has_canonical_origin = val
+                .get("allowed_origins")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|orig| orig.eq_ignore_ascii_case(&expected_origin))
+                });
+            if !has_canonical_origin {
+                return (
+                    registered_host,
+                    false,
+                    Some(format!(
+                        "Manifest 'allowed_origins' missing '{expected_origin}'"
+                    )),
+                );
+            }
+        }
+    }
+
+    let Some(ref host_str) = registered_host else {
+        return (None, false, Some("Manifest missing 'path'".to_string()));
+    };
+    let host_path = Path::new(host_str);
+    if !host_path.is_file() {
+        return (
+            registered_host,
+            false,
+            Some("Registered host binary does not exist".to_string()),
+        );
+    }
+    if !paths_refer_to_same_file(host_path, expected_host_binary) {
+        return (
+            registered_host,
+            false,
+            Some("Registered host binary points to a different Zing build".to_string()),
+        );
+    }
+
+    (registered_host, true, None)
 }
 
 /// Inspects current Native Messaging registration status across Chrome, Edge, Brave, and Firefox.
@@ -267,41 +385,83 @@ pub fn inspect_browser_integration(
         BrowserTarget::Firefox,
     ];
 
+    let host_exists = host_binary_path.is_file();
     let mut statuses = Vec::with_capacity(browsers.len());
     for browser in browsers {
         let manifest_path = manifest_path_for(manifest_dir, browser);
         let subkey = registry_subkey_for(browser);
-        let manifest_exists = manifest_path.exists();
-        let manifest_path_valid = |p: &Path| -> bool {
-            let Ok(raw) = std::fs::read_to_string(p) else {
-                return false;
-            };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                return false;
-            };
-            val.get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(|s| Path::new(s).is_file())
-                .unwrap_or(false)
-        };
-        let installed = if check_registry {
-            read_hkcu_default_string(&subkey)
-                .map(|val| {
-                    let p = Path::new(val.trim());
-                    !val.trim().is_empty() && p.is_file() && manifest_path_valid(p)
-                })
-                .unwrap_or(false)
+        let manifest_exists = manifest_path.is_file();
+
+        let mut effective_manifest_path = manifest_path.clone();
+        let mut effective_manifest_exists = manifest_exists;
+
+        let (installed, path_matches_current, registered_host_path, issue) = if check_registry {
+            match read_hkcu_default_string(&subkey) {
+                None => (
+                    false,
+                    false,
+                    None,
+                    Some("Registry entry missing".to_string()),
+                ),
+                Some(val) if val.trim().is_empty() => (
+                    false,
+                    false,
+                    None,
+                    Some("Registry entry is empty".to_string()),
+                ),
+                Some(val) => {
+                    let reg_manifest_path = PathBuf::from(val.trim());
+                    effective_manifest_path = reg_manifest_path.clone();
+                    effective_manifest_exists = reg_manifest_path.is_file();
+                    if !effective_manifest_exists {
+                        (
+                            false,
+                            false,
+                            None,
+                            Some("Registry points to a missing manifest file".to_string()),
+                        )
+                    } else {
+                        let (reg_host, matches_host, manifest_issue) =
+                            validate_manifest_file(browser, &reg_manifest_path, host_binary_path);
+                        if let Some(err) = manifest_issue {
+                            (false, matches_host, reg_host, Some(err))
+                        } else if !paths_refer_to_same_file(&reg_manifest_path, &manifest_path) {
+                            (
+                                false,
+                                matches_host,
+                                reg_host,
+                                Some("Registry points to a manifest in a different data directory".to_string()),
+                            )
+                        } else {
+                            (true, true, reg_host, None)
+                        }
+                    }
+                }
+            }
+        } else if !manifest_exists {
+            (
+                false,
+                false,
+                None,
+                Some("Manifest file does not exist".to_string()),
+            )
         } else {
-            manifest_exists && manifest_path_valid(&manifest_path)
+            let (reg_host, matches_host, manifest_issue) =
+                validate_manifest_file(browser, &manifest_path, host_binary_path);
+            let ok = manifest_issue.is_none();
+            (ok, matches_host, reg_host, manifest_issue)
         };
 
         statuses.push(BrowserRegistrationStatus {
             browser,
             registry_key: format!(r"HKCU\{subkey}"),
-            manifest_path: manifest_path.to_string_lossy().to_string(),
+            manifest_path: effective_manifest_path.to_string_lossy().to_string(),
             installed,
-            manifest_exists,
-            host_binary_exists: host_binary_path.exists(),
+            manifest_exists: effective_manifest_exists,
+            host_binary_exists: host_exists,
+            path_matches_current,
+            registered_host_path,
+            issue,
         });
     }
 
@@ -374,9 +534,39 @@ fn write_hkcu_default_string(_subkey: &str, _value: &str) -> Result<(), CoreErro
 }
 
 #[cfg(windows)]
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty()
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            out.push('%');
+            rest = after_start;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
 fn read_hkcu_default_string(subkey: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
     };
 
     let subkey_w = to_wide_null(subkey);
@@ -397,7 +587,7 @@ fn read_hkcu_default_string(subkey: &str) -> Option<String> {
             std::ptr::null_mut(),
             &mut bytes_needed,
         );
-        if rc != 0 || kind != REG_SZ || bytes_needed < 2 {
+        if rc != 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) || bytes_needed < 2 {
             RegCloseKey(hkey);
             return None;
         }
@@ -415,7 +605,12 @@ fn read_hkcu_default_string(subkey: &str) -> Option<String> {
             return None;
         }
         let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..nul]))
+        let raw = String::from_utf16_lossy(&buf[..nul]);
+        if kind == REG_EXPAND_SZ {
+            Some(expand_env_vars(&raw))
+        } else {
+            Some(raw)
+        }
     }
 }
 
@@ -426,13 +621,16 @@ fn read_hkcu_default_string(_subkey: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn delete_hkcu_subkey(subkey: &str) -> Result<(), CoreError> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
     let subkey_w = to_wide_null(subkey);
     // SAFETY: Valid null-terminated UTF-16 subkey under HKCU.
-    unsafe {
-        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+    let rc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr()) } as u32;
+    if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(CoreError::Io(std::io::Error::from_raw_os_error(rc as i32)))
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -460,6 +658,15 @@ mod tests {
         let installed = install_native_messaging_hosts(&opts).expect("dry-run install");
         assert_eq!(installed.host_name, NATIVE_HOST_NAME);
         assert_eq!(installed.browsers.len(), 4);
+
+        // Verify Chromium-family targets write isolated per-browser manifests
+        let chrome_path = manifest_path_for(&manifest_dir, BrowserTarget::Chrome);
+        let edge_path = manifest_path_for(&manifest_dir, BrowserTarget::Edge);
+        let brave_path = manifest_path_for(&manifest_dir, BrowserTarget::Brave);
+        let firefox_path = manifest_path_for(&manifest_dir, BrowserTarget::Firefox);
+        let unique_paths: std::collections::HashSet<_> =
+            [&chrome_path, &edge_path, &brave_path, &firefox_path].into_iter().collect();
+        assert_eq!(unique_paths.len(), 4);
         for b in &installed.browsers {
             assert!(b.installed);
             assert!(b.manifest_exists);
@@ -533,6 +740,99 @@ mod tests {
 
         assert_eq!(discover_nmh_binary_in_dir(&flat_dir), flat_exe);
         assert_eq!(discover_nmh_binary_in_dir(&packaged_dir), pkg_exe);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_detects_stale_host_path_and_invalid_manifest_schema() {
+        let tmp = std::env::temp_dir().join(format!("zing_nmh_inspect_{}", Uuid::now_v7()));
+        let debug_dir = tmp.join("debug");
+        let release_dir = tmp.join("release");
+        let manifest_dir = tmp.join("manifests");
+        std::fs::create_dir_all(&debug_dir).expect("mkdir debug");
+        std::fs::create_dir_all(&release_dir).expect("mkdir release");
+
+        let debug_exe = debug_dir.join("zing-nmh.exe");
+        let release_exe = release_dir.join("zing-nmh.exe");
+        std::fs::write(&debug_exe, b"MZ").expect("write debug exe");
+        std::fs::write(&release_exe, b"MZ").expect("write release exe");
+
+        // 1. Install pointing to debug_exe
+        let mut opts = NmhInstallOptions::default_for_host(debug_exe.clone(), manifest_dir.clone());
+        opts.dry_run = true;
+        install_native_messaging_hosts(&opts).expect("install debug");
+
+        // Inspecting as debug_exe -> installed & path_matches_current == true
+        let ok_status = inspect_browser_integration(&manifest_dir, &debug_exe, false);
+        assert!(ok_status.browsers.iter().all(|b| b.installed && b.path_matches_current && b.issue.is_none()));
+
+        // Inspecting as release_exe -> stale path detected!
+        let stale_status = inspect_browser_integration(&manifest_dir, &release_exe, false);
+        for b in &stale_status.browsers {
+            assert!(!b.installed, "stale build path must not report installed");
+            assert!(!b.path_matches_current);
+            assert!(b.registered_host_path.is_some());
+            assert!(
+                b.issue
+                    .as_deref()
+                    .is_some_and(|i| i.contains("different Zing build")),
+                "expected stale build issue, got {:?}",
+                b.issue
+            );
+        }
+
+        // 2. Corrupt Chromium manifest (missing canonical allowed_origins) & Firefox manifest (wrong type)
+        let chrome_manifest_path = manifest_path_for(&manifest_dir, BrowserTarget::Chrome);
+        std::fs::write(
+            &chrome_manifest_path,
+            serde_json::to_string_pretty(&json!({
+                "name": NATIVE_HOST_NAME,
+                "type": "stdio",
+                "path": release_exe.to_string_lossy(),
+                "allowed_origins": ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]
+            }))
+            .unwrap(),
+        )
+        .expect("write bad chrome manifest");
+
+        let ff_manifest_path = manifest_path_for(&manifest_dir, BrowserTarget::Firefox);
+        std::fs::write(
+            &ff_manifest_path,
+            serde_json::to_string_pretty(&json!({
+                "name": NATIVE_HOST_NAME,
+                "type": "websocket",
+                "path": release_exe.to_string_lossy(),
+                "allowed_extensions": [FIREFOX_EXTENSION_ID]
+            }))
+            .unwrap(),
+        )
+        .expect("write bad ff manifest");
+
+        let invalid_status = inspect_browser_integration(&manifest_dir, &release_exe, false);
+        let chrome = invalid_status
+            .browsers
+            .iter()
+            .find(|b| b.browser == BrowserTarget::Chrome)
+            .unwrap();
+        assert!(!chrome.installed);
+        assert!(chrome.issue.as_deref().is_some_and(|i| i.contains("allowed_origins")));
+
+        let ff = invalid_status
+            .browsers
+            .iter()
+            .find(|b| b.browser == BrowserTarget::Firefox)
+            .unwrap();
+        assert!(!ff.installed);
+        assert!(ff.issue.as_deref().is_some_and(|i| i.contains("stdio")));
+
+        // 3. Non-dry-run install with missing binary fails explicitly
+        let mut missing_opts =
+            NmhInstallOptions::default_for_host(tmp.join("missing-zing-nmh.exe"), manifest_dir.clone());
+        missing_opts.dry_run = false;
+        let err = install_native_messaging_hosts(&missing_opts)
+            .expect_err("non-dry-run install must fail when host binary is missing");
+        assert!(err.to_string().contains("not found"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

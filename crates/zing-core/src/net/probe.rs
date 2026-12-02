@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, LAST_MODIFIED, PROXY_AUTHENTICATE,
+    CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, LAST_MODIFIED, LOCATION, PROXY_AUTHENTICATE,
     PROXY_AUTHORIZATION, RANGE, WWW_AUTHENTICATE,
 };
 use reqwest::{Client, Method, Response, StatusCode};
@@ -71,9 +71,21 @@ pub fn parse_and_validate_url(raw_url: &str) -> Result<Url, CoreError> {
 /// Applies custom headers and cookies onto a `HeaderMap`,
 /// ensuring `Accept-Encoding: identity` is preserved for exact byte-range alignment.
 pub fn apply_request_headers(
+    headers_out: HeaderMap,
+    custom_headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    target_url: &Url,
+) -> HeaderMap {
+    apply_request_headers_for_origin(headers_out, custom_headers, cookies, None, target_url)
+}
+
+/// Applies custom headers and cookies onto a `HeaderMap`, binding host-only cookies
+/// (`domain == ""`) strictly to `initial_origin` (or `target_url` if `initial_origin` is `None`).
+pub fn apply_request_headers_for_origin(
     mut headers_out: HeaderMap,
     custom_headers: &HashMap<String, String>,
     cookies: &[CookieSpec],
+    initial_origin: Option<&Url>,
     target_url: &Url,
 ) -> HeaderMap {
     for (k, v) in custom_headers {
@@ -96,12 +108,16 @@ pub fn apply_request_headers(
             .to_ascii_lowercase();
         let path = target_url.path();
         let is_https = target_url.scheme().eq_ignore_ascii_case("https");
+        let same_as_initial = initial_origin.is_none_or(|orig| orig.origin() == target_url.origin());
         let pairs: Vec<String> = cookies
             .iter()
             .filter(|c| {
                 let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
-                let domain_match =
-                    dom.is_empty() || host == dom || host.ends_with(&format!(".{dom}"));
+                let domain_match = if dom.is_empty() {
+                    same_as_initial
+                } else {
+                    host == dom || host.ends_with(&format!(".{dom}"))
+                };
                 let path_match = c.path.is_empty() || path.starts_with(&c.path);
                 let secure_match = !c.secure || is_https;
                 domain_match && path_match && secure_match
@@ -130,9 +146,27 @@ pub fn apply_request_headers(
     headers_out
 }
 
+fn strip_cross_origin_sensitive_headers(headers: &mut HeaderMap, preserve_proxy_auth: bool) {
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            if preserve_proxy_auth && name == &PROXY_AUTHORIZATION {
+                return false;
+            }
+            zing_ipc::is_sensitive_header_name(s)
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
+}
+
 /// Executes an HTTP request with automatic `401 Unauthorized` (origin) and
 /// `407 Proxy Authentication Required` (proxy) challenge-response handling for Basic and
-/// Digest (MD5/SHA-256), using URL userinfo, explicit proxy config, or `CredentialVault`.
+/// Digest (MD5/SHA-256), using URL userinfo, explicit proxy config, or `CredentialVault`,
+/// while stripping sensitive headers and host-only cookies on cross-origin redirects.
 ///
 /// Returns an explicit unsupported-auth error if a server or proxy strictly demands
 /// unsupported schemes such as NTLM or Negotiate.
@@ -146,15 +180,46 @@ pub async fn send_http_with_auth(
 ) -> Result<Response, CoreError> {
     let mut tried_proxy_auth = false;
     let mut tried_origin_auth = false;
+    let mut redirect_hops = 0usize;
 
     let mut current_url = url.clone();
+    let mut current_method = method.clone();
     loop {
         let resp = client
-            .request(method.clone(), current_url.clone())
+            .request(current_method.clone(), current_url.clone())
             .headers(headers.clone())
             .send()
             .await
             .map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
+
+        if resp.status().is_redirection()
+            && let Some(loc_raw) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+            && let Ok(next_url) = current_url.join(loc_raw.trim())
+        {
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(CoreError::InvalidUrl(format!(
+                    "refused redirect to unsupported scheme '{}'",
+                    next_url.scheme()
+                )));
+            }
+            redirect_hops += 1;
+            if redirect_hops > 10 {
+                return Err(CoreError::Network("too many HTTP redirects".to_string()));
+            }
+            if next_url.origin() != current_url.origin() {
+                strip_cross_origin_sensitive_headers(&mut headers, proxy.is_some());
+                tried_origin_auth = false;
+            }
+            if resp.status() == StatusCode::SEE_OTHER
+                && current_method != Method::GET
+                && current_method != Method::HEAD
+            {
+                current_method = Method::GET;
+            }
+            current_url = next_url;
+            drop(resp);
+            continue;
+        }
 
         match resp.status() {
             StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
@@ -185,9 +250,15 @@ pub async fn send_http_with_auth(
                 tried_proxy_auth = true;
 
                 let proxy_auth = if !challenges.is_empty() {
-                    respond_to_proxy_challenges(&challenges, method.as_str(), url, proxy, vault)?
+                    respond_to_proxy_challenges(
+                        &challenges,
+                        current_method.as_str(),
+                        &current_url,
+                        proxy,
+                        vault,
+                    )?
                 } else if let Some((u, p)) =
-                    lookup_proxy_credentials(proxy, url.scheme(), None, vault)
+                    lookup_proxy_credentials(proxy, current_url.scheme(), None, vault)
                 {
                     Some(build_basic_header(&u, &p))
                 } else {
@@ -232,7 +303,12 @@ pub async fn send_http_with_auth(
 
                 let target_url = resp.url().clone();
                 let auth_header = if !challenges.is_empty() {
-                    respond_to_challenges(&challenges, method.as_str(), &target_url, vault)?
+                    respond_to_challenges(
+                        &challenges,
+                        current_method.as_str(),
+                        &target_url,
+                        vault,
+                    )?
                 } else if let Some((u, p, _)) = lookup_site_credentials(&target_url, None, vault) {
                     Some(build_basic_header(&u, &p))
                 } else {
@@ -247,7 +323,7 @@ pub async fn send_http_with_auth(
                 // Retry directly against the 401-issuing `target_url` so credentials for a redirect
                 // target are never sent back to an intermediate redirector.
                 if target_url.origin() != current_url.origin() {
-                    headers.remove(AUTHORIZATION);
+                    strip_cross_origin_sensitive_headers(&mut headers, proxy.is_some());
                 }
                 current_url = target_url;
                 if let Ok(hv) = HeaderValue::from_str(&auth_val) {

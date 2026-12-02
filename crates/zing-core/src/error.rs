@@ -82,6 +82,12 @@ pub enum CoreError {
     #[error("media manifest/stream error: {0}")]
     Media(String),
 
+    #[error("torrent metadata error: {0}")]
+    TorrentMetadata(String),
+
+    #[error("torrent peer error: {0}")]
+    TorrentPeer(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -145,7 +151,19 @@ impl CoreError {
             Self::DrmProtected(_) => (ErrorCode::DrmProtected, None),
             Self::FfmpegMissing(_) => (ErrorCode::FfmpegMissing, None),
             Self::Media(_) => (ErrorCode::ProbeFailed, None),
-            Self::Io(_) => (ErrorCode::DiskFull, None),
+            Self::TorrentMetadata(_) => (ErrorCode::TorrentMetadataFailed, None),
+            Self::TorrentPeer(_) => (ErrorCode::TorrentPeerError, None),
+            Self::Io(err) => {
+                let is_win_disk_full = matches!(err.raw_os_error(), Some(112 | 39));
+                let code = match err.kind() {
+                    std::io::ErrorKind::StorageFull => ErrorCode::DiskFull,
+                    _ if is_win_disk_full => ErrorCode::DiskFull,
+                    std::io::ErrorKind::PermissionDenied => ErrorCode::PathAccessDenied,
+                    std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+                    _ => ErrorCode::InternalError,
+                };
+                (code, None)
+            }
             Self::Db(_) | Self::Cancelled | Self::Internal(_) => (ErrorCode::InternalError, None),
         };
 
@@ -156,5 +174,26 @@ impl CoreError {
             occurred_at_ms: Utc::now().timestamp_millis(),
             attempts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn maps_io_error_kinds_to_accurate_error_codes() {
+        let perm = CoreError::Io(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(perm.to_error_info(0).code, ErrorCode::PathAccessDenied);
+
+        let missing = CoreError::Io(std::io::Error::from(ErrorKind::NotFound));
+        assert_eq!(missing.to_error_info(0).code, ErrorCode::NotFound);
+
+        let full = CoreError::Io(std::io::Error::from(ErrorKind::StorageFull));
+        assert_eq!(full.to_error_info(0).code, ErrorCode::DiskFull);
+
+        let other = CoreError::Io(std::io::Error::new(ErrorKind::BrokenPipe, "pipe broken"));
+        assert_eq!(other.to_error_info(0).code, ErrorCode::InternalError);
     }
 }

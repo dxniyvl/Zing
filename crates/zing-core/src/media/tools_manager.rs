@@ -33,7 +33,7 @@ use crate::media::ytdlp::{resolve_ytdlp_binary_in, verify_ytdlp_binary};
 use crate::net::proxy::{
     build_http_client_no_redirect_with_proxy, build_http_client_with_proxy,
 };
-use crate::storage::file::to_windows_extended_path;
+use crate::storage::file::{move_file_ex_replace, to_windows_extended_path};
 
 /// Release download base for Zing-hosted media tool binaries (`qjs.exe` and stripped LGPL FFmpeg).
 const MEDIA_TOOLS_RELEASE_BASE: &str =
@@ -557,14 +557,18 @@ impl Default for ToolEndpoints {
                 checksum_filename: "SHA2-256SUMS".to_string(),
             },
             quickjs: ToolAssetSource {
-                latest_release_url: None,
+                latest_release_url: Some(
+                    "https://github.com/dxniyvl/Zing/releases/latest".to_string(),
+                ),
                 asset_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/qjs.exe"),
                 checksum_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/MEDIA_TOOLS_SHA256SUMS.txt"),
                 asset_filename: "qjs.exe".to_string(),
                 checksum_filename: "MEDIA_TOOLS_SHA256SUMS.txt".to_string(),
             },
             ffmpeg: ToolAssetSource {
-                latest_release_url: None,
+                latest_release_url: Some(
+                    "https://github.com/dxniyvl/Zing/releases/latest".to_string(),
+                ),
                 asset_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/zing-ffmpeg-win64-lgpl.zip"),
                 checksum_url: format!("{MEDIA_TOOLS_RELEASE_BASE}/MEDIA_TOOLS_SHA256SUMS.txt"),
                 asset_filename: "zing-ffmpeg-win64-lgpl.zip".to_string(),
@@ -637,8 +641,10 @@ fn save_managed_manifest(
     file.sync_data()?;
     drop(file);
     let eff_dst = to_windows_extended_path(&dst);
-    let _ = std::fs::remove_file(&eff_dst);
-    std::fs::rename(&eff_tmp, &eff_dst)?;
+    if let Err(err) = move_file_ex_replace(&eff_tmp, &eff_dst) {
+        let _ = std::fs::remove_file(&eff_tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1485,30 +1491,6 @@ async fn download_and_hash_asset(
     Ok((downloaded, total_bytes.or(Some(downloaded)), actual_hex))
 }
 
-#[cfg(windows)]
-fn move_file_ex_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `src_w` and `dst_w` are valid NUL-terminated UTF-16 file paths.
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 /// Atomically swaps a single staged binary into `target_path` (using `MoveFileExW` on Windows
 /// with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, or rename+rollback on Unix).
 fn atomic_swap_file(staged_file: &Path, target_path: &Path) -> Result<(), CoreError> {
@@ -1710,13 +1692,24 @@ impl ToolsManager {
         let cancel = CancellationToken::new();
         let probe = async {
             if source.latest_release_url.is_some() {
-                let (tag, _, _) = resolve_locked_release_urls(source, proxy, &cancel)
-                    .await
-                    .ok()?;
+                let (tag, locked_checksum_url, _) =
+                    resolve_locked_release_urls(source, proxy, &cancel)
+                        .await
+                        .ok()?;
                 let tag = tag?;
+                let sha256 = if matches!(tool, MediaToolKind::Ffmpeg | MediaToolKind::Quickjs) {
+                    fetch_checksum_text(client, proxy, &locked_checksum_url, &cancel)
+                        .await
+                        .ok()
+                        .and_then(|text| {
+                            parse_sha256_checksum(&text, Some(&source.asset_filename)).ok()
+                        })
+                } else {
+                    None
+                };
                 Some(UpstreamLatest {
                     tag: Some(tag),
-                    sha256: None,
+                    sha256,
                 })
             } else {
                 let text = fetch_checksum_text(client, proxy, &source.checksum_url, &cancel)
@@ -1839,29 +1832,13 @@ impl ToolsManager {
                             None
                         }
                     });
-                    let up_to_date = match (&upstream, source) {
-                        (Some(u), _) if u.tag.is_some() => {
-                            let latest_norm =
-                                u.tag.as_deref().map(normalize_version_token).unwrap_or_default();
-                            let local_norm = eff_version
-                                .as_deref()
-                                .map(normalize_version_token)
-                                .or_else(|| {
-                                    if source == MediaToolSource::Managed {
-                                        rec.and_then(|r| r.release_tag.as_deref())
-                                            .map(normalize_version_token)
-                                    } else {
-                                        None
-                                    }
-                                });
-                            local_norm.map(|loc| !latest_norm.is_empty() && loc == latest_norm)
-                        }
-                        (Some(u), MediaToolSource::Managed) if u.sha256.is_some() => {
-                            let up_sha = u.sha256.as_deref().unwrap_or("");
-                            rec.map(|r| !up_sha.is_empty() && r.sha256.eq_ignore_ascii_case(up_sha))
-                        }
-                        _ => None,
-                    };
+                    let up_to_date = compute_tool_up_to_date(
+                        tool,
+                        source,
+                        eff_version.as_deref(),
+                        rec,
+                        upstream.as_ref(),
+                    );
 
                     MediaToolStatusEntry {
                         tool,
@@ -2203,6 +2180,60 @@ impl ToolsManager {
     }
 }
 
+/// Evaluates whether an installed tool matches upstream without confusing binary `--version`
+/// strings (`FFmpeg 9.1`, `QuickJS 0.18.0`) against Zing repository release tags (`v1.2.0`).
+fn compute_tool_up_to_date(
+    tool: MediaToolKind,
+    source: MediaToolSource,
+    eff_version: Option<&str>,
+    rec: Option<&ManagedToolRecord>,
+    upstream: Option<&UpstreamLatest>,
+) -> Option<bool> {
+    let u = upstream?;
+    match source {
+        MediaToolSource::Managed => {
+            if let (Some(up_sha), Some(r)) = (u.sha256.as_deref(), rec)
+                && !up_sha.is_empty()
+            {
+                return Some(r.sha256.eq_ignore_ascii_case(up_sha));
+            }
+            if let (Some(up_tag), Some(rec_tag)) =
+                (u.tag.as_deref(), rec.and_then(|r| r.release_tag.as_deref()))
+            {
+                let latest_norm = normalize_version_token(up_tag);
+                let local_norm = normalize_version_token(rec_tag);
+                if !latest_norm.is_empty() && !local_norm.is_empty() {
+                    return Some(local_norm == latest_norm);
+                }
+            }
+            if tool == MediaToolKind::Ytdlp
+                && let (Some(up_tag), Some(loc_ver)) = (u.tag.as_deref(), eff_version)
+            {
+                let latest_norm = normalize_version_token(up_tag);
+                let local_norm = normalize_version_token(loc_ver);
+                if !latest_norm.is_empty() && !local_norm.is_empty() {
+                    return Some(local_norm == latest_norm);
+                }
+            }
+            None
+        }
+        MediaToolSource::Bundled if tool != MediaToolKind::Ytdlp => {
+            let up_tag = u.tag.as_deref()?;
+            let up_ver = parse_quickjs_semver(up_tag)?;
+            let app_ver = parse_quickjs_semver(env!("CARGO_PKG_VERSION"))?;
+            Some(up_ver <= app_ver)
+        }
+        _ if tool == MediaToolKind::Ytdlp => {
+            let up_tag = u.tag.as_deref()?;
+            let loc_ver = eff_version?;
+            let latest_norm = normalize_version_token(up_tag);
+            let local_norm = normalize_version_token(loc_ver);
+            Some(!latest_norm.is_empty() && local_norm == latest_norm)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2307,6 +2338,97 @@ mod tests {
             serde_json::from_str(legacy).expect("legacy manifest.json must deserialize");
         assert!(parsed.tools.contains_key("ytdlp"));
         assert!(!parsed.tools.contains_key("quickjs"));
+    }
+
+    #[test]
+    fn computes_managed_and_bundled_up_to_date_across_zing_release_tags_and_sha256() {
+        let managed_rec = ManagedToolRecord {
+            version: "9.1".to_string(),
+            release_tag: Some("v1.1.0".to_string()),
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            installed_at_ms: 1700000000000,
+        };
+        let upstream_same_tag_no_sha = UpstreamLatest {
+            tag: Some("v1.1.0".to_string()),
+            sha256: None,
+        };
+        // FFmpeg live version "9.1" must NOT falsely mismatch Zing release tag "v1.1.0"
+        assert_eq!(
+            compute_tool_up_to_date(
+                MediaToolKind::Ffmpeg,
+                MediaToolSource::Managed,
+                Some("9.1"),
+                Some(&managed_rec),
+                Some(&upstream_same_tag_no_sha),
+            ),
+            Some(true)
+        );
+
+        // Legacy manifest entry with `release_tag: None` still reports up_to_date via SHA-256
+        let legacy_rec = ManagedToolRecord {
+            version: "0.18.0".to_string(),
+            release_tag: None,
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            installed_at_ms: 1700000000000,
+        };
+        let upstream_same_sha = UpstreamLatest {
+            tag: Some("v1.1.0".to_string()),
+            sha256: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        };
+        assert_eq!(
+            compute_tool_up_to_date(
+                MediaToolKind::Quickjs,
+                MediaToolSource::Managed,
+                Some("0.18.0"),
+                Some(&legacy_rec),
+                Some(&upstream_same_sha),
+            ),
+            Some(true)
+        );
+
+        // Newer upstream hash marks Managed tool as needing Update (`Some(false)`)
+        let upstream_newer = UpstreamLatest {
+            tag: Some("v99.0.0".to_string()),
+            sha256: Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string()),
+        };
+        assert_eq!(
+            compute_tool_up_to_date(
+                MediaToolKind::Ffmpeg,
+                MediaToolSource::Managed,
+                Some("9.1"),
+                Some(&managed_rec),
+                Some(&upstream_newer),
+            ),
+            Some(false)
+        );
+
+        // System PATH yt-dlp matches against its own upstream release tag
+        let ytdlp_upstream = UpstreamLatest {
+            tag: Some("2026.11.23".to_string()),
+            sha256: None,
+        };
+        assert_eq!(
+            compute_tool_up_to_date(
+                MediaToolKind::Ytdlp,
+                MediaToolSource::Path,
+                Some("2026.11.23"),
+                None,
+                Some(&ytdlp_upstream),
+            ),
+            Some(true)
+        );
+
+        // Bundled FFmpeg / QuickJS in v1.2.0 reports up-to-date when upstream tag <= 1.2.0
+        assert_eq!(
+            compute_tool_up_to_date(
+                MediaToolKind::Ffmpeg,
+                MediaToolSource::Bundled,
+                Some("9.1"),
+                None,
+                Some(&upstream_same_tag_no_sha),
+            ),
+            Some(true)
+        );
     }
 
     #[test]

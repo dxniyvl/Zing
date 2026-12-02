@@ -19,6 +19,8 @@ pub enum ErrorCode {
     ChecksumMismatch,
     AntivirusDetected,
     FileConflict,
+    TorrentMetadataFailed,
+    TorrentPeerError,
     InternalError,
 }
 

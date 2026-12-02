@@ -443,6 +443,55 @@ fn finalize_part_file_windows(part_path: &Path, final_path: &Path) -> std::io::R
     }
 }
 
+/// Atomically replaces `dst` with `src` using `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+/// with sharing-violation retry backoff on Windows, or `std::fs::rename` elsewhere.
+pub fn move_file_ex_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        move_file_ex_with_retry(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+/// Resolves the user's Downloads folder (`FOLDERID_Downloads` via Win32 `SHGetKnownFolderPath`
+/// on Windows, falling back to `USERPROFILE\Downloads` or current working directory).
+pub fn default_downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+
+        let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+        // SAFETY: Valid KNOWNFOLDERID reference and output pointer; freed with CoTaskMemFree.
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw_ptr) };
+        if hr == 0 && !raw_ptr.is_null() {
+            let mut len = 0usize;
+            // SAFETY: `SHGetKnownFolderPath` returns a null-terminated UTF-16 buffer when S_OK.
+            while unsafe { *raw_ptr.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: Slice covers exact UTF-16 code units before the null terminator.
+            let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+            let resolved = PathBuf::from(String::from_utf16_lossy(slice));
+            // SAFETY: Allocated by Shell Known Folder API for `CoTaskMemFree`.
+            unsafe {
+                CoTaskMemFree(raw_ptr.cast());
+            }
+            if !resolved.as_os_str().is_empty() {
+                return resolved;
+            }
+        }
+    }
+
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|p| PathBuf::from(p).join("Downloads"))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
 #[cfg(windows)]
 fn move_file_ex_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -567,11 +616,23 @@ pub fn free_disk_space_bytes(dir: &Path) -> Option<u64> {
 
 /// Computes the lowercase hex SHA-256 digest of a file using streaming 256 KiB reads.
 pub fn compute_sha256_file(path: &Path) -> Result<String, CoreError> {
+    compute_sha256_file_cancellable(path, &tokio_util::sync::CancellationToken::new())
+}
+
+/// Cancellable counterpart of [`compute_sha256_file`], checking `cancel.is_cancelled()` between
+/// 256 KiB read chunks so pausing or shutting down aborts multi-GB verification within milliseconds.
+pub fn compute_sha256_file_cancellable(
+    path: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, CoreError> {
     let eff = to_windows_extended_path(path);
     let mut file = File::open(eff)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_BUF_SIZE];
     loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -583,12 +644,24 @@ pub fn compute_sha256_file(path: &Path) -> Result<String, CoreError> {
 
 /// Computes the lowercase hex MD5 digest of a file using streaming 256 KiB reads.
 pub fn compute_md5_file(path: &Path) -> Result<String, CoreError> {
+    compute_md5_file_cancellable(path, &tokio_util::sync::CancellationToken::new())
+}
+
+/// Cancellable counterpart of [`compute_md5_file`], checking `cancel.is_cancelled()` between
+/// 256 KiB read chunks.
+pub fn compute_md5_file_cancellable(
+    path: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, CoreError> {
     use md5::Md5;
     let eff = to_windows_extended_path(path);
     let mut file = File::open(eff)?;
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; HASH_BUF_SIZE];
     loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;

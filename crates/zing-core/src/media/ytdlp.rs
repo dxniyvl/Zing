@@ -161,6 +161,14 @@ fn invalidate_cached_ytdlp_info_json(key: &YtDlpInfoCacheKey) {
     }
 }
 
+#[doc(hidden)]
+pub fn ytdlp_info_cache_contains_url_for_test(url: &str) -> bool {
+    if let Ok(cache) = YTDLP_INFO_CACHE.lock() {
+        return cache.keys().any(|k| k.url == url);
+    }
+    false
+}
+
 /// RAII temporary `yt-dlp` `--load-info-json` file stored with restricted owner-only ACLs.
 struct TempInfoJsonFile {
     path: PathBuf,
@@ -2183,11 +2191,7 @@ pub async fn run_ytdlp_download(
     let _ = db
         .update_download_state_async(summary.id, DownloadState::Downloading, None, None)
         .await;
-    let _ = events_tx.send(ServerEvent::StateChanged {
-        id: summary.id,
-        prev_state,
-        item: summary.clone(),
-    });
+    crate::engine::emit_state_changed(events_tx, summary.id, prev_state, summary);
 
     let container = media_selection
         .map(|m| m.container.trim().to_ascii_lowercase())
@@ -2565,11 +2569,7 @@ pub async fn run_ytdlp_download(
                                 None,
                             )
                             .await;
-                        let _ = events_tx.send(ServerEvent::StateChanged {
-                            id: summary.id,
-                            prev_state: prev,
-                            item: summary.clone(),
-                        });
+                        crate::engine::emit_state_changed(events_tx, summary.id, prev, summary);
                     }
                     if status == "finished" {
                         telemetry.set_stage_pct(Some(100.0));

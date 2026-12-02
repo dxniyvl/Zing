@@ -1,7 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use base64::Engine as _;
 use serde_json::Value;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -11,12 +12,13 @@ use zing_core::nmh_installer::{
     install_native_messaging_hosts, uninstall_native_messaging_hosts,
 };
 use zing_ipc::{
-    BrowserIntegrationStatus, BrowserTarget, ProgressTick, RpcError, ServerEvent,
+    BrowserIntegrationStatus, BrowserTarget, ProgressTick, RpcError, ServerEvent, SourceKind,
+    TorrentAssociationStatus,
 };
 
 use crate::dwm::{self, AppearanceState};
 use crate::updater::{AppUpdateCheckResult, AppUpdateProgress};
-use crate::{AppState, PendingMainEvent, clipboard, shell, tray, updater};
+use crate::{AppState, PendingMainEvent, associations, clipboard, shell, tray, updater};
 
 /// Direct in-process JSON-RPC dispatch into `zing-core`, avoiding Named Pipe loopback overhead.
 #[tauri::command]
@@ -195,8 +197,7 @@ pub fn is_basket_visible(app: AppHandle) -> bool {
 /// ready to receive any buffered `dropped-urls` / `clipboard-urls` / `ui-action` events.
 #[tauri::command]
 pub fn notify_main_ready(app: AppHandle, state: State<'_, Arc<AppState>>) {
-    state.main_ready.store(true, Ordering::Release);
-    crate::flush_pending_main_events(&app, &state);
+    crate::mark_main_ready_and_flush(&app, &state);
 }
 
 /// Restores (or creates) and focuses the main window (invoked from Drop Basket or tray).
@@ -213,8 +214,59 @@ pub fn open_main_window(
     Ok(())
 }
 
-/// Extracts URLs from text/files dropped onto the Drop Basket or Main Window and forwards
-/// them to the Main Window's Add Download / Batch flow.
+pub(crate) const MAX_TORRENT_FILE_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PickedTorrentFile {
+    pub filename: String,
+    pub base64: String,
+}
+
+/// Safely validates and reads a `.torrent` file (up to 32 MiB, non-UNC) in Rust so WebView JS
+/// never inspects raw local filesystem paths.
+pub(crate) async fn read_torrent_file_limited(path: &Path) -> Result<PickedTorrentFile, String> {
+    shell::reject_unc_path(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "torrent" {
+        return Err("only .torrent files are supported".to_string());
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("failed to stat torrent file: {e}"))?;
+    if !meta.is_file() {
+        return Err("selected torrent path is not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("selected torrent file is empty".to_string());
+    }
+    if meta.len() > MAX_TORRENT_FILE_READ_BYTES {
+        return Err(format!(
+            "selected torrent file exceeds {} MiB limit",
+            MAX_TORRENT_FILE_READ_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("failed to read torrent file: {e}"))?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.torrent")
+        .to_string();
+    Ok(PickedTorrentFile {
+        filename,
+        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+}
+
+/// Extracts URLs, `magnet:` URIs, and `.torrent` files dropped onto the Drop Basket or Main Window
+/// and forwards them to the Main Window's Add Download / Batch / Torrent Preview flows.
 #[tauri::command]
 pub async fn dispatch_dropped_payload(
     app: AppHandle,
@@ -222,9 +274,21 @@ pub async fn dispatch_dropped_payload(
     raw_text: Option<String>,
     file_paths: Option<Vec<String>>,
 ) -> Result<Vec<String>, String> {
-    let mut urls = Vec::new();
+    let mut regular_urls = Vec::new();
+    let mut magnet_uris = Vec::new();
+    let mut torrent_files = Vec::new();
+    let mut push_extracted = |extracted: Vec<String>| {
+        for u in extracted {
+            if zing_core::torrent::is_magnet_uri(&u) {
+                magnet_uris.push(u);
+            } else {
+                regular_urls.push(u);
+            }
+        }
+    };
+
     if let Some(text) = raw_text {
-        urls.extend(clipboard::extract_download_urls(&text));
+        push_extracted(clipboard::extract_download_urls(&text));
     }
     if let Some(paths) = file_paths {
         for p in paths {
@@ -234,7 +298,11 @@ pub async fn dispatch_dropped_payload(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "txt" | "ef2" | "url") {
+            if ext == "torrent" {
+                if let Ok(picked) = read_torrent_file_limited(&path).await {
+                    torrent_files.push(picked);
+                }
+            } else if matches!(ext.as_str(), "txt" | "ef2" | "url") {
                 const MAX_EF2_BYTES: u64 = 2 * 1024 * 1024;
                 const MAX_TEXT_BYTES: u64 = 512 * 1024;
                 let max_bytes = if ext == "ef2" {
@@ -248,21 +316,75 @@ pub async fn dispatch_dropped_payload(
                 {
                     if ext == "ef2" {
                         if let Ok(entries) = zing_core::batch::import_ef2(&content) {
-                            urls.extend(entries.into_iter().map(|e| e.url));
+                            push_extracted(entries.into_iter().map(|e| e.url).collect());
                         }
                     } else {
-                        urls.extend(clipboard::extract_download_urls(&content));
+                        push_extracted(clipboard::extract_download_urls(&content));
                     }
                 }
             }
         }
     }
 
-    if !urls.is_empty() {
-        crate::emit_or_queue_main_event(&app, &state, PendingMainEvent::DroppedUrls(urls.clone()));
+    let mut returned = Vec::with_capacity(regular_urls.len() + magnet_uris.len() + torrent_files.len());
+    returned.extend(regular_urls.iter().cloned());
+    returned.extend(magnet_uris.iter().cloned());
+    for tf in &torrent_files {
+        returned.push(format!("torrent://local/{}", tf.filename));
+    }
+
+    if !regular_urls.is_empty() {
+        crate::emit_or_queue_main_event(&app, &state, PendingMainEvent::DroppedUrls(regular_urls));
+    }
+    if !magnet_uris.is_empty() {
+        crate::emit_or_queue_main_event(
+            &app,
+            &state,
+            PendingMainEvent::OpenTorrentInputs(magnet_uris),
+        );
+    }
+    if !torrent_files.is_empty() {
+        crate::emit_or_queue_main_event(
+            &app,
+            &state,
+            PendingMainEvent::OpenTorrentFiles(torrent_files),
+        );
+    }
+    if !returned.is_empty() {
         tray::restore_main_window(&app);
     }
-    Ok(urls)
+    Ok(returned)
+}
+
+async fn resolve_torrent_shell_target(
+    engine: &zing_core::DownloadEngine,
+    summary: &zing_ipc::DownloadSummary,
+    for_open: bool,
+) -> PathBuf {
+    let default_target = PathBuf::from(&summary.save_dir).join(&summary.filename);
+    if summary.source_kind != SourceKind::Torrent {
+        return default_target;
+    }
+
+    if for_open
+        && default_target.is_dir()
+        && let Ok(detail) = engine.inspect_download_async(summary.id).await
+        && let Some(t) = detail.torrent
+    {
+        let selected: Vec<_> = t.files.iter().filter(|f| f.selected).collect();
+        if selected.len() == 1 {
+            let candidate = default_target.join(&selected[0].path);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if default_target.exists() {
+        return default_target;
+    }
+
+    PathBuf::from(&summary.save_dir)
 }
 
 /// Reveals a known download or Grabber project folder in Windows Explorer.
@@ -281,7 +403,7 @@ pub async fn reveal_in_explorer(
             .get_download_async(id)
             .await
             .map_err(|e| e.to_string())?;
-        PathBuf::from(&summary.save_dir).join(&summary.filename)
+        resolve_torrent_shell_target(&state.engine, &summary, false).await
     } else if let Some(raw_proj_id) = grabber_project_id {
         let proj_id = raw_proj_id.trim();
         let projects = state
@@ -303,8 +425,8 @@ pub async fn reveal_in_explorer(
         .map_err(|e| format!("reveal_in_explorer join error: {e}"))?
 }
 
-/// Opens a completed download with its associated default application.
-/// Resolves the target path strictly from `StateDb` and requires `DownloadState::Completed`.
+/// Opens a completed download with its associated default application (or opens Explorer for
+/// multi-file torrent directories). Resolves target strictly from `StateDb`.
 #[tauri::command]
 pub async fn open_downloaded_file(
     state: State<'_, Arc<AppState>>,
@@ -320,10 +442,17 @@ pub async fn open_downloaded_file(
     if summary.state != zing_ipc::DownloadState::Completed {
         return Err("only completed downloads can be opened".to_string());
     }
-    let target = PathBuf::from(&summary.save_dir).join(&summary.filename);
-    tokio::task::spawn_blocking(move || shell::open_downloaded_file(&target))
-        .await
-        .map_err(|e| format!("open_downloaded_file join error: {e}"))?
+    let target = resolve_torrent_shell_target(&state.engine, &summary, true).await;
+    let is_multi_file_dir = summary.source_kind == SourceKind::Torrent && target.is_dir();
+    tokio::task::spawn_blocking(move || {
+        if is_multi_file_dir {
+            shell::reveal_in_explorer(&target)
+        } else {
+            shell::open_downloaded_file(&target)
+        }
+    })
+    .await
+    .map_err(|e| format!("open_downloaded_file join error: {e}"))?
 }
 
 /// Toggles the deduplicated background clipboard URL watcher.
@@ -667,4 +796,91 @@ pub async fn install_app_update(
 pub async fn quit_app(app: AppHandle, _state: State<'_, Arc<AppState>>) -> Result<(), String> {
     crate::initiate_graceful_exit(app);
     Ok(())
+}
+
+/// Opens a native file dialog for `.torrent` files and reads up to 32 MiB in Rust.
+#[tauri::command]
+pub async fn pick_and_read_torrent_file(
+    app: AppHandle,
+) -> Result<Option<PickedTorrentFile>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("BitTorrent Files", &["torrent"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let Some(file_path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("invalid selected torrent path: {e}"))?;
+    read_torrent_file_limited(&path).await.map(Some)
+}
+
+/// Returns the current opt-in Windows `.torrent` and `magnet:` HKCU association status.
+#[tauri::command]
+pub async fn get_torrent_association_status() -> Result<TorrentAssociationStatus, String> {
+    tokio::task::spawn_blocking(associations::get_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Registers opt-in HKCU `.torrent` and `magnet:` protocol associations pointing to `zing-desktop.exe`.
+#[tauri::command]
+pub async fn register_torrent_associations() -> Result<TorrentAssociationStatus, String> {
+    tokio::task::spawn_blocking(associations::register)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Removes Zing's per-user HKCU `.torrent` and `magnet:` registrations cleanly.
+#[tauri::command]
+pub async fn unregister_torrent_associations() -> Result<TorrentAssociationStatus, String> {
+    tokio::task::spawn_blocking(associations::unregister)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_torrent_file_limited_validates_extension_unc_size_and_b64() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zing_cmd_torrent_test_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        let txt = tmp_dir.join("not_a_torrent.txt");
+        std::fs::write(&txt, b"hello").expect("write txt");
+        assert!(read_torrent_file_limited(&txt).await.is_err());
+
+        let empty = tmp_dir.join("empty.torrent");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert!(read_torrent_file_limited(&empty).await.is_err());
+
+        let unc = PathBuf::from(r"\\evil-server\share\sample.torrent");
+        assert!(read_torrent_file_limited(&unc).await.is_err());
+
+        let valid = tmp_dir.join("sample.torrent");
+        let payload = b"d4:infod4:name4:testee";
+        std::fs::write(&valid, payload).expect("write valid torrent");
+        let picked = read_torrent_file_limited(&valid)
+            .await
+            .expect("read valid torrent");
+        assert_eq!(picked.filename, "sample.torrent");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(picked.base64)
+            .expect("decode b64");
+        assert_eq!(decoded, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zing_core::ipc_server::serve_named_pipe;
+use zing_core::ipc_server::serve_named_pipe_for_test as serve_named_pipe;
 use zing_core::{DownloadEngine, EngineConfig};
 use zing_ipc::{ClientKind, DownloadState};
 use zing_nmh::framing::{read_native_message, write_native_message};
@@ -611,6 +611,205 @@ async fn p0_1_nmh_and_pipe_enforce_allowlists_and_redact_proxy_passwords() {
         .expect("CLI system.ping must succeed");
     assert!(ping_ok.get("version").is_some());
 
+    drop(browser_to_nmh);
+    relay_handle.await.expect("relay join");
+    shutdown.cancel();
+    pipe_handle.await.expect("pipe join");
+    engine.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nmh_relays_incognito_torrent_prompt_and_respects_method_allowlist() {
+    let tmp = std::env::temp_dir().join(format!("zing_nmh_tor_{}", Uuid::now_v7()));
+    let db_path = tmp.join("state.db");
+    let save_dir = tmp.join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let engine = Arc::new(DownloadEngine::new(EngineConfig::new(db_path.clone(), save_dir)).expect("engine"));
+    let mut events = engine.subscribe_events();
+
+    let pipe_name = format!(r"\\.\pipe\zing-nmh-tor-{}", Uuid::now_v7());
+    let shutdown = CancellationToken::new();
+    let pipe_engine = engine.clone();
+    let pipe_shutdown = shutdown.clone();
+    let pipe_name_srv = pipe_name.clone();
+    let pipe_handle = tokio::spawn(async move {
+        let _ = serve_named_pipe(pipe_name_srv, pipe_engine, pipe_shutdown).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (mut browser_to_nmh, nmh_stdin) = tokio::io::duplex(64 * 1024);
+    let (nmh_stdout, mut nmh_to_browser) = tokio::io::duplex(64 * 1024);
+    let relay_cfg = RelayConfig {
+        pipe_name,
+        desktop_exe_path: None,
+        cold_start_timeout: Duration::from_secs(1),
+        default_client: ClientKind::NmhFirefox,
+    };
+    let relay_handle = tokio::spawn(async move {
+        run_relay(nmh_stdin, nmh_stdout, relay_cfg)
+            .await
+            .expect("relay clean exit");
+    });
+
+    // 1. Relay Incognito magnet prompt over stdio -> Named Pipe -> DownloadEngine
+    let magnet = "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=PrivateArchive";
+    write_native_message(
+        &mut browser_to_nmh,
+        &json!({
+            "v": 1,
+            "kind": "req",
+            "id": "tor-1",
+            "client": "nmh_firefox",
+            "method": "ext.intercept_download",
+            "params": {
+                "url": magnet,
+                "tab_url": "https://mirror.example.org/",
+                "ephemeral_session": true,
+                "ui_behavior": "prompt_dialog"
+            }
+        }),
+    )
+    .await
+    .expect("write native magnet prompt");
+
+    let res = read_native_message(&mut nmh_to_browser)
+        .await
+        .expect("read native res")
+        .expect("some frame");
+    assert_eq!(res["ok"], true, "NMH must relay magnet ext.intercept_download: {res:?}");
+    assert_eq!(res["result"]["action"], "take_over");
+    assert_eq!(res["result"]["reason"], "torrent_prompt");
+
+    let mut saw_ephemeral_prompt = false;
+    for _ in 0..6 {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        else {
+            break;
+        };
+        if let zing_ipc::ServerEvent::TorrentPromptRequested {
+            input,
+            source,
+            ephemeral_session,
+        } = ev
+        {
+            assert_eq!(input, magnet);
+            assert_eq!(source, "extension");
+            assert!(ephemeral_session);
+            saw_ephemeral_prompt = true;
+            break;
+        }
+    }
+    assert!(saw_ephemeral_prompt, "expected ephemeral TorrentPromptRequested");
+
+    // 2. Browser NMH cannot call CLI/UI torrent RPCs or system.open_torrent_inputs
+    for blocked in ["torrent.preview", "torrent.start_seeding", "system.open_torrent_inputs"] {
+        write_native_message(
+            &mut browser_to_nmh,
+            &json!({
+                "v": 1,
+                "kind": "req",
+                "id": format!("blk-{blocked}"),
+                "client": "cli",
+                "method": blocked,
+                "params": {}
+            }),
+        )
+        .await
+        .expect("write blocked msg");
+        let blk_res = read_native_message(&mut nmh_to_browser)
+            .await
+            .expect("read blocked res")
+            .expect("some");
+        assert_eq!(blk_res["ok"], false, "NMH must reject {blocked}");
+    }
+
+    drop(browser_to_nmh);
+    relay_handle.await.expect("relay join");
+    shutdown.cancel();
+    pipe_handle.await.expect("pipe join");
+    engine.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn p1_3_nmh_70_idle_clients_and_relay_envelope_validation() {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let tmp = std::env::temp_dir().join(format!("zing_nmh_p13_{}", Uuid::now_v7()));
+    let db_path = tmp.join("state.db");
+    let save_dir = tmp.join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let engine = Arc::new(
+        DownloadEngine::new(EngineConfig::new(db_path, save_dir)).expect("engine"),
+    );
+    let pipe_name = format!(r"\\.\pipe\zing-nmh-p13-{}", Uuid::now_v7());
+    let shutdown = CancellationToken::new();
+
+    let pipe_srv = pipe_name.clone();
+    let engine_srv = engine.clone();
+    let shutdown_srv = shutdown.clone();
+    let pipe_handle = tokio::spawn(async move {
+        let _ = serve_named_pipe(pipe_srv, engine_srv, shutdown_srv).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut idle_conns = Vec::with_capacity(70);
+    for _ in 0..70 {
+        let c = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+            }
+        };
+        idle_conns.push(c);
+    }
+
+    let (nmh_rx, mut browser_to_nmh) = tokio::io::duplex(64 * 1024);
+    let (mut nmh_to_browser, nmh_tx) = tokio::io::duplex(64 * 1024);
+    let cfg = RelayConfig {
+        pipe_name: pipe_name.clone(),
+        desktop_exe_path: None,
+        cold_start_timeout: Duration::from_secs(2),
+        default_client: ClientKind::NmhChrome,
+    };
+    let relay_handle = tokio::spawn(async move {
+        let _ = run_relay(nmh_rx, nmh_tx, cfg).await;
+    });
+
+    // Reject bad protocol version `v: 99` and unexpected `kind: "res"`.
+    for bad_msg in [
+        json!({ "v": 99, "kind": "req", "id": "bad-v", "method": "system.ping", "params": {} }),
+        json!({ "v": 1, "kind": "res", "id": "bad-kind", "method": "system.ping", "params": {} }),
+    ] {
+        write_native_message(&mut browser_to_nmh, &bad_msg).await.unwrap();
+        let res = read_native_message(&mut nmh_to_browser).await.unwrap().unwrap();
+        assert_eq!(res["ok"], false, "must reject invalid envelope: {res:?}");
+        assert_eq!(res["error"]["code"], "INVALID_PARAMS");
+    }
+
+    // Valid NMH fast-lane status check succeeds promptly even with 70 idle pipe connections.
+    write_native_message(
+        &mut browser_to_nmh,
+        &json!({ "v": 1, "kind": "req", "id": "ok-status", "method": "ext.get_status", "params": {} }),
+    )
+    .await
+    .unwrap();
+    let status_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_native_message(&mut nmh_to_browser),
+    )
+    .await
+    .expect("ext.get_status must not stall under 70 idle clients")
+    .unwrap()
+    .unwrap();
+    assert_eq!(status_res["ok"], true);
+    assert_eq!(status_res["result"]["connected"], true);
+
+    drop(idle_conns);
     drop(browser_to_nmh);
     relay_handle.await.expect("relay join");
     shutdown.cancel();
