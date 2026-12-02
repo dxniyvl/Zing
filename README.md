@@ -35,7 +35,7 @@
 
 ## Features
 
-- **Tiny ~60–70 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (while retaining lossless muxing, MP3/M4A extraction, and subtitle embedding) and paired it with **QuickJS-NG** — keeping the entire installed package including `yt-dlp` and the video grabber around **60–70 MB** on disk.
+- **Tiny ~70-80 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (while retaining lossless muxing, MP3/M4A extraction, and subtitle embedding) and paired it with **QuickJS-NG** — keeping the entire installed package including `yt-dlp` and the video grabber around **60–70 MB** on disk.
 - **Faster file downloads:** Splits downloads into up to 32 parallel connections so large files finish faster.
 - **Pause and resume anytime:** Pick up right where you left off after a pause, restart, or expired link.
 - **Integrated BitTorrent & Magnet support:** Download `.torrent` files and `magnet:` links natively with selective file picking, DHT/PEX/UPnP, sequential download, per-torrent/global upload caps, configurable seeding policies, and optional Windows `.torrent` / `magnet:` associations.
