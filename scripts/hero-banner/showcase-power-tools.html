@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, initial-scale=1.0" />
+<title>Zing — Remote ZIP64, Smart Queues &amp; Site Grabber</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1080px;
+    height: 560px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+  }
+  .canvas-root {
+    position: relative;
+    width: 1080px;
+    height: 560px;
+    background:
+      radial-gradient(560px 320px at 26% 24%, rgba(56, 189, 248, 0.14), transparent 72%),
+      radial-gradient(460px 300px at 78% 70%, rgba(129, 140, 248, 0.16), transparent 72%),
+      #08080B;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(ellipse 75% 68% at 50% 35%, rgba(0,0,0,0.9) 10%, transparent 86%);
+    mask-image: radial-gradient(ellipse 75% 68% at 50% 35%, rgba(0,0,0,0.9) 10%, transparent 86%);
+  }
+  .header {
+    position: relative;
+    z-index: 5;
+    padding-top: 24px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #38BDF8;
+    box-shadow: 0 0 8px #38BDF8;
+  }
+  .title {
+    margin-top: 10px;
+    font-size: 32px;
+    font-weight: 750;
+    letter-spacing: -0.032em;
+    line-height: 1.12;
+  }
+  .title-accent {
+    background: linear-gradient(90deg, #E4E4E7 0%, #38BDF8 35%, #818CF8 68%, #E4E4E7 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .stage {
+    position: relative;
+    z-index: 5;
+    margin-top: 18px;
+    width: 1080px;
+    flex: 1;
+  }
+  .win-zip {
+    position: absolute;
+    left: 28px;
+    top: 12px;
+    width: 570px;
+    height: 336px;
+    border-radius: 12px;
+    padding: 1px;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.52), rgba(255,255,255,0.12));
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+    z-index: 3;
+  }
+  .win-sched {
+    position: absolute;
+    right: 28px;
+    top: 56px;
+    width: 576px;
+    height: 372px;
+    border-radius: 12px;
+    padding: 1px;
+    background: linear-gradient(135deg, rgba(129, 140, 248, 0.58), rgba(255,255,255,0.14));
+    box-shadow: -18px 22px 64px rgba(0, 0, 0, 0.86);
+    z-index: 6;
+  }
+  .win-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 11px;
+    overflow: hidden;
+    background: #0C0C0E;
+  }
+  .win-zip .win-inner img {
+    width: 126%;
+    height: auto;
+    margin-left: -13%;
+    margin-top: -11%;
+    display: block;
+  }
+  .win-sched .win-inner img {
+    width: 130%;
+    height: auto;
+    margin-left: -15%;
+    margin-top: -7.5%;
+    display: block;
+  }
+  .tool-tabs {
+    position: absolute;
+    right: 46px;
+    top: 8px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 11px;
+    background: rgba(18, 18, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow: 0 14px 36px rgba(0,0,0,0.72);
+  }
+  .tt-chip {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(255,255,255,0.06);
+    color: #A1A1AA;
+  }
+  .tt-chip.lit {
+    background: rgba(56, 189, 248, 0.20);
+    color: #BAE6FD;
+    border: 1px solid rgba(56, 189, 248, 0.42);
+  }
+  .auto-pill {
+    position: absolute;
+    left: 48px;
+    bottom: 22px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: 13px;
+    background: rgba(18, 18, 22, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255,255,255,0.08);
+  }
+  .auto-metric {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: #34D399;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    padding: 4px 8px;
+    border-radius: 8px;
+  }
+  .auto-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .auto-top {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 650;
+    color: #FAFAFA;
+  }
+  .auto-sub {
+    font-size: 9.5px;
+    color: #A1A1AA;
+  }
+</style>
+</head>
+<body>
+<div class="canvas-root">
+  <div class="dot-grid"></div>
+
+  <div class="header">
+    <div class="pill-badge">
+      <span class="pill-dot" id="pill-dot"></span>
+      <span>Power Tools &middot; HTTP Range ZIP64 &middot; Queues &amp; Scheduler &middot; Site Grabber</span>
+    </div>
+    <h1 class="title">Extract remote ZIPs, <span class="title-accent" id="title-accent">automate every queue.</span></h1>
+  </div>
+
+  <div class="stage">
+    <div class="win-zip">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-zip-preview.png" alt="Remote ZIP64 Preview" />
+      </div>
+    </div>
+
+    <div class="win-sched">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-scheduler.png" alt="Queues and Smart Scheduler" />
+      </div>
+    </div>
+
+    <div class="tool-tabs" id="tool-tabs">
+      <span class="tt-chip lit" id="t-0">ZIP64 Range</span>
+      <span class="tt-chip" id="t-1">Queues &amp; Sleep</span>
+      <span class="tt-chip" id="t-2">Batch [001..050]</span>
+      <span class="tt-chip" id="t-3">Site Grabber</span>
+    </div>
+
+    <div class="auto-pill" id="auto-pill">
+      <span class="auto-metric">0.03%</span>
+      <div class="auto-text">
+        <span class="auto-top" id="auto-top">47.1 KB fetched of 160 MB ZIP64</span>
+        <span class="auto-sub">ETag 304 Sync &middot; .ef2 Batch &middot; 30s Shutdown Grace</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const titleAccent = document.getElementById('title-accent');
+  const pillDot = document.getElementById('pill-dot');
+  const toolTabs = document.getElementById('tool-tabs');
+  const autoPill = document.getElementById('auto-pill');
+  const chips = [0, 1, 2, 3].map(i => document.getElementById(`t-${i}`));
+
+  window.renderFrame = function(t) {
+    const a = t * Math.PI * 2;
+    titleAccent.style.backgroundPosition = `${(50 + 45 * Math.sin(a)).toFixed(2)}% 50%`;
+    pillDot.style.opacity = (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(a * 2))).toFixed(3);
+
+    toolTabs.style.transform = `translate3d(0, ${(Math.sin(a + 1.5) * 2.5).toFixed(2)}px, 0)`;
+    autoPill.style.transform = `translate3d(0, ${(Math.sin(a) * 2.5).toFixed(2)}px, 0)`;
+
+    const idx = Math.floor(t * 4) % 4;
+    chips.forEach((c, i) => {
+      c.className = i === idx ? 'tt-chip lit' : 'tt-chip';
+    });
+  };
+  window.renderFrame(0);
+})();
+</script>
+</body>
+</html>

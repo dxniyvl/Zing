@@ -288,6 +288,42 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
           created_at_ms: now - 400000,
           completed_at_ms: now - 380000,
         },
+        {
+          id: 'dl-torrent',
+          url: 'magnet:?xt=urn:btih:8e4a71c9f01234567890abcdef1234567890b03f&dn=Fedora-Workstation-Live-42',
+          source_page_url: 'https://fedoraproject.org/workstation/download',
+          filename: 'Fedora-Workstation-Live-x86_64-42',
+          save_dir: 'C:\\\\Users\\\\daniy\\\\Downloads\\\\Programs',
+          category: 'programs',
+          queue_id: 'main',
+          state: 'downloading',
+          total_bytes: 2554331136,
+          downloaded_bytes: 1747162496,
+          resumable: true,
+          max_connections: 8,
+          active_connections: 24,
+          speed_bps: 30015488,
+          eta_seconds: 27,
+          speed_limit_bps: null,
+          source_kind: 'torrent',
+          etag: null,
+          last_modified: null,
+          expected_checksum: null,
+          error: null,
+          link_refresh_armed: false,
+          created_at_ms: now - 54000,
+          completed_at_ms: null,
+          torrent: {
+            info_hash: '8e4a71c9f01234567890abcdef1234567890b03f',
+            seeding: false,
+            seeding_policy: { mode: 'seed_until_ratio', ratio_limit_percent: 100, time_limit_secs: 3600 },
+            uploaded_bytes: 562036736,
+            upload_bps: 4404019,
+            peers: 34,
+            seeds: 18,
+            piece_count: 160,
+          },
+        },
       ];
 
       const segments = Array.from({ length: ${maxSegments} }, (_, i) => {
@@ -311,21 +347,33 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
           max_concurrent: 4,
           speed_limit_bps: null,
           max_retries: 5,
-          post_action: 'none',
-          schedule: null,
-          is_running: true,
-          is_system: true,
+          post_action: { action: 'sleep' },
+          post_action_grace_secs: 30,
+          schedule: {
+            enabled: true,
+            start_at_ms: null,
+            recurring_days: ['mon', 'tue', 'wed', 'thu', 'fri'],
+            daily_start_hhmm: [1, 0],
+            daily_stop_hhmm: [6, 0],
+          },
+          running: true,
         },
         {
           id: 'sync',
           name: 'Synchronization Queue',
           max_concurrent: 2,
-          speed_limit_bps: null,
+          speed_limit_bps: 5242880,
           max_retries: 3,
-          post_action: 'none',
-          schedule: null,
-          is_running: false,
-          is_system: true,
+          post_action: { action: 'none' },
+          post_action_grace_secs: 30,
+          schedule: {
+            enabled: false,
+            start_at_ms: null,
+            recurring_days: [],
+            daily_start_hhmm: null,
+            daily_stop_hhmm: null,
+          },
+          running: false,
         },
       ];
 
@@ -335,6 +383,7 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
         locale: 'en',
         backdrop_mode: 'mica',
         reduced_motion: 'on',
+        ui_scale_percent: 100,
         default_save_dir: 'C:\\\\Users\\\\daniy\\\\Downloads',
         default_connections: ${maxSegments},
         global_speed_limit_bps: null,
@@ -351,13 +400,34 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
         toolbar_items: [],
         ffmpeg_path: null,
         ytdlp_path: null,
-        deno_path: null,
+        quickjs_path: null,
         ytdlp_enabled: true,
+        torrent: {
+          enabled: true,
+          dht_enabled: true,
+          pex_enabled: true,
+          upnp_enabled: true,
+          max_peers_per_torrent: 80,
+          global_upload_limit_bps: null,
+          default_seeding_policy: { mode: 'seed_until_ratio', ratio_limit_percent: 100, time_limit_secs: 3600 },
+          sequential_default: false,
+          associate_torrent_files: false,
+          associate_magnet_links: false,
+        },
       };
 
       const callbacks = new Map();
+      const eventListeners = new Map();
       let nextCb = 1;
       let telemetryCb = null;
+
+      window.__emitTauriEvent = (event, payload) => {
+        const list = eventListeners.get(event) || [];
+        for (const hid of list) {
+          const cb = callbacks.get(hid);
+          if (cb) cb({ event, id: hid, payload });
+        }
+      };
 
       window.__TAURI_INTERNALS__ = {
         metadata: {
@@ -374,23 +444,79 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
         },
         convertFileSrc(p) { return p; },
         invoke(cmd, args = {}) {
-          if (cmd === 'plugin:event|listen') return Promise.resolve(1);
+          if (cmd === 'plugin:event|listen') {
+            const ev = args && args.event;
+            const hid = args && args.handler;
+            if (ev && hid != null) {
+              if (!eventListeners.has(ev)) eventListeners.set(ev, []);
+              eventListeners.get(ev).push(hid);
+            }
+            return Promise.resolve(hid || 1);
+          }
           if (cmd === 'plugin:event|unlisten') return Promise.resolve();
           if (cmd === 'plugin:event|emit') return Promise.resolve();
           if (cmd === 'plugin:window|is_maximized') return Promise.resolve(false);
           if (cmd === 'plugin:window|theme') return Promise.resolve('${theme}');
-          if (cmd === 'get_appearance') {
+          if (cmd === 'apply_appearance' || cmd === 'get_appearance') {
             return Promise.resolve({
-              theme: '${theme}',
               effective_theme: '${theme}',
-              accent_hex: '${accentHex}',
-              backdrop_mode: 'solid',
-              effective_backdrop: 'solid',
-              reduced_motion: 'on',
-              locale: 'en',
+              effective_backdrop: 'mica',
+              windows_build: 26100,
             });
           }
           if (cmd === 'set_appearance') return Promise.resolve(args);
+          if (cmd === 'is_basket_visible') return Promise.resolve(false);
+          if (cmd === 'check_app_update') {
+            return Promise.resolve({ current_version: '1.2.0', update: null, dismissed: false });
+          }
+          if (cmd === 'get_torrent_association_status') {
+            return Promise.resolve({ portable_mode: false, torrent_registered: true, magnet_registered: true });
+          }
+          if (cmd === 'get_browser_integration_status') {
+            return Promise.resolve({
+              chrome: { installed: true, manifest_path: '' },
+              edge: { installed: true, manifest_path: '' },
+              brave: { installed: true, manifest_path: '' },
+              firefox: { installed: true, manifest_path: '' },
+            });
+          }
+          if (cmd === 'poll_telemetry') {
+            const spans = segments.map((s) => [s.start_byte, s.end_byte, s.downloaded_bytes, s.active ? 1 : 0]);
+            const inspectedId = args && args.inspectedId;
+            return Promise.resolve({
+              tick_ms: Date.now(),
+              global_bps: 78669414,
+              active_count: 2,
+              queued_count: 1,
+              overall_ratio: 0.65,
+              items: [
+                {
+                  id: 'dl-ubuntu',
+                  dl_bytes: doneIso,
+                  total_bytes: totalIso,
+                  bps: 48653926,
+                  eta_s: 10,
+                  conn: ${maxSegments},
+                  stage_pct: null,
+                },
+                {
+                  id: 'dl-torrent',
+                  dl_bytes: 1747162496,
+                  total_bytes: 2554331136,
+                  bps: 30015488,
+                  eta_s: 27,
+                  conn: 24,
+                  stage_pct: null,
+                  up_bps: 4404019,
+                  uploaded_bytes: 562036736,
+                  peers: 34,
+                  seeds: 18,
+                  seeding: false,
+                },
+              ],
+              inspected_segments: inspectedId === 'dl-ubuntu' ? { id: 'dl-ubuntu', spans } : null,
+            });
+          }
           if (cmd === 'subscribe_telemetry') {
             const ch = args && args.onTick;
             const chId = ch && typeof ch === 'string' && ch.startsWith('__CHANNEL__:')
@@ -437,27 +563,137 @@ function buildTauriMockScript({ theme = 'dark', accentHex = '#71717A', maxSegmen
           if (cmd === 'subscribe_events') return Promise.resolve();
           if (cmd === 'rpc_call') {
             const m = args.method;
-            if (m === 'system.ping') return Promise.resolve({ version: '1.0.0', uptime_ms: 48200 });
+            if (m === 'system.ping') {
+              return Promise.resolve({
+                version: '1.2.0',
+                pid: 4120,
+                uptime_ms: 48200,
+                ffmpeg_available: true,
+                ytdlp_available: true,
+                ytdlp_version: '2026.05.01',
+                quickjs_available: true,
+                quickjs_version: '2025-04-26',
+              });
+            }
             if (m === 'tools.status') {
               return Promise.resolve({
                 managed_dir: 'C:\\\\Users\\\\daniy\\\\AppData\\\\Local\\\\Zing\\\\bin',
                 installing: false,
-                ytdlp: { installed: true, version: '2026.02.18', source: 'managed', path: '' },
-                ffmpeg: { installed: true, version: '7.1.1', source: 'managed', path: '' },
-                deno: { installed: true, version: '2.2.0', source: 'managed', path: '' },
+                ytdlp: { tool: 'ytdlp', installed: true, version: '2026.05.01', source: 'managed', path: '' },
+                ffmpeg: { tool: 'ffmpeg', installed: true, version: '9.1', source: 'bundled', path: '' },
+                quickjs: { tool: 'quickjs', installed: true, version: '2025-04-26', source: 'bundled', path: '' },
               });
             }
             if (m === 'download.list') return Promise.resolve({ items: downloads, next_cursor: null });
             if (m === 'download.inspect') {
+              if (args.params && args.params.id === 'dl-torrent') {
+                const pieceStates = Array.from({ length: 160 }, (_, idx) => {
+                  if (idx < 96) return 2;
+                  if (idx % 5 === 0) return 1;
+                  if (idx % 3 === 0) return 2;
+                  return 0;
+                });
+                return Promise.resolve({
+                  item: downloads.find((d) => d.id === 'dl-torrent'),
+                  segments: [],
+                  request_headers: {},
+                  retry_log: [],
+                  mux_log: [],
+                  torrent: {
+                    info_hash: '8e4a71c9f01234567890abcdef1234567890b03f',
+                    magnet_uri: 'magnet:?xt=urn:btih:8e4a71c9f01234567890abcdef1234567890b03f',
+                    piece_count: 160,
+                    piece_length: 16777216,
+                    piece_states: pieceStates,
+                    files: [
+                      { index: 0, path: 'Fedora-Workstation-Live-x86_64-42-1.1.iso', size_bytes: 2554320896, downloaded_bytes: 1747152256, selected: true, priority: 2 },
+                      { index: 1, path: 'Fedora-Workstation-42-1.1-x86_64-CHECKSUM', size_bytes: 10240, downloaded_bytes: 10240, selected: true, priority: 1 },
+                    ],
+                    peers: [
+                      { addr: '185.199.108.153:51413', client: 'qBittorrent/5.0', down_bps: 11200000, up_bps: 1450000, progress: 1.0, is_seed: true },
+                      { addr: '140.211.169.196:6881', client: 'Transmission 4.0', down_bps: 8900000, up_bps: 1820000, progress: 0.88, is_seed: false },
+                      { addr: '91.189.91.48:51413', client: 'libtorrent/2.0', down_bps: 6400000, up_bps: 720000, progress: 1.0, is_seed: true },
+                    ],
+                    trackers: [
+                      { url: 'udp://tracker.fedoraproject.org:6969/announce', status: 'working', peers: 34, seeds: 18 },
+                      { url: 'https://torrent.fedoraproject.org:6969/announce', status: 'working', peers: 29, seeds: 15 },
+                    ],
+                    dht_enabled: true,
+                    pex_enabled: true,
+                    uploaded_bytes: 562036736,
+                    upload_bps: 4404019,
+                    seeding: false,
+                    seeding_policy: { mode: 'seed_until_ratio', ratio_limit_percent: 100, time_limit_secs: 3600 },
+                    sequential: false,
+                    logs: [],
+                  },
+                });
+              }
               return Promise.resolve({
                 item: downloads[0],
                 segments,
                 request_headers: {
-                  'User-Agent': 'Zing/1.0 (Windows NT 10.0; Win64; x64)',
+                  'User-Agent': 'Zing/1.2 (Windows NT 10.0; Win64; x64)',
                   'Accept-Ranges': 'bytes',
                 },
                 retry_log: [],
                 mux_log: [],
+              });
+            }
+            if (m === 'torrent.preview') {
+              return Promise.resolve({
+                info_hash: '8e4a71c9f01234567890abcdef1234567890b03f',
+                name: 'Ubuntu-24.04.2-Studio-Release-Bundle',
+                total_bytes: 5497558138,
+                selected_bytes: 4160749568,
+                piece_length: 4194304,
+                piece_count: 1311,
+                private_torrent: false,
+                trackers: ['udp://tracker.ubuntu.com:6969/announce'],
+                files: [
+                  { index: 0, path: 'iso/ubuntu-24.04.2-desktop-amd64.iso', size_bytes: 4160700416, downloaded_bytes: 0, selected: true, priority: 1 },
+                  { index: 1, path: 'iso/SHA256SUMS', size_bytes: 24576, downloaded_bytes: 0, selected: true, priority: 1 },
+                  { index: 2, path: 'iso/SHA256SUMS.gpg', size_bytes: 8192, downloaded_bytes: 0, selected: true, priority: 1 },
+                  { index: 3, path: 'extras/ubuntu-server-live-amd64.iso', size_bytes: 1336808576, downloaded_bytes: 0, selected: false, priority: 0 },
+                  { index: 4, path: 'docs/RELEASE_NOTES.md', size_bytes: 16378, downloaded_bytes: 0, selected: true, priority: 1 },
+                ],
+                disk_free_bytes: 482150000000,
+                duplicate_of_id: null,
+                preview_token: 'tok-preview-1',
+              });
+            }
+            if (m === 'zip.preview') {
+              return Promise.resolve({
+                url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip',
+                total_archive_bytes: 167772160,
+                bytes_fetched: 48200,
+                is_zip64: true,
+                comment: 'Zing Remote ZIP64 Preview',
+                entries: [
+                  { index: 0, name: 'ffmpeg-master-win64-lgpl/bin/ffmpeg.exe', is_dir: false, compression_method: 8, compressed_size: 28412000, uncompressed_size: 74512000, crc32: 0x9a41e21b, modified_timestamp_ms: now - 86400000, local_header_offset: 128 },
+                  { index: 1, name: 'ffmpeg-master-win64-lgpl/bin/ffprobe.exe', is_dir: false, compression_method: 8, compressed_size: 27840000, uncompressed_size: 73100000, crc32: 0x41c80b22, modified_timestamp_ms: now - 86400000, local_header_offset: 28412128 },
+                  { index: 2, name: 'ffmpeg-master-win64-lgpl/lib/avcodec-63.dll', is_dir: false, compression_method: 8, compressed_size: 4812000, uncompressed_size: 11200000, crc32: 0x77b12f09, modified_timestamp_ms: now - 86400000, local_header_offset: 56252128 },
+                  { index: 3, name: 'ffmpeg-master-win64-lgpl/doc/ffmpeg-all.html', is_dir: false, compression_method: 8, compressed_size: 412000, uncompressed_size: 2150000, crc32: 0x19fa88c3, modified_timestamp_ms: now - 86400000, local_header_offset: 61064128 },
+                  { index: 4, name: 'ffmpeg-master-win64-lgpl/LICENSE.LGPLv2.1', is_dir: false, compression_method: 8, compressed_size: 9840, uncompressed_size: 26530, crc32: 0x5d110e8a, modified_timestamp_ms: now - 86400000, local_header_offset: 61476128 },
+                ],
+              });
+            }
+            if (m === 'scheduler.list_downloads') {
+              return Promise.resolve({
+                items: [
+                  {
+                    id: 'sched-1',
+                    queue_id: 'main',
+                    url: 'https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.14.2.tar.xz',
+                    scheduled_at_ms: now + 3600000 * 3,
+                    speed_limit_bps: 10485760,
+                    status: 'pending',
+                    download_id: null,
+                    error_message: null,
+                    created_at_ms: now - 60000,
+                    triggered_at_ms: null,
+                  },
+                ],
               });
             }
             if (m === 'queue.list') return Promise.resolve({ queues });
@@ -602,10 +838,14 @@ async function captureScenario(port, scenario) {
 }
 
 async function main() {
+  const onlyArg = process.argv.find((a) => a.startsWith('--only='));
+  const onlyList = onlyArg ? onlyArg.slice('--only='.length).split(',').map((s) => s.trim()) : null;
+  const shouldRun = (filename) => !onlyList || onlyList.includes(filename);
+
   const { server, port } = await startStaticServer(DIST_DIR);
   try {
     // 1. Fresh 2x Retina 8-Segment Inspector screenshot (spacious 1320x780 -> 2640x1560)
-    await captureScenario(port, {
+    if (shouldRun('app-inspector-8seg.png')) await captureScenario(port, {
       filename: 'app-inspector-8seg.png',
       theme: 'dark',
       accentHex: '#71717A',
@@ -650,7 +890,7 @@ async function main() {
     });
 
     // 2. Fresh 2x Retina Clean Dark Main Window (spacious 1320x740 -> 2640x1480)
-    await captureScenario(port, {
+    if (shouldRun('app-dark-clean.png')) await captureScenario(port, {
       filename: 'app-dark-clean.png',
       theme: 'dark',
       accentHex: '#6366F1',
@@ -660,7 +900,7 @@ async function main() {
     });
 
     // 3. Fresh 2x Retina Clean Light Mica Main Window (spacious 1320x740 -> 2640x1480)
-    await captureScenario(port, {
+    if (shouldRun('app-light-clean.png')) await captureScenario(port, {
       filename: 'app-light-clean.png',
       theme: 'light',
       accentHex: '#71717A',
@@ -670,7 +910,7 @@ async function main() {
     });
 
     // 4. Fresh 2x Retina Appearance Settings Modal (spacious 1320x760 -> 2640x1520)
-    await captureScenario(port, {
+    if (shouldRun('app-appearance-settings.png')) await captureScenario(port, {
       filename: 'app-appearance-settings.png',
       theme: 'dark',
       accentHex: '#6366F1',
@@ -686,6 +926,100 @@ async function main() {
         const appTab = tabs.find(b => b.textContent && b.textContent.trim().includes('Appearance'));
         if (appTab) appTab.click();
         await new Promise(r => setTimeout(r, 350));
+      })()`,
+    });
+
+    // 5. Fresh 2x Retina Torrent Inspector Drawer (Pieces map + Peers/Ratio)
+    if (shouldRun('app-torrent-inspector.png')) await captureScenario(port, {
+      filename: 'app-torrent-inspector.png',
+      theme: 'dark',
+      accentHex: '#6366F1',
+      maxSegments: 8,
+      width: 1320,
+      height: 780,
+      setupJs: `(async () => {
+        const rows = Array.from(document.querySelectorAll('[role="row"], tr, div')).filter(el => el.textContent && el.textContent.includes('Fedora-Workstation-Live-x86_64-42'));
+        const row = rows[rows.length - 1];
+        if (row) {
+          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        }
+        await new Promise(r => setTimeout(r, 700));
+      })()`,
+    });
+
+    // 6. Fresh 2x Retina Torrent Preview Modal (Selective Files + Seeding Policy)
+    if (shouldRun('app-torrent-preview.png')) await captureScenario(port, {
+      filename: 'app-torrent-preview.png',
+      theme: 'dark',
+      accentHex: '#6366F1',
+      maxSegments: 8,
+      width: 1320,
+      height: 760,
+      setupJs: `(async () => {
+        window.__emitTauriEvent('zing://open-torrent-inputs', ['magnet:?xt=urn:btih:8e4a71c9f01234567890abcdef1234567890b03f&dn=Ubuntu-24.04.2-Studio-Release-Bundle']);
+        await new Promise(r => setTimeout(r, 600));
+      })()`,
+    });
+
+    // 7. Fresh 2x Retina Remote ZIP64 Preview Modal
+    if (shouldRun('app-zip-preview.png')) await captureScenario(port, {
+      filename: 'app-zip-preview.png',
+      theme: 'dark',
+      accentHex: '#6366F1',
+      maxSegments: 8,
+      width: 1320,
+      height: 760,
+      setupJs: `(async () => {
+        const rows = Array.from(document.querySelectorAll('[role="row"], tr, div')).filter(el => el.textContent && el.textContent.includes('ffmpeg-master-latest-win64-lgpl.zip'));
+        const row = rows[rows.length - 1];
+        if (row) {
+          row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 420, clientY: 280 }));
+        }
+        await new Promise(r => setTimeout(r, 350));
+        const menuBtns = Array.from(document.querySelectorAll('button'));
+        const zipBtn = menuBtns.find(b => b.textContent && b.textContent.includes('ZIP Preview'));
+        if (zipBtn) zipBtn.click();
+        await new Promise(r => setTimeout(r, 600));
+        const cbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+        if (cbs[0]) cbs[0].click();
+        if (cbs[1]) cbs[1].click();
+        if (cbs[2]) cbs[2].click();
+        await new Promise(r => setTimeout(r, 250));
+      })()`,
+    });
+
+    // 8. Fresh 2x Retina Queues & Smart Scheduler Modal
+    if (shouldRun('app-scheduler.png')) await captureScenario(port, {
+      filename: 'app-scheduler.png',
+      theme: 'dark',
+      accentHex: '#6366F1',
+      maxSegments: 8,
+      width: 1320,
+      height: 780,
+      setupJs: `(async () => {
+        const btns = Array.from(document.querySelectorAll('button'));
+        const schedBtn = btns.find(b => b.textContent && b.textContent.trim().includes('Scheduler'));
+        if (schedBtn) schedBtn.click();
+        await new Promise(r => setTimeout(r, 500));
+      })()`,
+    });
+
+    // 9. Fresh 2x Retina Site Grabber Wizard Modal
+    if (shouldRun('app-grabber.png')) await captureScenario(port, {
+      filename: 'app-grabber.png',
+      theme: 'dark',
+      accentHex: '#6366F1',
+      maxSegments: 8,
+      width: 1320,
+      height: 780,
+      setupJs: `(async () => {
+        const btns = Array.from(document.querySelectorAll('button'));
+        const grabBtn = btns.find(b => b.textContent && b.textContent.trim().includes('Grabber'));
+        if (grabBtn) grabBtn.click();
+        await new Promise(r => setTimeout(r, 350));
+        const newBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('New Grabber Project'));
+        if (newBtn) newBtn.click();
+        await new Promise(r => setTimeout(r, 500));
       })()`,
     });
   } finally {

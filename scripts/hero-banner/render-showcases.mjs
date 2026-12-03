@@ -15,6 +15,9 @@ const JOBS = [
   { name: 'showcase-inspector', html: 'showcase-inspector.html', width: 1080, height: 580 },
   { name: 'showcase-themes', html: 'showcase-themes.html', width: 1080, height: 560 },
   { name: 'showcase-floating-tools', html: 'showcase-floating-tools.html', width: 1080, height: 500 },
+  { name: 'showcase-torrent', html: 'showcase-torrent.html', width: 1080, height: 560 },
+  { name: 'showcase-power-tools', html: 'showcase-power-tools.html', width: 1080, height: 560 },
+  { name: 'showcase-engine', html: 'showcase-engine.html', width: 1080, height: 560 },
 ];
 
 function sleep(ms) {
@@ -180,7 +183,11 @@ async function main() {
     await client.send('Page.enable');
     await client.send('Runtime.enable');
 
-    for (const job of JOBS) {
+    const onlyArg = process.argv.find((a) => a.startsWith('--only='));
+    const onlyList = onlyArg ? onlyArg.slice('--only='.length).split(',').map((s) => s.trim()) : null;
+    const jobsToRun = onlyList ? JOBS.filter((j) => onlyList.includes(j.name)) : JOBS;
+
+    for (const job of jobsToRun) {
       await renderJob(client, job, tmpRoot);
     }
   } finally {

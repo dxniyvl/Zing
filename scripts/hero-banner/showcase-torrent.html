@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, initial-scale=1.0" />
+<title>Zing — Integrated BitTorrent &amp; Magnets</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1080px;
+    height: 560px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+  }
+  .canvas-root {
+    position: relative;
+    width: 1080px;
+    height: 560px;
+    background:
+      radial-gradient(560px 320px at 32% 20%, rgba(99, 102, 241, 0.17), transparent 72%),
+      radial-gradient(420px 280px at 78% 74%, rgba(52, 211, 153, 0.10), transparent 72%),
+      #08080B;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  #fx-canvas {
+    position: absolute;
+    inset: 0;
+    width: 1080px;
+    height: 560px;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(ellipse 75% 68% at 50% 35%, rgba(0,0,0,0.9) 10%, transparent 86%);
+    mask-image: radial-gradient(ellipse 75% 68% at 50% 35%, rgba(0,0,0,0.9) 10%, transparent 86%);
+  }
+  .header {
+    position: relative;
+    z-index: 5;
+    padding-top: 24px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #34D399;
+    box-shadow: 0 0 8px #34D399;
+  }
+  .title {
+    margin-top: 10px;
+    font-size: 32px;
+    font-weight: 750;
+    letter-spacing: -0.032em;
+    line-height: 1.12;
+  }
+  .title-accent {
+    background: linear-gradient(90deg, #E4E4E7 0%, #818CF8 35%, #34D399 68%, #E4E4E7 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .stage {
+    position: relative;
+    z-index: 5;
+    margin-top: 18px;
+    width: 1080px;
+    flex: 1;
+  }
+  .win-back {
+    position: absolute;
+    left: 28px;
+    top: 12px;
+    width: 576px;
+    height: 342px;
+    border-radius: 12px;
+    padding: 1px;
+    background: linear-gradient(135deg, rgba(129, 140, 248, 0.55), rgba(255,255,255,0.12));
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+    z-index: 3;
+  }
+  .win-back-inner, .win-front-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 11px;
+    overflow: hidden;
+    background: #0C0C0E;
+  }
+  .win-back-inner img {
+    width: 124%;
+    height: auto;
+    margin-left: -12%;
+    margin-top: -7%;
+    display: block;
+  }
+  .win-front {
+    position: absolute;
+    right: 28px;
+    top: 72px;
+    width: 590px;
+    height: 348px;
+    border-radius: 12px;
+    padding: 1px;
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.42), rgba(129, 140, 248, 0.35));
+    box-shadow: -18px 22px 64px rgba(0, 0, 0, 0.86);
+    z-index: 6;
+  }
+  .win-front-inner img {
+    width: 100%;
+    height: auto;
+    margin-top: -13%;
+    display: block;
+  }
+  .policy-badge {
+    position: absolute;
+    right: 48px;
+    top: 8px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 11px;
+    background: rgba(18, 18, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow: 0 14px 36px rgba(0,0,0,0.72);
+    font-size: 10.5px;
+    color: #E4E4E7;
+  }
+  .p-label {
+    font-size: 9px;
+    font-weight: 640;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #71717A;
+    margin-right: 2px;
+  }
+  .p-chip {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(255,255,255,0.06);
+    color: #A1A1AA;
+  }
+  .p-chip.lit {
+    background: rgba(129, 140, 248, 0.22);
+    color: #C7D2FE;
+    border: 1px solid rgba(129, 140, 248, 0.42);
+  }
+  .swarm-pill {
+    position: absolute;
+    left: 48px;
+    bottom: 22px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: 13px;
+    background: rgba(18, 18, 22, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255,255,255,0.08);
+  }
+  .piece-strip {
+    display: flex;
+    gap: 2.5px;
+    align-items: center;
+  }
+  .pc {
+    width: 6px;
+    height: 14px;
+    border-radius: 2px;
+    background: rgba(255,255,255,0.08);
+  }
+  .pc.done { background: #34D399; }
+  .pc.active { background: #818CF8; }
+  .sw-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sw-top {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 650;
+    color: #FAFAFA;
+  }
+  .sw-sub {
+    font-size: 9.5px;
+    color: #A1A1AA;
+  }
+  .sw-tag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    color: #6EE7B7;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.30);
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+</style>
+</head>
+<body>
+<div class="canvas-root">
+  <canvas id="fx-canvas" width="2160" height="1120"></canvas>
+  <div class="dot-grid"></div>
+
+  <div class="header">
+    <div class="pill-badge">
+      <span class="pill-dot" id="pill-dot"></span>
+      <span>Integrated BitTorrent &amp; Magnets &middot; librqbit v9.1 (rust-tls)</span>
+    </div>
+    <h1 class="title">Torrents &amp; magnets, <span class="title-accent" id="title-accent">built right in.</span></h1>
+  </div>
+
+  <div class="stage">
+    <div class="win-back">
+      <div class="win-back-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-torrent-preview.png" alt="Zing Torrent File Picker" />
+      </div>
+    </div>
+
+    <div class="win-front">
+      <div class="win-front-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-torrent-inspector.png" alt="Zing Torrent Piece Map Inspector" />
+      </div>
+    </div>
+
+    <div class="policy-badge" id="policy-badge">
+      <span class="p-label">Seeding</span>
+      <span class="p-chip lit" id="p-0">1.0x Ratio</span>
+      <span class="p-chip" id="p-1">Timed</span>
+      <span class="p-chip" id="p-2">Unlimited</span>
+      <span class="p-chip" id="p-3">Stop @ 100%</span>
+    </div>
+
+    <div class="swarm-pill" id="swarm-pill">
+      <div class="piece-strip" id="piece-strip">
+        <div class="pc done"></div><div class="pc done"></div><div class="pc done"></div><div class="pc done"></div>
+        <div class="pc done"></div><div class="pc active"></div><div class="pc done"></div><div class="pc active"></div>
+        <div class="pc"></div><div class="pc active"></div><div class="pc"></div><div class="pc"></div>
+      </div>
+      <div class="sw-meta">
+        <span class="sw-top">34 peers &middot; 18 seeds &middot; DHT/PEX</span>
+        <span class="sw-sub">Lazy startup &middot; Selective files &middot; Fastresume</span>
+      </div>
+      <span class="sw-tag">Incognito Safe</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const titleAccent = document.getElementById('title-accent');
+  const pillDot = document.getElementById('pill-dot');
+  const policyBadge = document.getElementById('policy-badge');
+  const swarmPill = document.getElementById('swarm-pill');
+  const policies = [0, 1, 2, 3].map(i => document.getElementById(`p-${i}`));
+  const pieces = Array.from(document.querySelectorAll('.pc'));
+
+  window.renderFrame = function(t) {
+    const a = t * Math.PI * 2;
+    titleAccent.style.backgroundPosition = `${(50 + 45 * Math.sin(a)).toFixed(2)}% 50%`;
+    pillDot.style.opacity = (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(a * 2))).toFixed(3);
+
+    policyBadge.style.transform = `translate3d(0, ${(Math.sin(a + 1.4) * 2.5).toFixed(2)}px, 0)`;
+    swarmPill.style.transform = `translate3d(0, ${(Math.sin(a) * 2.5).toFixed(2)}px, 0)`;
+
+    const pIdx = Math.floor(t * 4) % 4;
+    policies.forEach((el, idx) => {
+      el.className = idx === pIdx ? 'p-chip lit' : 'p-chip';
+    });
+
+    const wave = Math.floor(t * 12);
+    pieces.forEach((el, idx) => {
+      if (idx < 6) el.className = 'pc done';
+      else if (idx === 6 + (wave % 6)) el.className = 'pc active';
+      else if (idx < 6 + (wave % 6)) el.className = 'pc done';
+      else el.className = 'pc';
+    });
+  };
+  window.renderFrame(0);
+})();
+</script>
+</body>
+</html>
