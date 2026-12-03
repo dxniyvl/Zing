@@ -28,7 +28,7 @@
 
 <br />
 
-<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; ~60–70 MB full disk footprint &nbsp;&middot;&nbsp; Browser extensions &amp; <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/Zing/releases/latest">Latest Release</a> page.</sub>
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; ~40-50 MB full disk footprint &nbsp;&middot;&nbsp; Browser extensions &amp; <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/Zing/releases/latest">Latest Release</a> page.</sub>
 
 </div>
 
