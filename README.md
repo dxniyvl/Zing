@@ -36,7 +36,7 @@
 
 ## Features
 
-- **Tiny ~60–70 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (keeping lossless muxing, MP3/M4A extraction, and subtitles) paired with **QuickJS-NG** (`~1.8 MB`) and on-demand `yt-dlp` (`~23 MB`).
+- **Tiny ~40–50 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (keeping lossless muxing, MP3/M4A extraction, and subtitles) paired with **QuickJS-NG** (`~1.8 MB`) and on-demand `yt-dlp` (`~23 MB`).
 - **Zero-merge 32-connection engine:** Writes directly to offsets in sparse `.zingpart` files via Windows `FILE_FLAG_OVERLAPPED` I/O and `256 KiB` write slabs—eliminating 99% merge stalls and 2&times; disk spikes.
 - **Dynamic work-stealing & dual HTTP stack:** Uses dedicated HTTP/1.1 connections per segment plus a 60s DNS cache and automatically bisects stalled (`>= 2 s`) ranges on `4 KiB` boundaries so slow TCP tails never bottleneck downloads.
 - **Crash-safe resume & expired-link refresh:** Checkpoints segment offsets to SQLite WAL every second, validates `If-Range` / `ETag`, and recovers expired `401`/`403`/`410` links with a mandatory 64-byte canary integrity check.
