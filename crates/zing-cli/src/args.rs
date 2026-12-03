@@ -1,8 +1,9 @@
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use zing_ipc::{CategoryKind, FtpMode, SeedingMode, SeedingPolicy};
+use zing_ipc::{CategoryKind, FtpMode, ProxyConfig, ProxyKind, SeedingMode, SeedingPolicy, sanitize_error_text};
 
 /// Normalized CLI representation supporting both IDM-style slash flags (`/d`, `/p`, `/f`, `/n`, `/q`, `/s`, `/a`)
 /// and modern long options (`--limit`, `--segments`, `--category`, `--proxy`) and subcommands.
@@ -100,6 +101,10 @@ pub struct CliArgs {
     /// BitTorrent: comma-separated zero-based file indices to download (e.g. `0,2,5`)
     #[arg(long = "files", value_delimiter = ',')]
     pub files: Vec<u32>,
+
+    /// Run a headless Zing engine + Named Pipe IPC daemon (alias for `daemon` subcommand)
+    #[arg(long = "daemon")]
+    pub daemon: bool,
 
     #[command(subcommand)]
     pub command: Option<CliSubcommand>,
@@ -308,6 +313,100 @@ pub fn parse_ftp_mode(raw: &str) -> Result<FtpMode> {
         "active" | "port" => Ok(FtpMode::Active),
         other => bail!("invalid ftp-mode '{other}' (expected 'passive' or 'active')"),
     }
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a proxy URI (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`, `system`, `none`)
+/// into a `ProxyConfig` without pulling `zing-core` into `zing-cli`.
+pub fn parse_proxy_url(raw: &str) -> Result<ProxyConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("direct")
+    {
+        return Ok(ProxyConfig {
+            kind: ProxyKind::None,
+            ..Default::default()
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("system") {
+        return Ok(ProxyConfig {
+            kind: ProxyKind::System,
+            ..Default::default()
+        });
+    }
+
+    let url = url::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid proxy URL: {}", sanitize_error_text(&e.to_string())))?;
+    let kind = match url.scheme().to_ascii_lowercase().as_str() {
+        "http" => ProxyKind::Http,
+        "https" => ProxyKind::Https,
+        "socks4" | "socks4a" => ProxyKind::Socks4,
+        "socks5" | "socks5h" => ProxyKind::Socks5,
+        other => bail!("unsupported proxy scheme '{other}'"),
+    };
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("proxy URL missing host"))?
+        .trim_matches(['[', ']'])
+        .to_string();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#'))
+    {
+        bail!("proxy host contains forbidden URI characters: '{host}'");
+    }
+    if host.parse::<Ipv6Addr>().is_err() && host.contains(':') {
+        bail!("proxy host contains invalid colon: '{host}'");
+    }
+
+    let default_port = match kind {
+        ProxyKind::Http => 8080,
+        ProxyKind::Https => 443,
+        ProxyKind::Socks4 | ProxyKind::Socks5 => 1080,
+        ProxyKind::System | ProxyKind::None => 0,
+    };
+    let port = url.port().unwrap_or(default_port);
+
+    let username = if url.username().is_empty() {
+        None
+    } else {
+        Some(percent_decode_str(url.username()))
+    };
+    let password = url.password().map(percent_decode_str);
+
+    Ok(ProxyConfig {
+        kind,
+        host,
+        port,
+        username,
+        password,
+        no_proxy: Vec::new(),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

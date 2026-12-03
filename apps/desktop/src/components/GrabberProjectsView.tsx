@@ -23,6 +23,7 @@ import { api } from "../lib/ipc";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
+import { ZingSelect } from "./ZingSelect";
 
 interface GrabberProjectsViewProps {
   projects: GrabberProject[];
@@ -427,7 +428,7 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                 placeholder="https://example.com/releases/latest.zip"
                 className="font-telemetry min-w-[240px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
               />
-              <select
+              <ZingSelect
                 value={newSyncFreq}
                 onChange={(e) => setNewSyncFreq(e.target.value as SyncFrequency)}
                 className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -436,7 +437,7 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                 <option value="daily">{t("sync.daily")}</option>
                 <option value="weekly">{t("sync.weekly")}</option>
                 <option value="manual">{t("sync.manual")}</option>
-              </select>
+              </ZingSelect>
               <button
                 type="submit"
                 className="flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-contrast)] hover:opacity-90"

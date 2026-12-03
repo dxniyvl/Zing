@@ -58,8 +58,21 @@ use crate::storage::file::{free_disk_space_bytes, part_path_for};
 use crate::storage::vault::{CredentialEntry, CredentialScope, CredentialVault};
 use crate::zip_preview::{extract_zip_entry, extract_zip_entry_to_root, zip_preview};
 
+/// Eviction TTL for staged torrent file selections waiting for task start (1 hour).
+const PENDING_TORRENT_SELECTION_TTL: Duration = Duration::from_secs(3600);
+
+fn prune_pending_selections_locked(
+    guard: &mut HashMap<Uuid, (TorrentSelection, std::time::Instant)>,
+) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    guard.retain(|_, (_, inserted_at)| {
+        now.saturating_duration_since(*inserted_at) < PENDING_TORRENT_SELECTION_TTL
+    });
+    now
+}
+
 /// Configuration for initializing `DownloadEngine`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub db_path: PathBuf,
     pub default_save_dir: PathBuf,
@@ -84,6 +97,35 @@ pub struct EngineConfig {
     pub tool_endpoints: Option<crate::media::ToolEndpoints>,
     /// Optional extra DER root CA certificates trusted by HTTP clients (used in tests/private CAs).
     pub extra_ca_der: Vec<Vec<u8>>,
+    /// Optional allocator / host-level memory trim hook invoked after idle cache and SQLite trims.
+    pub on_idle_trim: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("db_path", &self.db_path)
+            .field("default_save_dir", &self.default_save_dir)
+            .field("default_connections", &self.default_connections)
+            .field("max_retries", &self.max_retries)
+            .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+            .field("checkpoint_interval_ms", &self.checkpoint_interval_ms)
+            .field("global_speed_limit_bps", &self.global_speed_limit_bps)
+            .field("default_proxy", &self.default_proxy)
+            .field("auto_route_categories", &self.auto_route_categories)
+            .field("antivirus", &self.antivirus)
+            .field("scheduler_tick_ms", &self.scheduler_tick_ms)
+            .field(
+                "trigger_post_action_on_all_failed",
+                &self.trigger_post_action_on_all_failed,
+            )
+            .field("managed_tools_dir", &self.managed_tools_dir)
+            .field("resource_dir", &self.resource_dir)
+            .field("tool_endpoints", &self.tool_endpoints)
+            .field("extra_ca_der_count", &self.extra_ca_der.len())
+            .field("has_on_idle_trim", &self.on_idle_trim.is_some())
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -106,6 +148,7 @@ impl EngineConfig {
             resource_dir: None,
             tool_endpoints: None,
             extra_ca_der: Vec::new(),
+            on_idle_trim: None,
         }
     }
 }
@@ -291,7 +334,7 @@ struct EngineInner {
     torrent_runtime_active: AtomicBool,
     torrent_preview_gen: AtomicU64,
     torrent_preview_cache: Arc<crate::torrent::preview::PreviewCache>,
-    pending_torrent_selections: Mutex<HashMap<Uuid, TorrentSelection>>,
+    pending_torrent_selections: Mutex<HashMap<Uuid, (TorrentSelection, std::time::Instant)>>,
     idle_trim_seq: AtomicU64,
     shutdown: CancellationToken,
 }
@@ -354,6 +397,15 @@ impl DownloadEngine {
         db.recover_interrupted_on_startup()?;
         let initial_queued = db.count_queued_downloads().unwrap_or(0);
         let persisted_settings = db.load_settings().ok().flatten();
+        cleanup_stale_zing_temp_dirs(
+            &cfg.default_save_dir,
+            persisted_settings
+                .as_ref()
+                .map(|s| s.default_save_dir.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new),
+            &db,
+        );
 
         let effective_global_limit = cfg
             .global_speed_limit_bps
@@ -374,7 +426,7 @@ impl DownloadEngine {
             queued_count.clone(),
             shutdown.clone(),
         );
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(128);
         let av = if cfg.antivirus != AntivirusConfig::default() {
             cfg.antivirus.clone()
         } else {
@@ -2722,6 +2774,26 @@ impl DownloadEngine {
         cookies: Vec<CookieSpec>,
         proxy: Option<ProxyConfig>,
     ) -> Result<TorrentPreview, CoreError> {
+        self.preview_torrent_with_options_async(
+            input,
+            torrent_base64,
+            headers,
+            cookies,
+            proxy,
+            false,
+        )
+        .await
+    }
+
+    pub async fn preview_torrent_with_options_async(
+        &self,
+        input: Option<String>,
+        torrent_base64: Option<String>,
+        headers: HashMap<String, String>,
+        cookies: Vec<CookieSpec>,
+        proxy: Option<ProxyConfig>,
+        ephemeral_session: bool,
+    ) -> Result<TorrentPreview, CoreError> {
         let is_magnet = input
             .as_deref()
             .is_some_and(crate::torrent::is_magnet_uri)
@@ -2764,6 +2836,7 @@ impl DownloadEngine {
             &self.inner.client,
             Some(&vault),
             &self.inner.cfg.extra_ca_der,
+            ephemeral_session,
             async move { inner.ensure_torrent_runtime().await },
         )
         .await
@@ -2949,11 +3022,10 @@ impl DownloadEngine {
         self.inner.telemetry_ctrl.subscribe()
     }
 
-    /// Best-effort SQLite idle memory trim (drops pooled read handles, passive WAL checkpoint,
-    /// and `PRAGMA shrink_memory`).
+    /// Best-effort idle memory trim (tears down idle torrent runtime, trims SQLite memory,
+    /// evicts global HTTP/Grabber/yt-dlp caches, and invokes optional allocator trim hook).
     pub async fn trim_idle_memory_async(&self) {
-        self.inner.maybe_teardown_idle_torrent_runtime().await;
-        self.inner.db.trim_idle_memory_async().await;
+        self.inner.trim_idle_memory_async().await;
     }
 
     /// Returns the latest `ProgressTick` snapshot for pull-based UI polling (`poll_telemetry`).
@@ -3487,12 +3559,8 @@ impl EngineInner {
             uploaded_bytes = tel.uploaded_bytes.load(Ordering::Relaxed);
         }
 
-        let piece_val = if rec.summary.state == DownloadState::Completed {
-            2u8
-        } else {
-            0u8
-        };
-        let piece_states = vec![piece_val; meta.piece_count as usize];
+        // Uniform/completed piece state renders from completed/progress_ratio without per-piece arrays.
+        let piece_states = Vec::new();
         let (dht_enabled, pex_enabled) = self
             .runtime_settings
             .lock()
@@ -3758,7 +3826,8 @@ impl EngineInner {
         if let Some(ref ts) = params.torrent_selection
             && let Ok(mut guard) = self.pending_torrent_selections.lock()
         {
-            guard.insert(id, ts.clone());
+            let now = prune_pending_selections_locked(&mut guard);
+            guard.insert(id, (ts.clone(), now));
         }
 
         let summary = DownloadSummary {
@@ -3843,7 +3912,9 @@ impl EngineInner {
             if let Some(ref ts) = secrets.torrent_selection
                 && let Ok(mut pts) = self.pending_torrent_selections.lock()
             {
-                pts.entry(rec.summary.id).or_insert_with(|| ts.clone());
+                let now = prune_pending_selections_locked(&mut pts);
+                pts.entry(rec.summary.id)
+                    .or_insert_with(|| (ts.clone(), now));
             }
         }
     }
@@ -4150,7 +4221,7 @@ impl EngineInner {
             self.pending_torrent_selections
                 .lock()
                 .ok()
-                .and_then(|mut g| g.remove(&id))
+                .and_then(|mut g| g.remove(&id).map(|(sel, _)| sel))
         } else {
             None
         };
@@ -4372,6 +4443,25 @@ impl EngineInner {
         self.db.clear_ephemeral();
         crate::net::proxy::clear_http_client_cache();
         crate::grabber::clear_grabber_client_cache();
+        crate::media::ytdlp::clear_ytdlp_info_cache();
+    }
+
+    fn prune_pending_torrent_selections(&self) {
+        if let Ok(mut guard) = self.pending_torrent_selections.lock() {
+            prune_pending_selections_locked(&mut guard);
+        }
+    }
+
+    async fn trim_idle_memory_async(&self) {
+        self.maybe_teardown_idle_torrent_runtime().await;
+        self.prune_pending_torrent_selections();
+        self.db.trim_idle_memory_async().await;
+        crate::media::ytdlp::clear_ytdlp_info_cache();
+        crate::net::proxy::clear_http_client_cache();
+        crate::grabber::clear_grabber_client_cache();
+        if let Some(ref hook) = self.cfg.on_idle_trim {
+            hook();
+        }
     }
 }
 
@@ -4839,6 +4929,12 @@ async fn execute_grabber_project_with_run(
                     .db
                     .upsert_grabber_assets_async(project.id.clone(), assets_for_db)
                     .await;
+                if keep_report_assets {
+                    for asset in &mut report.assets {
+                        asset.discovered_links.clear();
+                        asset.discovered_links.shrink_to_fit();
+                    }
+                }
                 let trim_db = inner.db.clone();
                 tokio::spawn(async move {
                     trim_db.trim_idle_memory_async().await;
@@ -5225,10 +5321,10 @@ fn schedule_debounced_idle_trim(inner: Arc<EngineInner>, delay: Duration) {
         if inner.idle_trim_seq.load(Ordering::Acquire) != seq {
             return;
         }
+        inner.prune_pending_torrent_selections();
         let still_idle = inner.running.lock().ok().is_some_and(|g| g.is_empty());
         if still_idle {
-            inner.maybe_teardown_idle_torrent_runtime().await;
-            inner.db.trim_idle_memory_async().await;
+            inner.trim_idle_memory_async().await;
         }
     });
 }
@@ -5326,5 +5422,218 @@ fn preserve_redacted_proxy_passwords(
                 new_fb.password = None;
             }
         }
+    }
+}
+
+const ORPHAN_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn newest_mtime_in_dir(dir: &Path) -> Option<std::time::SystemTime> {
+    let eff_root = crate::storage::file::to_windows_extended_path(dir);
+    let mut newest = std::fs::symlink_metadata(&eff_root)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut stack = vec![eff_root];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if let Ok(mtime) = meta.modified() {
+                newest = Some(match newest {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+            if meta.file_type().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    newest
+}
+
+fn cleanup_stale_zing_temp_dirs(
+    default_save_dir: &Path,
+    persisted_save_dir: Option<&Path>,
+    db: &StateDb,
+) {
+    cleanup_stale_zing_temp_dirs_with_max_age(
+        default_save_dir,
+        persisted_save_dir,
+        db,
+        ORPHAN_TEMP_DIR_MAX_AGE,
+    );
+}
+
+fn cleanup_stale_zing_temp_dirs_with_max_age(
+    default_save_dir: &Path,
+    persisted_save_dir: Option<&Path>,
+    db: &StateDb,
+    orphan_max_age: Duration,
+) {
+    let Ok((known_dirs, states)) = db.list_save_dirs_and_states() else {
+        return;
+    };
+    let mut scan_dirs: std::collections::HashSet<PathBuf> = known_dirs.into_iter().collect();
+    if !default_save_dir.as_os_str().is_empty() {
+        scan_dirs.insert(default_save_dir.to_path_buf());
+    }
+    if let Some(p) = persisted_save_dir
+        && !p.as_os_str().is_empty()
+    {
+        scan_dirs.insert(p.to_path_buf());
+    }
+
+    let now = std::time::SystemTime::now();
+    for dir in scan_dirs {
+        let eff_dir = crate::storage::file::to_windows_extended_path(&dir);
+        let Ok(entries) = std::fs::read_dir(&eff_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let Some(id_str) = name.strip_prefix(".zing_") else {
+                continue;
+            };
+            let Ok(id) = Uuid::parse_str(id_str) else {
+                continue;
+            };
+
+            let should_delete = match states.get(&id) {
+                Some(DownloadState::Completed | DownloadState::Error) => true,
+                Some(_) => false,
+                None => newest_mtime_in_dir(&entry.path()).is_some_and(|mtime| {
+                    now.duration_since(mtime)
+                        .is_ok_and(|age| age > orphan_max_age)
+                }),
+            };
+            if should_delete {
+                let _ = std::fs::remove_dir_all(crate::storage::file::to_windows_extended_path(
+                    &entry.path(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+    use crate::storage::db::PersistedDownload;
+    use tempfile::TempDir;
+
+    fn dummy_record(id: Uuid, save_dir: &Path, state: DownloadState) -> PersistedDownload {
+        PersistedDownload {
+            summary: DownloadSummary {
+                id,
+                url: format!("https://example.com/{id}.bin"),
+                source_page_url: None,
+                filename: format!("{id}.bin"),
+                save_dir: save_dir.to_string_lossy().into_owned(),
+                category: CategoryKind::General,
+                queue_id: "main".to_string(),
+                state,
+                total_bytes: None,
+                downloaded_bytes: 0,
+                resumable: true,
+                max_connections: 4,
+                active_connections: 0,
+                speed_bps: 0,
+                speed_limit_bps: None,
+                eta_seconds: None,
+                source_kind: SourceKind::Http,
+                etag: None,
+                last_modified: None,
+                expected_checksum: None,
+                error: None,
+                link_refresh_armed: false,
+                ephemeral_session: false,
+                created_at_ms: 1,
+                completed_at_ms: None,
+                torrent: None,
+            },
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            part_path: save_dir
+                .join(format!("{id}.bin.zingpart"))
+                .to_string_lossy()
+                .into_owned(),
+            proxy: None,
+            ftp_mode: FtpMode::Passive,
+            conflict_policy: ConflictPolicy::AutoRename,
+            explicit_save_dir: false,
+            explicit_category: false,
+            ephemeral_session: false,
+            media_selection: None,
+        }
+    }
+
+    #[test]
+    fn startup_sweep_deletes_terminal_and_aged_orphans_while_preserving_paused_and_fresh() {
+        let tmp = TempDir::new().unwrap();
+        let save_dir = tmp.path().join("downloads");
+        let extra_save_dir = tmp.path().join("extra");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::create_dir_all(&extra_save_dir).unwrap();
+
+        let db = StateDb::open_with_save_dir(&tmp.path().join("state.db"), &save_dir).unwrap();
+
+        let completed_id = Uuid::now_v7();
+        let error_id = Uuid::now_v7();
+        let paused_id = Uuid::now_v7();
+        let queued_id = Uuid::now_v7();
+        let orphan_id = Uuid::now_v7();
+
+        db.upsert_download(&dummy_record(completed_id, &save_dir, DownloadState::Completed))
+            .unwrap();
+        db.upsert_download(&dummy_record(error_id, &extra_save_dir, DownloadState::Error))
+            .unwrap();
+        db.upsert_download(&dummy_record(paused_id, &save_dir, DownloadState::Paused))
+            .unwrap();
+        db.upsert_download(&dummy_record(queued_id, &save_dir, DownloadState::Queued))
+            .unwrap();
+
+        let completed_dir = save_dir.join(format!(".zing_{completed_id}"));
+        let error_dir = extra_save_dir.join(format!(".zing_{error_id}"));
+        let paused_dir = save_dir.join(format!(".zing_{paused_id}"));
+        let queued_dir = save_dir.join(format!(".zing_{queued_id}"));
+        let orphan_dir = save_dir.join(format!(".zing_{orphan_id}"));
+
+        for d in [&completed_dir, &error_dir, &paused_dir, &queued_dir, &orphan_dir] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("seg.bin"), b"data").unwrap();
+        }
+
+        // With 24h guard: completed & error removed, paused/queued/fresh orphan preserved.
+        cleanup_stale_zing_temp_dirs(&save_dir, None, &db);
+        assert!(!completed_dir.exists());
+        assert!(!error_dir.exists());
+        assert!(paused_dir.exists());
+        assert!(queued_dir.exists());
+        assert!(orphan_dir.exists());
+
+        // Once orphan ages past max_age, sweep deletes orphan while still preserving paused/queued.
+        std::thread::sleep(Duration::from_millis(80));
+        cleanup_stale_zing_temp_dirs_with_max_age(
+            &save_dir,
+            None,
+            &db,
+            Duration::from_millis(30),
+        );
+        assert!(!orphan_dir.exists());
+        assert!(paused_dir.exists());
+        assert!(queued_dir.exists());
     }
 }

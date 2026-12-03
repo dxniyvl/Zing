@@ -545,11 +545,12 @@ export const App: React.FC = () => {
         }
       };
 
+      let visualSyncPromise: Promise<void> | null = null;
       try {
         const stopEvents = await subscribeThenHydrate({
           subscribeEvents: subscribeEngineEvents,
           fetchSnapshot: async () => {
-            const [dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus] =
+            const [dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes] =
               await Promise.all([
                 api.listDownloads(),
                 api.listQueues(),
@@ -558,12 +559,11 @@ export const App: React.FC = () => {
                 api.isBasketVisible(),
                 api.listGrabberProjects().catch(() => ({ projects: [] })),
                 api.listSyncItems().catch(() => ({ items: [] })),
-                api.getToolsStatus().catch(() => null),
               ]);
-            return { dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus };
+            return { dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes };
           },
           onEvent: handleEngineEvent,
-          onSnapshot: ({ dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes, tStatus }) => {
+          onSnapshot: ({ dlRes, qRes, catRes, setRes, basketVis, grabRes, syncRes }) => {
             setDownloads((prev) =>
               mergeInitialDownloads(
                 dlRes.items,
@@ -578,8 +578,7 @@ export const App: React.FC = () => {
             setBasketVisible(basketVis);
             setGrabberProjects(grabRes.projects);
             setSyncItems(syncRes.items);
-            if (tStatus) setToolsStatus(tStatus);
-            void syncVisualTokens(setRes, true);
+            visualSyncPromise = syncVisualTokens(setRes, true);
           },
           isCancelled: () => cancelled,
         });
@@ -587,6 +586,17 @@ export const App: React.FC = () => {
       } catch (err) {
         console.error("Failed to hydrate Zing desktop state:", err);
       }
+
+      // Non-blocking external tool probe (`yt-dlp` / `ffmpeg` / `qjs`) so subprocess checks
+      // never stall initial window hydration or downloads list rendering.
+      api
+        .getToolsStatus()
+        .then((tStatus) => {
+          if (!cancelled && tStatus) {
+            setToolsStatus(tStatus);
+          }
+        })
+        .catch(() => {});
 
       // Non-blocking, one-time-per-launch GitHub Releases check (cached across tray reopen).
       api
@@ -744,6 +754,12 @@ export const App: React.FC = () => {
         })
       );
 
+      if (!cancelled && visualSyncPromise) {
+        await visualSyncPromise;
+      }
+      if (!cancelled) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      }
       if (!cancelled) {
         await api.notifyMainReady().catch(() => {});
       }

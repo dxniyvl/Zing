@@ -24,6 +24,7 @@ use crate::torrent::runtime::TorrentRuntime;
 use crate::torrent::sanitize::validate_torrent_manifest_paths;
 
 pub const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PREVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_PREVIEW_ENTRIES: usize = 64;
 const MAGNET_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
@@ -37,11 +38,29 @@ pub struct PreviewCacheEntry {
     pub created_at: Instant,
 }
 
+#[derive(Default)]
+struct PreviewCacheState {
+    entries: HashMap<String, PreviewCacheEntry>,
+    total_bytes: usize,
+}
+
+impl PreviewCacheState {
+    fn purge_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, v| {
+            let keep = now.duration_since(v.created_at) < PREVIEW_TTL;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(v.torrent_bytes.len());
+            }
+            keep
+        });
+    }
+}
+
 /// Bounded TTL cache holding recently previewed `.torrent` metadata bytes so `download.add`
 /// does not re-fetch HTTP `.torrent` files or re-resolve BEP-9 magnet metadata.
 #[derive(Default)]
 pub struct PreviewCache {
-    entries: Mutex<HashMap<String, PreviewCacheEntry>>,
+    state: Mutex<PreviewCacheState>,
 }
 
 impl std::fmt::Debug for PreviewCache {
@@ -55,28 +74,57 @@ impl PreviewCache {
         Self::default()
     }
 
+    pub fn total_bytes(&self) -> usize {
+        self.state.lock().map(|g| g.total_bytes).unwrap_or(0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn insert(&self, token: String, entry: PreviewCacheEntry) {
-        let Ok(mut guard) = self.entries.lock() else {
+        let entry_len = entry.torrent_bytes.len();
+        if entry_len > MAX_PREVIEW_TOTAL_BYTES {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
         let now = Instant::now();
-        guard.retain(|_, v| now.duration_since(v.created_at) < PREVIEW_TTL);
-        if guard.len() >= MAX_PREVIEW_ENTRIES
-            && let Some(oldest) = guard
+        state.purge_expired(now);
+        if let Some(prev) = state.entries.remove(&token) {
+            state.total_bytes = state.total_bytes.saturating_sub(prev.torrent_bytes.len());
+        }
+        while state.entries.len() >= MAX_PREVIEW_ENTRIES
+            || state.total_bytes.saturating_add(entry_len) > MAX_PREVIEW_TOTAL_BYTES
+        {
+            let Some(oldest) = state
+                .entries
                 .iter()
                 .min_by_key(|(_, v)| v.created_at)
                 .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(removed) = state.entries.remove(&oldest) {
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(removed.torrent_bytes.len());
+            }
         }
-        guard.insert(token, entry);
+        state.total_bytes = state.total_bytes.saturating_add(entry_len);
+        state.entries.insert(token, entry);
     }
 
     pub fn get(&self, token: &str) -> Option<PreviewCacheEntry> {
-        let mut guard = self.entries.lock().ok()?;
+        let mut state = self.state.lock().ok()?;
         let now = Instant::now();
-        guard.retain(|_, v| now.duration_since(v.created_at) < PREVIEW_TTL);
-        guard.get(token).cloned()
+        state.purge_expired(now);
+        state.entries.get(token).cloned()
     }
 }
 
@@ -140,9 +188,14 @@ pub async fn fetch_torrent_bytes_from_url(
 }
 
 /// Resolves BEP-9 magnet metadata via `TorrentRuntime` using `list_only: true` and a 45s timeout.
+///
+/// Non-ephemeral previews reuse the primary `runtime.session()` (verified disk-free when
+/// `list_only: true` because `librqbit` returns `ListOnly` before `storage_factory` / `persistence`),
+/// whereas ephemeral previews use the isolated `ephemeral_session()` with a race-safe guard.
 pub async fn resolve_magnet_bytes(
-    runtime: &TorrentRuntime,
+    runtime: &Arc<TorrentRuntime>,
     magnet_uri: &str,
+    ephemeral: bool,
 ) -> Result<(Bytes, Vec<String>), CoreError> {
     let parsed_magnet = Magnet::parse(magnet_uri)
         .map_err(|e| CoreError::TorrentMetadata(format!("invalid magnet URI: {e:#}")))?;
@@ -159,12 +212,21 @@ pub async fn resolve_magnet_bytes(
         ..Default::default()
     };
 
-    // Always resolve magnet previews via the non-persisted ephemeral `librqbit::Session`
-    // (`fastresume: false, persistence: None`) so previews never write session.json / .bitv / .torrent to disk.
-    let eph_session = runtime.ephemeral_session().await?;
-    let add_fut = eph_session.add_torrent(AddTorrent::from_url(magnet_uri), Some(opts));
-    let res = tokio::time::timeout(MAGNET_METADATA_TIMEOUT, add_fut)
-        .await
+    let (session, eph_guard) = if ephemeral {
+        let guard = runtime.begin_ephemeral_preview();
+        let sess = runtime.ephemeral_session().await?;
+        (sess, Some(guard))
+    } else {
+        (runtime.session().clone(), None)
+    };
+
+    let add_fut = session.add_torrent(AddTorrent::from_url(magnet_uri), Some(opts));
+    let timeout_res = tokio::time::timeout(MAGNET_METADATA_TIMEOUT, add_fut).await;
+    if let Some(guard) = eph_guard {
+        guard.finish().await;
+    }
+
+    let res = timeout_res
         .map_err(|_| {
             CoreError::TorrentMetadata(
                 "magnet metadata resolution timed out after 45s".to_string(),
@@ -326,6 +388,7 @@ pub async fn preview_torrent(
     shared_client: &Client,
     vault: Option<&CredentialVault>,
     extra_ca_der: &[Vec<u8>],
+    ephemeral: bool,
     ensure_runtime: impl std::future::Future<Output = Result<Arc<TorrentRuntime>, CoreError>>,
 ) -> Result<TorrentPreview, CoreError> {
     if let Some(b64) = torrent_base64.filter(|s| !s.trim().is_empty()) {
@@ -345,7 +408,8 @@ pub async fn preview_torrent(
     if is_magnet_uri(raw_input) {
         crate::torrent::runtime::resolve_torrent_socks5_proxy_url(proxy)?;
         let runtime = ensure_runtime.await?;
-        let (bytes, extra_trackers) = resolve_magnet_bytes(&runtime, raw_input).await?;
+        let (bytes, extra_trackers) =
+            resolve_magnet_bytes(&runtime, raw_input, ephemeral).await?;
         return build_preview_from_bytes(
             bytes,
             save_dir,
@@ -368,4 +432,44 @@ pub async fn preview_torrent(
     )
     .await?;
     build_preview_from_bytes(bytes, save_dir, db, cache, None, Vec::new()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(size: usize, age_ms: u64) -> PreviewCacheEntry {
+        PreviewCacheEntry {
+            info_hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            torrent_bytes: Bytes::from(vec![0x55u8; size]),
+            magnet_uri: None,
+            trackers: Vec::new(),
+            created_at: Instant::now() - Duration::from_millis(age_ms),
+        }
+    }
+
+    #[test]
+    fn preview_cache_enforces_64mib_total_byte_cap_and_skips_oversized_entries() {
+        let cache = PreviewCache::new();
+
+        // Single entry exceeding 64 MiB is skipped cleanly.
+        cache.insert(
+            "too_big".to_string(),
+            make_entry(MAX_PREVIEW_TOTAL_BYTES + 1, 0),
+        );
+        assert!(cache.get("too_big").is_none());
+        assert_eq!(cache.total_bytes(), 0);
+
+        // Insert three 24 MiB entries: 24 + 24 = 48 MiB fits; inserting third evicts oldest!
+        cache.insert("k1".to_string(), make_entry(24 * 1024 * 1024, 3000));
+        cache.insert("k2".to_string(), make_entry(24 * 1024 * 1024, 2000));
+        assert_eq!(cache.total_bytes(), 48 * 1024 * 1024);
+
+        cache.insert("k3".to_string(), make_entry(24 * 1024 * 1024, 1000));
+        assert!(cache.get("k1").is_none(), "oldest entry k1 must be evicted");
+        assert!(cache.get("k2").is_some());
+        assert!(cache.get("k3").is_some());
+        assert_eq!(cache.total_bytes(), 48 * 1024 * 1024);
+        assert!(cache.total_bytes() <= MAX_PREVIEW_TOTAL_BYTES);
+    }
 }

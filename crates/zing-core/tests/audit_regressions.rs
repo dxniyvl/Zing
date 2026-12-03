@@ -735,13 +735,11 @@ async fn resuming_with_more_segments_than_max_connections_completes_every_byte_r
     assert_eq!(done.state, DownloadState::Completed);
     assert_eq!(done.downloaded_bytes, size);
 
+    // Completed downloads prune their persisted `segments` rows in the same transaction.
     let final_spans = engine.get_segments(added.id).expect("final spans");
-    assert!(final_spans.len() >= 6);
     assert!(
-        final_spans
-            .iter()
-            .all(|s| s.downloaded_bytes == s.end_byte - s.start_byte),
-        "incomplete orphaned segment detected: {final_spans:?}"
+        final_spans.is_empty(),
+        "completed download segments must be pruned, got {final_spans:?}"
     );
     assert_eq!(
         compute_sha256_file(&save_dir.join("many_segs.bin")).expect("sha"),

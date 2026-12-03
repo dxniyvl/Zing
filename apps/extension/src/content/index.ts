@@ -1,6 +1,7 @@
-import { isExtractorWatchUrl } from "../shared/media-sniffer";
+import { isExtractorWatchUrl, isGenericMediaTitle, isInstagramHost, normalizeExtractorWatchUrl } from "../shared/media-sniffer";
 import { deduplicatePageLinks, isHostBypassed, isMagnetUri } from "../shared/rules";
 import type { BypassModifier, ExtensionConfig, ExtensionMessage } from "../shared/types";
+import { extractInstagramReelContext } from "./instagram";
 import { ZingMediaPill } from "./media-pill";
 import {
   addRuntimeMessageListener,
@@ -135,11 +136,14 @@ window.addEventListener(
   { passive: true }
 );
 
+let hasRenderedStreams = false;
+
 addRuntimeMessageListener((raw: unknown) => {
   const msg = raw as ExtensionMessage;
   if (!msg) return undefined;
 
   if (msg.type === "media_streams_updated") {
+    hasRenderedStreams = Array.isArray(msg.streams) && msg.streams.length > 0;
     mediaPill.update(msg.streams, {
       theme: msg.theme,
       accentHex: msg.accentHex,
@@ -167,19 +171,52 @@ addRuntimeMessageListener((raw: unknown) => {
   return Promise.resolve({ links });
 });
 
-// Track SPA navigations (e.g. YouTube `yt-navigate-finish` / `history.pushState`) so the
-// floating video pill updates immediately without full page reloads.
+// Track SPA navigations (e.g. YouTube `yt-navigate-finish`, Instagram `/reels/` scroll/pushState)
+// so the floating video pill updates immediately without full page reloads.
 let lastReportedPageUrl = "";
-function notifyPageUrlIfChanged() {
+let lastReportedTargetKey = "";
+let lastReportedTitleHint: string | undefined = undefined;
+let lastReportedWasExtractor = false;
+
+function getEffectivePageTarget() {
   const href = window.location.href;
-  if (href === lastReportedPageUrl) return;
-  const prevWasExtractor = lastReportedPageUrl !== "" && isExtractorWatchUrl(lastReportedPageUrl);
+  const onInstagram = isInstagramHost(window.location.hostname);
+  const igCtx = onInstagram ? extractInstagramReelContext(href) : null;
+  const effectiveUrl =
+    igCtx?.resolvedUrl ?? (isExtractorWatchUrl(href) ? normalizeExtractorWatchUrl(href) : null);
+  const titleHint =
+    igCtx?.captionHint ??
+    (document.title && !isGenericMediaTitle(document.title) ? document.title : undefined);
+  const hasVideo = onInstagram
+    ? Boolean(igCtx?.hasVideo)
+    : document.querySelector("video") !== null;
+  return { href, effectiveUrl, titleHint, hasVideo };
+}
+
+function notifyPageUrlIfChanged() {
+  const { href, effectiveUrl, titleHint, hasVideo } = getEffectivePageTarget();
+  const targetKey = effectiveUrl ?? href;
+  const titleImproved =
+    Boolean(titleHint) &&
+    titleHint !== lastReportedTitleHint &&
+    effectiveUrl !== null;
+  if (href === lastReportedPageUrl && targetKey === lastReportedTargetKey && !titleImproved) {
+    return;
+  }
+
+  const prevWasExtractor = lastReportedWasExtractor;
   lastReportedPageUrl = href;
-  if (isExtractorWatchUrl(href) || prevWasExtractor) {
+  lastReportedTargetKey = targetKey;
+  lastReportedTitleHint = titleHint;
+  lastReportedWasExtractor = effectiveUrl !== null;
+
+  if (effectiveUrl !== null || prevWasExtractor) {
     void sendRuntimeMessage({
       type: "page_url_changed",
       url: href,
-      title: document.title || undefined,
+      resolvedUrl: effectiveUrl ?? undefined,
+      title: titleHint,
+      hasVideo,
     } satisfies ExtensionMessage);
   }
 }
@@ -187,6 +224,64 @@ function notifyPageUrlIfChanged() {
 window.addEventListener("yt-navigate-finish", notifyPageUrlIfChanged, { passive: true });
 window.addEventListener("popstate", notifyPageUrlIfChanged, { passive: true });
 window.addEventListener("hashchange", notifyPageUrlIfChanged, { passive: true });
+(
+  window as unknown as {
+    navigation?: {
+      addEventListener?: (
+        type: string,
+        listener: () => void,
+        options?: AddEventListenerOptions
+      ) => void;
+    };
+  }
+).navigation?.addEventListener?.("currententrychange", notifyPageUrlIfChanged, { passive: true });
+
+let igCheckDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let igPollInterval: ReturnType<typeof setInterval> | null = null;
+
+function scheduleInstagramContextCheck(delayMs = 120) {
+  if (!isInstagramHost(window.location.hostname)) return;
+  if (igCheckDebounceTimer !== null) {
+    clearTimeout(igCheckDebounceTimer);
+  }
+  igCheckDebounceTimer = setTimeout(() => {
+    igCheckDebounceTimer = null;
+    notifyPageUrlIfChanged();
+  }, delayMs);
+}
+
+function startInstagramSpaWatcher() {
+  if (!isInstagramHost(window.location.hostname) || igPollInterval !== null) return;
+  igPollInterval = setInterval(() => {
+    if (!document.hidden) {
+      notifyPageUrlIfChanged();
+    }
+  }, 450);
+}
+
+function stopInstagramSpaWatcher() {
+  if (igCheckDebounceTimer !== null) {
+    clearTimeout(igCheckDebounceTimer);
+    igCheckDebounceTimer = null;
+  }
+  if (igPollInterval !== null) {
+    clearInterval(igPollInterval);
+    igPollInterval = null;
+  }
+}
+
+if (isInstagramHost(window.location.hostname)) {
+  const onScrollCheck = () => scheduleInstagramContextCheck(120);
+  window.addEventListener("scroll", onScrollCheck, {
+    passive: true,
+    capture: true,
+  });
+  window.addEventListener("scrollend", () => scheduleInstagramContextCheck(40), {
+    passive: true,
+    capture: true,
+  });
+  startInstagramSpaWatcher();
+}
 
 // Never attach a MutationObserver to `document.documentElement` at `document_start`:
 // wait until `<title>` exists and observe strictly `<title>` (no `subtree: true`).
@@ -210,7 +305,13 @@ if (document.readyState === "loading") {
 }
 
 function hydrateTabMediaStreams() {
-  void sendRuntimeMessage({ type: "get_tab_media_streams" } satisfies ExtensionMessage)
+  const { effectiveUrl, titleHint, hasVideo } = getEffectivePageTarget();
+  void sendRuntimeMessage({
+    type: "get_tab_media_streams",
+    resolvedUrl: effectiveUrl ?? undefined,
+    title: titleHint,
+    hasVideo,
+  } satisfies ExtensionMessage)
     .then((res) => {
       const data = res as
         | {
@@ -221,15 +322,40 @@ function hydrateTabMediaStreams() {
           }
         | undefined;
       if (data?.showMediaPill !== false && Array.isArray(data?.streams) && data.streams.length > 0) {
+        hasRenderedStreams = true;
         mediaPill.update(data.streams, { theme: data.theme, accentHex: data.accentHex });
       }
     })
     .catch(() => {});
 }
 
+if (document.readyState === "loading") {
+  document.addEventListener(
+    "DOMContentLoaded",
+    () => {
+      if (!hasRenderedStreams) {
+        notifyPageUrlIfChanged();
+        hydrateTabMediaStreams();
+      }
+    },
+    { once: true }
+  );
+  window.addEventListener(
+    "load",
+    () => {
+      if (!hasRenderedStreams) {
+        notifyPageUrlIfChanged();
+        hydrateTabMediaStreams();
+      }
+    },
+    { once: true }
+  );
+}
+
 window.addEventListener(
   "pagehide",
   () => {
+    stopInstagramSpaWatcher();
     navObserver?.disconnect();
     navObserver = null;
     mediaPill.destroy();
@@ -241,6 +367,7 @@ window.addEventListener(
   "pageshow",
   (ev) => {
     if (ev.persisted) {
+      startInstagramSpaWatcher();
       attachTitleNavObserver();
       notifyPageUrlIfChanged();
       hydrateTabMediaStreams();

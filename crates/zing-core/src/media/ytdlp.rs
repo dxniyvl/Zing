@@ -34,6 +34,7 @@ use crate::media::ffmpeg::{
 use crate::media::tools_manager::{
     default_managed_tools_dir, managed_ytdlp_path, resolve_quickjs_binary_with_resources,
 };
+use crate::net::probe::sanitize_windows_filename;
 use crate::net::proxy::{percent_encode_userinfo, validate_proxy_host};
 use crate::storage::db::StateDb;
 use crate::storage::file::{finalize_part_file, to_windows_extended_path};
@@ -158,6 +159,13 @@ fn get_cached_ytdlp_info_json(key: &YtDlpInfoCacheKey) -> Option<Arc<Vec<u8>>> {
 fn invalidate_cached_ytdlp_info_json(key: &YtDlpInfoCacheKey) {
     if let Ok(mut cache) = YTDLP_INFO_CACHE.lock() {
         cache.remove(key);
+    }
+}
+
+/// Evicts all cached `yt-dlp` `--dump-single-json` blobs from RAM.
+pub fn clear_ytdlp_info_cache() {
+    if let Ok(mut cache) = YTDLP_INFO_CACHE.lock() {
+        cache.clear();
     }
 }
 
@@ -649,6 +657,94 @@ pub fn is_ytdlp_extractor_url(raw_url: &str) -> bool {
     if host == "odysee.com" || host.ends_with(".odysee.com") {
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         return segs.len() >= 2;
+    }
+
+    // Instagram Reels, Posts, IGTV, Stories
+    if is_instagram_host(&host) {
+        return extract_instagram_shortcode_from_url(&parsed).is_some();
+    }
+
+    // Google Drive / Docs file viewer & preview pages (excluding folders, docs/sheets/slides, and /uc direct downloads)
+    if host == "drive.google.com" || host == "docs.google.com" {
+        return is_google_drive_file_url(&parsed, &host, &path);
+    }
+
+    false
+}
+
+fn is_instagram_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "instagram.com" || lower.ends_with(".instagram.com") || lower == "instagr.am"
+}
+
+fn extract_instagram_shortcode_from_url(parsed: &Url) -> Option<String> {
+    let host = parsed.host_str()?;
+    if !is_instagram_host(host) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let first = segs[0].to_ascii_lowercase();
+    if matches!(first.as_str(), "reel" | "p" | "tv") {
+        return Some(segs[1].to_string());
+    }
+    if first == "reels" && !segs[1].eq_ignore_ascii_case("audio") {
+        return Some(segs[1].to_string());
+    }
+    if first == "stories" && segs.len() >= 3 {
+        return Some(segs[2].to_string());
+    }
+    if segs.len() >= 3 {
+        let second = segs[1].to_ascii_lowercase();
+        if matches!(second.as_str(), "reel" | "p" | "tv")
+            || (second == "reels" && !segs[2].eq_ignore_ascii_case("audio"))
+        {
+            return Some(segs[2].to_string());
+        }
+    }
+    None
+}
+
+fn is_valid_gdrive_id(id: &str) -> bool {
+    id.len() >= 10
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_google_drive_file_url(parsed: &Url, host: &str, lower_path: &str) -> bool {
+    let segs: Vec<&str> = lower_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+
+    // Strip optional multi-account `/u/<idx>/` or workspace `/a/<domain>/` prefix.
+    let tail = if segs.len() >= 2 && segs[0] == "u" && segs[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        &segs[2..]
+    } else if segs.len() >= 2 && segs[0] == "a" && !segs[1].is_empty() {
+        &segs[2..]
+    } else {
+        &segs[..]
+    };
+
+    // Match `/file/d/<id>[/view|/preview|/edit]`
+    if tail.len() >= 3
+        && tail[0] == "file"
+        && tail[1] == "d"
+        && is_valid_gdrive_id(tail[2])
+        && (tail.len() == 3 || matches!(tail[3], "view" | "preview" | "edit"))
+    {
+        return true;
+    }
+
+    // Match `drive.google.com/open?id=<id>` (keeping `/uc?export=download` on direct HTTP)
+    if host == "drive.google.com" && tail == ["open"] {
+        return parsed
+            .query_pairs()
+            .any(|(k, v)| k == "id" && is_valid_gdrive_id(v.trim()));
     }
 
     false
@@ -1539,9 +1635,19 @@ struct YtDlpFormatRaw {
 #[derive(Debug, Default, Deserialize)]
 struct YtDlpManifestRaw {
     #[serde(default, deserialize_with = "de_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
     webpage_url: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
+    extractor_key: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    uploader: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    uploader_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     thumbnail: Option<String>,
     #[serde(default, deserialize_with = "de_opt_f64")]
@@ -1594,19 +1700,181 @@ pub fn parse_ytdlp_manifest_json(
     parse_ytdlp_manifest_raw(raw, safe_url, title_hint)
 }
 
+fn is_url_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+}
+
+fn is_generic_media_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(lower.as_str(), "instagram" | "video" | "stream") {
+        return true;
+    }
+    if lower.starts_with("instagram •")
+        || lower.starts_with("instagram -")
+        || lower.starts_with("instagram |")
+        || lower.starts_with("instagram:")
+        || lower.ends_with("• instagram")
+        || lower.ends_with("• instagram photos and videos")
+    {
+        return true;
+    }
+    let first_two: Vec<&str> = lower.split_whitespace().take(2).collect();
+    matches!(
+        first_two.as_slice(),
+        ["video" | "reel" | "post" | "story" | "photo", "by"]
+    )
+}
+
+/// Formats a caption into a short, readable, Windows-safe title using the first `max_words`
+/// words (capped at `max_chars` Unicode scalar values on a word boundary).
+pub fn format_caption_title(
+    raw_caption: &str,
+    max_words: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if max_words == 0 || max_chars == 0 {
+        return None;
+    }
+    let mut tokens: Vec<String> = raw_caption
+        .split_whitespace()
+        .filter(|tok| !tok.is_empty() && !is_url_token(tok))
+        .map(ToString::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let has_non_hashtag = tokens.iter().any(|t| !t.starts_with('#'));
+    if has_non_hashtag {
+        while tokens.len() > 1 && tokens.last().is_some_and(|t| t.starts_with('#')) {
+            tokens.pop();
+        }
+    } else {
+        tokens = tokens
+            .into_iter()
+            .map(|t| t.trim_start_matches('#').to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut chosen: Vec<String> = Vec::new();
+    let mut current_chars = 0usize;
+    for tok in tokens {
+        if chosen.len() >= max_words {
+            break;
+        }
+        let tok_chars = tok.chars().count();
+        let next_chars = if chosen.is_empty() {
+            tok_chars
+        } else {
+            current_chars + 1 + tok_chars
+        };
+        if next_chars > max_chars {
+            if chosen.is_empty() {
+                chosen.push(tok.chars().take(max_chars).collect());
+            }
+            break;
+        }
+        chosen.push(tok);
+        current_chars = next_chars;
+    }
+
+    // Replace path separators before `sanitize_windows_filename` because it takes the last
+    // path segment (for traversal defense), which would otherwise drop caption words before `/`.
+    let joined = chosen.join(" ").replace(['/', '\\'], "_");
+    let sanitized = sanitize_windows_filename(&joined).trim().to_string();
+    if sanitized.is_empty()
+        || sanitized
+            .chars()
+            .all(|c| c == '_' || c == '.' || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(sanitized)
+}
+
 fn parse_ytdlp_manifest_raw(
     raw: YtDlpManifestRaw,
     safe_url: &str,
     title_hint: Option<&str>,
 ) -> Result<MediaManifestSummary, CoreError> {
-    let title = raw
-        .title
+    let is_instagram = raw
+        .extractor_key
         .as_deref()
+        .is_some_and(|k| k.to_ascii_lowercase().starts_with("instagram"))
+        || raw
+            .webpage_url
+            .as_deref()
+            .and_then(|u| Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(is_instagram_host))
+            .unwrap_or(false)
+        || Url::parse(safe_url)
+            .ok()
+            .and_then(|u| u.host_str().map(is_instagram_host))
+            .unwrap_or(false);
+
+    let raw_title = raw.title.as_deref().map(str::trim).unwrap_or("");
+    let clean_hint = title_hint
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(title_hint)
-        .unwrap_or("video")
-        .to_string();
+        .filter(|s| !s.is_empty() && !is_generic_media_title(s))
+        .and_then(|s| format_caption_title(s, 7, 60));
+
+    let title = if is_instagram || is_generic_media_title(raw_title) {
+        raw.description
+            .as_deref()
+            .and_then(|d| format_caption_title(d, 7, 60))
+            .or(clean_hint)
+            .or_else(|| {
+                (!raw_title.is_empty() && !is_generic_media_title(raw_title))
+                    .then(|| raw_title.to_string())
+            })
+            .unwrap_or_else(|| {
+                let owner = raw
+                    .uploader_id
+                    .as_deref()
+                    .or(raw.uploader.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if is_instagram { "Instagram" } else { "video" });
+                let shortcode = raw
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        raw.webpage_url
+                            .as_deref()
+                            .and_then(|u| Url::parse(u).ok())
+                            .and_then(|u| extract_instagram_shortcode_from_url(&u))
+                    })
+                    .or_else(|| {
+                        Url::parse(safe_url)
+                            .ok()
+                            .and_then(|u| extract_instagram_shortcode_from_url(&u))
+                    });
+                let fallback = match shortcode {
+                    Some(sc) => format!("{owner} - {sc}"),
+                    None => owner.to_string(),
+                };
+                let sanitized = sanitize_windows_filename(&fallback);
+                if sanitized.is_empty() {
+                    "video".to_string()
+                } else {
+                    sanitized
+                }
+            })
+    } else {
+        raw_title.to_string()
+    };
 
     let thumbnail = raw
         .thumbnail
@@ -2748,8 +3016,15 @@ mod tests {
         assert!(is_ytdlp_extractor_url("https://music.youtube.com/watch?v=xyz"));
         assert!(is_ytdlp_extractor_url("https://soundcloud.com/artist/track-name"));
         assert!(is_ytdlp_extractor_url("https://www.bilibili.com/video/BV1xx411c7mD"));
+        assert!(is_ytdlp_extractor_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing"));
+        assert!(is_ytdlp_extractor_url("https://drive.google.com/u/0/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/preview"));
+        assert!(is_ytdlp_extractor_url("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz"));
+        assert!(is_ytdlp_extractor_url("https://docs.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view"));
 
-        // Must NOT hijack googlevideo chunks or direct files/HLS/DASH
+        // Must NOT hijack googlevideo chunks, Drive folders/direct downloads, or direct files/HLS/DASH
+        assert!(!is_ytdlp_extractor_url("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp"));
+        assert!(!is_ytdlp_extractor_url("https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOp"));
+        assert!(!is_ytdlp_extractor_url("https://docs.google.com/document/d/1AbCdEfGhIjKlMnOp/edit"));
         assert!(!is_ytdlp_extractor_url(
             "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&range=0-65535"
         ));
@@ -3205,5 +3480,128 @@ mod tests {
         for k in keys {
             invalidate_cached_ytdlp_info_json(&k);
         }
+    }
+
+    #[test]
+    fn instagram_extractor_routing_and_caption_naming() {
+        // Extractor URL allowlist parity
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/reel/Cx9AbCdEfGh/?igsh=abc"
+        ));
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/reels/Cx9AbCdEfGh/"
+        ));
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/p/Cx9AbCdEfGh/?img_index=2"
+        ));
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/tv/Cx9AbCdEfGh/"
+        ));
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/stories/natgeo/34567890123/"
+        ));
+        assert!(is_ytdlp_extractor_url(
+            "https://www.instagram.com/natgeo/reel/Cx9AbCdEfGh/"
+        ));
+        assert!(is_ytdlp_extractor_url("https://instagr.am/p/Cx9AbCdEfGh/"));
+
+        assert!(!is_ytdlp_extractor_url("https://www.instagram.com/"));
+        assert!(!is_ytdlp_extractor_url("https://www.instagram.com/reels/"));
+        assert!(!is_ytdlp_extractor_url(
+            "https://www.instagram.com/reels/audio/123456789/"
+        ));
+        assert!(!is_ytdlp_extractor_url("https://www.instagram.com/explore/"));
+
+        // Caption formatting edge cases
+        assert_eq!(
+            format_caption_title("How I built this desk #woodworking #reels", 7, 60).as_deref(),
+            Some("How I built this desk")
+        );
+        assert_eq!(
+            format_caption_title("#woodworking #diy #reels", 7, 60).as_deref(),
+            Some("woodworking diy reels")
+        );
+        assert_eq!(
+            format_caption_title("Wait: what?! 🔥\nLine 2 / test", 7, 60).as_deref(),
+            Some("Wait_ what_! 🔥 Line 2 _ test")
+        );
+        assert_eq!(
+            format_caption_title("One two three four five six seven eight nine", 7, 60).as_deref(),
+            Some("One two three four five six seven")
+        );
+        assert_eq!(
+            format_caption_title("https://example.com/only-url", 7, 60),
+            None
+        );
+
+        // Instagram manifest with generic `Video by ...` title prefers `description` caption
+        let ig_with_caption = r#"
+        {
+            "id": "Cx9AbCdEfGh",
+            "extractor_key": "Instagram",
+            "webpage_url": "https://www.instagram.com/reel/Cx9AbCdEfGh/",
+            "title": "Video by natgeo",
+            "description": "Inside the Arctic ice cave 🧊\nShot on location #arctic #nature",
+            "uploader": "National Geographic",
+            "uploader_id": "natgeo",
+            "formats": [
+                {"format_id": "dash-v", "vcodec": "avc1", "acodec": "none", "ext": "mp4", "width": 1080, "height": 1920},
+                {"format_id": "dash-a", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "abr": 128}
+            ]
+        }"#
+        .as_bytes();
+        let summary = parse_ytdlp_manifest_slice(
+            ig_with_caption,
+            "https://www.instagram.com/reel/Cx9AbCdEfGh/",
+            Some("Instagram"),
+        )
+        .expect("parse instagram caption manifest");
+        assert_eq!(summary.title, "Inside the Arctic ice cave 🧊 Shot");
+
+        // Hashtag-only caption strips `#` instead of dropping everything
+        let ig_hashtags_only = r##"
+        {
+            "id": "Cx9Hashtag1",
+            "extractor_key": "Instagram",
+            "webpage_url": "https://www.instagram.com/reel/Cx9Hashtag1/",
+            "title": "Reel by creator",
+            "description": "#sunset #ocean #timelapse",
+            "uploader_id": "creator",
+            "formats": []
+        }"##
+        .as_bytes();
+        let summary_hash = parse_ytdlp_manifest_slice(
+            ig_hashtags_only,
+            "https://www.instagram.com/reel/Cx9Hashtag1/",
+            None,
+        )
+        .expect("parse instagram hashtag-only manifest");
+        assert_eq!(summary_hash.title, "sunset ocean timelapse");
+
+        // Empty caption falls back to non-generic DOM title_hint, then `<uploader> - <shortcode>`
+        let ig_no_caption = br#"{
+            "id": "Cx9EmptyCap",
+            "extractor_key": "Instagram",
+            "webpage_url": "https://www.instagram.com/reel/Cx9EmptyCap/",
+            "title": "Video by alex",
+            "description": "",
+            "uploader_id": "alex",
+            "formats": []
+        }"#;
+        let summary_hint = parse_ytdlp_manifest_slice(
+            ig_no_caption,
+            "https://www.instagram.com/reel/Cx9EmptyCap/",
+            Some("Morning espresso workflow"),
+        )
+        .expect("parse instagram hint fallback");
+        assert_eq!(summary_hint.title, "Morning espresso workflow");
+
+        let summary_shortcode = parse_ytdlp_manifest_slice(
+            ig_no_caption,
+            "https://www.instagram.com/reel/Cx9EmptyCap/",
+            Some("Instagram"),
+        )
+        .expect("parse instagram shortcode fallback");
+        assert_eq!(summary_shortcode.title, "alex - Cx9EmptyCap");
     }
 }

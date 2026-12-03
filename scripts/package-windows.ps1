@@ -3,7 +3,7 @@
     Packages Zing for Windows: NSIS (.exe), WiX (.msi), and Portable (.zip).
 .DESCRIPTION
     1. Builds @zing/desktop frontend and @zing/extension (Chrome MV3 + Firefox WebExtension).
-    2. Compiles release binaries: zing-desktop.exe, zing.exe, idmctl.exe, zing-nmh.exe, idm-native-host.exe.
+    2. Compiles release binaries: zing-desktop.exe, zing.exe, idmctl.exe, zing-nmh.exe.
     3. Stages CLI, Native Messaging Host, and extension assets into apps/desktop/src-tauri/bundle-stage/.
     4. Builds NSIS (.exe) and WiX (.msi) installers via Tauri v2 bundler (unless -PortableOnly is specified).
     5. Creates dist/Zing-v<version>-windows-x64-portable.zip containing portable.marker for self-contained usage.
@@ -55,7 +55,7 @@ if (-not $SkipFrontendBuild) {
 }
 
 if (-not $SkipRustBuild) {
-    Write-Host "==> Building Rust release binaries (zing-desktop, zing, idmctl, zing-nmh, idm-native-host)..." -ForegroundColor Cyan
+    Write-Host "==> Building Rust release binaries (zing-desktop, zing, idmctl, zing-nmh)..." -ForegroundColor Cyan
     Push-Location $Root
     try {
         cargo build --release --workspace --bins
@@ -73,7 +73,7 @@ $StageExt = Join-Path $StageRoot "extension"
 New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
 New-Item -ItemType Directory -Path $StageExt -Force | Out-Null
 
-$CompanionBins = @("zing.exe", "idmctl.exe", "zing-nmh.exe", "idm-native-host.exe")
+$CompanionBins = @("zing.exe", "idmctl.exe", "zing-nmh.exe")
 # Explicitly keep `yt-dlp.exe` unbundled (fetched on demand with SHA-256 verification into
 # %LOCALAPPDATA%\Zing\bin\) and purge any stale legacy `deno.exe`.
 $ForbiddenBundledTools = @("yt-dlp.exe", "deno.exe")
@@ -211,8 +211,6 @@ Get-ChildItem -Path $BundledResourcesTools -File | Where-Object {
     Copy-Item $_.FullName (Join-Path $PortableDir "tools\$($_.Name)") -Force
 }
 Copy-Item (Join-Path $StageExt "chrome") (Join-Path $PortableDir "extension\chrome") -Recurse -Force
-Copy-Item (Join-Path $StageExt "firefox") (Join-Path $PortableDir "extension\firefox") -Recurse -Force
-Copy-Item $ChromeZipStage (Join-Path $PortableDir "extension\zing-extension-chrome.zip") -Force
 Copy-Item $FirefoxXpiStage (Join-Path $PortableDir "extension\zing-extension-firefox.xpi") -Force
 if (Test-Path (Join-Path $Root "README.md")) {
     Copy-Item (Join-Path $Root "README.md") (Join-Path $PortableDir "README.md") -Force

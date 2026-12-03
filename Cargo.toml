@@ -5,11 +5,12 @@ members = [
     "crates/zing-core",
     "crates/zing-cli",
     "crates/zing-nmh",
+    "crates/idmctl",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.11"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -87,6 +88,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
@@ -115,7 +117,10 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.zing-nmh]
+opt-level = "z"
+
+[profile.release.package.idmctl]
 opt-level = "z"

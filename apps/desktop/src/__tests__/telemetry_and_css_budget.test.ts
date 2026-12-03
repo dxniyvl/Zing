@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import indexCss from "../styles/index.css?raw";
-import mainTsx from "../main.tsx?raw";
 import indexHtml from "../../index.html?raw";
 import {
   ETA_DISPLAY_INTERVAL_MS,
@@ -140,9 +139,21 @@ describe("Design System Performance & Offline Font Budget", () => {
     expect(indexCss).toContain("tabular-nums");
   });
 
+  it("defines distinct Mica, Acrylic, and Solid main-window tokens while keeping menus and modals solid", () => {
+    for (const theme of ["dark", "light"]) {
+      for (const backdrop of ["mica", "acrylic", "solid"]) {
+        expect(indexCss).toContain(`[data-theme="${theme}"][data-backdrop="${backdrop}"]`);
+      }
+    }
+    expect(indexCss).toContain("--surface-elevated: #18181b;");
+    expect(indexCss).toContain("--surface-elevated: #ffffff;");
+    expect(indexCss).toContain(".zing-modal");
+    expect(indexCss).toContain(".zing-modal-overlay");
+  });
+
   it("bundles Inter Variable and JetBrains Mono Variable locally with zero external font CDNs", () => {
-    expect(mainTsx).toContain("@fontsource-variable/inter");
-    expect(mainTsx).toContain("@fontsource-variable/jetbrains-mono");
+    expect(indexCss).toContain("@fontsource-variable/inter");
+    expect(indexCss).toContain("@fontsource-variable/jetbrains-mono");
     expect(indexHtml).not.toContain("fonts.googleapis.com");
     expect(indexHtml).not.toContain("fonts.gstatic.com");
   });

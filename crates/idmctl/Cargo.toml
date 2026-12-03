@@ -1,0 +1,17 @@
+[package]
+name = "idmctl"
+description = "Lightweight IDM-compatible CLI wrapper forwarding to zing.exe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "idmctl"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = ["Win32_System_Console"] }
+
+[lints]
+workspace = true

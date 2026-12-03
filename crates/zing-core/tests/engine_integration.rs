@@ -370,20 +370,24 @@ async fn dynamic_work_stealing_splits_throttled_segment_and_reuses_connections()
 
     assert_eq!(done.state, DownloadState::Completed);
 
-    let segs = engine.get_segments(added.id).expect("persisted segments");
+    // Completed downloads prune persisted `segments` rows; verify work-stealing via range request count & speed.
+    let final_segs = engine.get_segments(added.id).expect("persisted segments");
     assert!(
-        segs.len() > 4,
-        "expected work-stealing to create >4 segments, got {}",
-        segs.len()
+        final_segs.is_empty(),
+        "completed download segments must be pruned, got {final_segs:?}"
+    );
+    let total_reqs = server.stats.total_range_requests.load(Ordering::Relaxed);
+    assert!(
+        total_reqs > 4,
+        "expected work-stealing to issue >4 range requests, got {total_reqs}"
     );
 
     // Un-stolen 2 MiB @ 256 KiB/s = 8.0s; stolen down to 512 KiB = ~2.0s.
     assert!(
         elapsed < Duration::from_secs_f64(4.5),
-        "work stealing took too long ({elapsed:?}), segments={segs:?}"
+        "work stealing took too long ({elapsed:?}), total_reqs={total_reqs}"
     );
 
-    let total_reqs = server.stats.total_range_requests.load(Ordering::Relaxed);
     let unique_conns = server.stats.unique_tcp_connections.load(Ordering::Relaxed);
     assert!(
         total_reqs > unique_conns,

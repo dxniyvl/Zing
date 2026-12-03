@@ -132,10 +132,10 @@ pub fn build_manifest_json(
     }
 }
 
-/// Locates `zing-nmh.exe` (or `idm-native-host.exe`) inside `exe_dir` (dev/flat layout) or
+/// Locates `zing-nmh.exe` inside `exe_dir` (dev/flat layout) or
 /// `exe_dir/bin/` (NSIS, WiX, and Portable ZIP packaged layout).
 pub fn discover_nmh_binary_in_dir(exe_dir: &Path) -> PathBuf {
-    let names = ["zing-nmh.exe", "idm-native-host.exe", "zing-nmh"];
+    let names = ["zing-nmh.exe", "zing-nmh"];
     for name in names {
         let cand = exe_dir.join(name);
         if cand.is_file() {
@@ -156,7 +156,7 @@ pub fn discover_nmh_binary_in_dir(exe_dir: &Path) -> PathBuf {
     }
 }
 
-/// Locates `zing-nmh.exe` (or `idm-native-host.exe`) alongside the current executable or in its
+/// Locates `zing-nmh.exe` alongside the current executable or in its
 /// `bin/` subdirectory (NSIS/WiX/Portable packaged layouts).
 pub fn discover_nmh_binary_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
@@ -165,6 +165,92 @@ pub fn discover_nmh_binary_path() -> PathBuf {
         return discover_nmh_binary_in_dir(dir);
     }
     PathBuf::from("zing-nmh.exe")
+}
+
+/// Repairs a single legacy Native Messaging manifest JSON file whose `"path"` still points to
+/// `idm-native-host.exe` (case-insensitive) when sibling `zing-nmh.exe` exists.
+/// Preserves all other fields (`allowed_origins`, `allowed_extensions`, etc.) and rewrites
+/// the file atomically via a sibling temp file + rename.
+pub fn repair_legacy_nmh_manifest_file(manifest_path: &Path) -> Result<bool, CoreError> {
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(path_str) = obj.get("path").and_then(serde_json::Value::as_str) else {
+        return Ok(false);
+    };
+    let old_path = Path::new(path_str.trim());
+    let matches_legacy_name = old_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("idm-native-host.exe"));
+    if !matches_legacy_name {
+        return Ok(false);
+    }
+    let new_host_path = old_path.with_file_name("zing-nmh.exe");
+    if !new_host_path.is_file() {
+        return Ok(false);
+    }
+
+    obj.insert(
+        "path".to_string(),
+        serde_json::Value::String(new_host_path.to_string_lossy().into_owned()),
+    );
+    let pretty =
+        serde_json::to_string_pretty(&val).map_err(|e| CoreError::Internal(e.to_string()))?;
+
+    let parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::now_v7()));
+    if let Err(err) = (|| -> Result<(), CoreError> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(pretty.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, manifest_path)?;
+        Ok(())
+    })() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+/// Silently scans HKCU Native Messaging registrations for Chrome, Edge, Brave, and Firefox
+/// and rewrites legacy `idm-native-host.exe` `"path"` entries to sibling `zing-nmh.exe` when
+/// present on disk. Returns the number of manifests repaired.
+pub fn repair_legacy_nmh_manifests() -> usize {
+    let browsers = [
+        BrowserTarget::Chrome,
+        BrowserTarget::Edge,
+        BrowserTarget::Brave,
+        BrowserTarget::Firefox,
+    ];
+    let mut repaired = 0usize;
+    for browser in browsers {
+        let subkey = registry_subkey_for(browser);
+        if let Some(raw_manifest_path) = read_hkcu_default_string(&subkey) {
+            let trimmed = raw_manifest_path.trim();
+            if !trimmed.is_empty()
+                && matches!(repair_legacy_nmh_manifest_file(Path::new(trimmed)), Ok(true))
+            {
+                repaired += 1;
+            }
+        }
+    }
+    repaired
 }
 
 /// Installs Native Messaging Host manifest JSON files and registers `HKCU` Registry keys
@@ -833,6 +919,75 @@ mod tests {
         let err = install_native_messaging_hosts(&missing_opts)
             .expect_err("non-dry-run install must fail when host binary is missing");
         assert!(err.to_string().contains("not found"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repairs_legacy_idm_native_host_manifest_preserving_origins_and_extensions() {
+        let tmp = std::env::temp_dir().join(format!("zing_nmh_repair_{}", Uuid::now_v7()));
+        let bin_dir = tmp.join("bin");
+        let manifest_dir = tmp.join("manifests");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&manifest_dir).expect("mkdir manifests");
+
+        let legacy_exe = bin_dir.join("idm-native-host.exe");
+        let new_exe = bin_dir.join("zing-nmh.exe");
+        // Simulate portable overwrite upgrade where old idm-native-host.exe still lingers on disk.
+        std::fs::write(&legacy_exe, b"MZ").expect("write legacy");
+
+        let chrome_manifest = manifest_dir.join("com.zing.nmh.chrome.json");
+        let custom_origin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/";
+        std::fs::write(
+            &chrome_manifest,
+            serde_json::to_string_pretty(&json!({
+                "name": NATIVE_HOST_NAME,
+                "description": "Zing",
+                "path": bin_dir.join("IDM-Native-Host.EXE").to_string_lossy(),
+                "type": "stdio",
+                "allowed_origins": [
+                    format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/"),
+                    custom_origin
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("write chrome manifest");
+
+        // Without sibling zing-nmh.exe -> must not rewrite.
+        assert!(!repair_legacy_nmh_manifest_file(&chrome_manifest).expect("no sibling"));
+
+        // Once sibling zing-nmh.exe exists (even with legacy exe still present) -> rewrites path!
+        std::fs::write(&new_exe, b"MZ").expect("write zing-nmh");
+        assert!(repair_legacy_nmh_manifest_file(&chrome_manifest).expect("repair chrome"));
+        let repaired_chrome: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&chrome_manifest).unwrap()).unwrap();
+        assert_eq!(repaired_chrome["path"], new_exe.to_string_lossy().as_ref());
+        assert_eq!(repaired_chrome["allowed_origins"][1], custom_origin);
+
+        // Firefox manifest with allowed_extensions preserved
+        let ff_manifest = manifest_dir.join("com.zing.nmh.firefox.json");
+        std::fs::write(
+            &ff_manifest,
+            serde_json::to_string_pretty(&json!({
+                "name": NATIVE_HOST_NAME,
+                "path": legacy_exe.to_string_lossy(),
+                "type": "stdio",
+                "allowed_extensions": [FIREFOX_EXTENSION_ID, "custom@example.org"]
+            }))
+            .unwrap(),
+        )
+        .expect("write ff manifest");
+        assert!(repair_legacy_nmh_manifest_file(&ff_manifest).expect("repair ff"));
+        let repaired_ff: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ff_manifest).unwrap()).unwrap();
+        assert_eq!(repaired_ff["path"], new_exe.to_string_lossy().as_ref());
+        assert_eq!(repaired_ff["allowed_extensions"][1], "custom@example.org");
+
+        // Invalid JSON -> safely ignored (returns Ok(false))
+        let bad_manifest = manifest_dir.join("bad.json");
+        std::fs::write(&bad_manifest, b"{not json").expect("write bad");
+        assert!(!repair_legacy_nmh_manifest_file(&bad_manifest).expect("invalid json"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

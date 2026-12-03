@@ -27,8 +27,8 @@ use crate::error::CoreError;
 use crate::net::probe::sanitize_windows_filename;
 use crate::storage::file::{to_windows_extended_path, write_bytes_to_path};
 
-/// Maximum HTML/CSS document size parsed for link discovery (8 MiB).
-const MAX_PARSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum HTML/CSS document size parsed for link discovery (2 MiB).
+const MAX_PARSE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum `robots.txt` document size buffered in memory (512 KiB per RFC 9309 §2.5).
 const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 /// Upper bound on per-host crawl delay (both user-configured and `robots.txt` `Crawl-delay`)
@@ -1655,6 +1655,8 @@ where
                     });
                 }
             }
+        } else {
+            drop(node.discovered_links);
         }
 
         on_progress(
@@ -2535,6 +2537,8 @@ async fn fetch_and_process_node(
         };
     }
 
+    let keep_discovered_for_offline =
+        project.rewrite_links_offline || project.template == GrabberTemplate::OfflineMirror;
     let asset = GrabberAsset {
         url: final_url.as_str().to_string(),
         local_rel_path: local_rel,
@@ -2544,7 +2548,7 @@ async fn fetch_and_process_node(
         status: "downloaded".to_string(),
         etag,
         last_modified,
-        discovered_links: if is_html || is_css {
+        discovered_links: if (is_html || is_css) && keep_discovered_for_offline {
             discovered_links
                 .iter()
                 .map(|l| GrabberDiscoveredLink {

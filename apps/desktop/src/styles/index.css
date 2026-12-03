@@ -1,5 +1,35 @@
 @import "tailwindcss";
 
+/* inter-latin-ext-wght-normal */
+@font-face {
+  font-family: 'Inter Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2) format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+
+/* inter-latin-wght-normal */
+@font-face {
+  font-family: 'Inter Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/inter/files/inter-latin-wght-normal.woff2) format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
+/* jetbrains-mono-latin-wght-normal */
+@font-face {
+  font-family: 'JetBrains Mono Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url(@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2) format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 /* ============================================================================
  * Zing Design System Tokens (`docs/DESIGN_SYSTEM.md`)
  * - Hardware-composited Windows 11 DWM Mica (transparent root, zero full-window CSS blur)
@@ -17,11 +47,16 @@
   --surface-sidebar: rgba(18, 18, 21, 0.52);
   --surface-toolbar: rgba(16, 16, 19, 0.62);
   --surface-main: rgba(12, 12, 14, 0.72);
-  --surface-elevated: rgba(24, 24, 28, 0.92);
-  --surface-card: rgba(28, 28, 33, 0.76);
-  --surface-input: rgba(9, 9, 11, 0.55);
+  --surface-elevated: #18181b;
+  --surface-card: #1f1f24;
+  --surface-input: #111114;
   --surface-row-hover: rgba(255, 255, 255, 0.04);
   --surface-row-selected: var(--accent-soft);
+  --modal-scrim: rgba(0, 0, 0, 0.48);
+  --elevated-glass-filter: none;
+  --elevated-border: rgba(255, 255, 255, 0.14);
+  --elevated-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --elevated-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
 
   --border-subtle: rgba(255, 255, 255, 0.07);
   --border-strong: rgba(255, 255, 255, 0.14);
@@ -55,11 +90,16 @@
   --surface-sidebar: rgba(244, 244, 246, 0.58);
   --surface-toolbar: rgba(250, 250, 251, 0.68);
   --surface-main: rgba(255, 255, 255, 0.76);
-  --surface-elevated: rgba(255, 255, 255, 0.94);
-  --surface-card: rgba(244, 244, 245, 0.84);
-  --surface-input: rgba(255, 255, 255, 0.82);
+  --surface-elevated: #ffffff;
+  --surface-card: #f4f4f5;
+  --surface-input: #ffffff;
   --surface-row-hover: rgba(9, 9, 11, 0.035);
   --surface-row-selected: var(--accent-soft);
+  --modal-scrim: rgba(15, 15, 20, 0.24);
+  --elevated-glass-filter: none;
+  --elevated-border: rgba(9, 9, 11, 0.15);
+  --elevated-highlight: none;
+  --elevated-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
 
   --border-subtle: rgba(9, 9, 11, 0.08);
   --border-strong: rgba(9, 9, 11, 0.16);
@@ -84,6 +124,36 @@
   --state-error: #dc2626;
 }
 
+/* Windows 11 Mica main window (menus & modals stay solid for crisp legibility) */
+[data-theme="dark"][data-backdrop="mica"] {
+  --surface-titlebar: rgba(15, 15, 18, 0.44);
+  --surface-sidebar: rgba(18, 18, 21, 0.52);
+  --surface-toolbar: rgba(16, 16, 19, 0.62);
+  --surface-main: rgba(12, 12, 14, 0.72);
+}
+
+[data-theme="light"][data-backdrop="mica"] {
+  --surface-titlebar: rgba(246, 246, 248, 0.52);
+  --surface-sidebar: rgba(244, 244, 246, 0.58);
+  --surface-toolbar: rgba(250, 250, 251, 0.68);
+  --surface-main: rgba(255, 255, 255, 0.76);
+}
+
+/* Windows 11 Acrylic main window (menus & modals stay solid for crisp legibility) */
+[data-theme="dark"][data-backdrop="acrylic"] {
+  --surface-titlebar: rgba(15, 15, 18, 0.36);
+  --surface-sidebar: rgba(18, 18, 21, 0.42);
+  --surface-toolbar: rgba(16, 16, 19, 0.50);
+  --surface-main: rgba(12, 12, 14, 0.58);
+}
+
+[data-theme="light"][data-backdrop="acrylic"] {
+  --surface-titlebar: rgba(246, 246, 248, 0.42);
+  --surface-sidebar: rgba(244, 244, 246, 0.46);
+  --surface-toolbar: rgba(250, 250, 251, 0.54);
+  --surface-main: rgba(255, 255, 255, 0.62);
+}
+
 /* Solid fallback mode (Windows 10 / Battery Saver / Transparency Effects Off) */
 [data-theme="dark"][data-backdrop="solid"] {
   --bg-canvas: #09090b;
@@ -91,7 +161,6 @@
   --surface-sidebar: #111114;
   --surface-toolbar: #121215;
   --surface-main: #09090b;
-  --surface-elevated: #18181b;
 }
 
 [data-theme="light"][data-backdrop="solid"] {
@@ -100,7 +169,6 @@
   --surface-sidebar: #f4f4f6;
   --surface-toolbar: #f9f9fb;
   --surface-main: #ffffff;
-  --surface-elevated: #ffffff;
 }
 
 /* Smooth theme cross-fade on structural surfaces (compositor-safe & low cost) */
@@ -137,13 +205,20 @@ select,
   letter-spacing: -0.02em;
 }
 
-/* Scoped CSS blur budget: strictly small transient floating overlays (<= 380x480) */
-.zing-popover {
-  background: var(--surface-elevated);
-  border: 1px solid var(--border-strong);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+/* Scoped CSS blur budget: transient floating overlays (menus, popovers, toasts, modals) */
+@layer components {
+  .zing-popover,
+  .zing-modal {
+    background: var(--surface-elevated);
+    border: 1px solid var(--elevated-border);
+    backdrop-filter: var(--elevated-glass-filter);
+    -webkit-backdrop-filter: var(--elevated-glass-filter);
+    box-shadow: var(--elevated-highlight), var(--elevated-shadow);
+  }
+
+  .zing-modal-overlay {
+    background: var(--modal-scrim);
+  }
 }
 
 /* Containment for virtualized table viewport & compact 48px rows */

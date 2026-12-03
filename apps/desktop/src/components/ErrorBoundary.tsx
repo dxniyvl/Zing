@@ -39,7 +39,7 @@ export class ErrorBoundary extends React.Component<
 
     if (this.props.compact) {
       return (
-        <div className="flex h-full w-full items-center justify-between rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-2.5 text-[11px] text-[var(--text-primary)]">
+        <div className="zing-popover flex h-full w-full items-center justify-between rounded-xl px-2.5 text-[11px] text-[var(--text-primary)]">
           <span className="truncate">UI Error</span>
           <button
             type="button"
@@ -71,7 +71,7 @@ export class ErrorBoundary extends React.Component<
             ✕
           </button>
         </div>
-        <div className="max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-6 shadow-xl">
+        <div className="zing-modal max-w-md rounded-2xl p-6">
           <h2 className="text-base font-semibold">Zing encountered an interface error</h2>
           <p className="mt-2 break-words font-mono text-xs text-[var(--text-secondary)]">
             {this.state.message}

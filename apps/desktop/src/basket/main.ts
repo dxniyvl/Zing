@@ -281,7 +281,10 @@ function mountDropBasket(): void {
 
   const syncSettings = async () => {
     try {
-      const s = await invoke<AppSettings>("rpc_call", { method: "settings.get", params: {} });
+      const [s, appearance] = await Promise.all([
+        invoke<AppSettings>("rpc_call", { method: "settings.get", params: {} }),
+        invoke<AppearanceState>("get_appearance_state", { isBasket: true }).catch(() => null),
+      ]);
       applyLocaleStrings(normalizeBasketLocale(s.locale));
       const osReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const isReduced =
@@ -293,12 +296,17 @@ function mountDropBasket(): void {
       document.documentElement.setAttribute("data-reduced-motion", String(isReduced));
 
       const effTheme =
-        s.theme === "dark" || s.theme === "light"
-          ? s.theme
-          : window.matchMedia("(prefers-color-scheme: dark)").matches
-            ? "dark"
-            : "light";
+        appearance?.effective_theme === "dark" || appearance?.effective_theme === "light"
+          ? appearance.effective_theme
+          : s.theme === "dark" || s.theme === "light"
+            ? s.theme
+            : window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
       document.documentElement.setAttribute("data-theme", effTheme);
+      if (appearance?.effective_backdrop) {
+        document.documentElement.setAttribute("data-backdrop", appearance.effective_backdrop);
+      }
       applyAccentToDocument(s.accent_hex || DEFAULT_ACCENT_HEX, effTheme);
     } catch {}
   };

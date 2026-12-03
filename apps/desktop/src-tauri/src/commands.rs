@@ -98,8 +98,12 @@ pub async fn subscribe_events(
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if is_main && main_suspended.load(Ordering::Acquire) {
-                                main_dirty.store(true, Ordering::Release);
+                            if is_main {
+                                if main_suspended.load(Ordering::Acquire) {
+                                    main_dirty.store(true, Ordering::Release);
+                                } else {
+                                    let _ = window.emit("zing://resync", ());
+                                }
                             }
                             continue;
                         }
@@ -168,6 +172,33 @@ pub fn apply_appearance(
     }
 
     Ok(resolved)
+}
+
+/// Returns the resolved appearance state (`effective_theme`, `effective_backdrop`, `windows_build`)
+/// for either the `main` window or the floating `basket` window without re-applying DWM attributes.
+#[tauri::command]
+pub fn get_appearance_state(
+    state: State<'_, Arc<AppState>>,
+    is_basket: Option<bool>,
+) -> AppearanceState {
+    let (theme, backdrop_mode) = state
+        .last_appearance
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
+    let env = dwm::OsVisualEnv::query();
+    AppearanceState {
+        effective_theme: dwm::resolve_effective_theme(&theme, env.system_dark).to_string(),
+        effective_backdrop: dwm::resolve_effective_backdrop_with_power(
+            &backdrop_mode,
+            env.windows_build,
+            env.transparency_enabled,
+            env.battery_saver,
+            is_basket.unwrap_or(false),
+        )
+        .to_string(),
+        windows_build: env.windows_build,
+    }
 }
 
 /// Shows (lazily creating) or hides (destroying to reclaim WebView2 RAM) the Floating Drop Basket.

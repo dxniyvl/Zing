@@ -5,6 +5,7 @@ import type { AddDownloadParams, BatchPreviewItem, DownloadSummary, QueueConfig 
 import { api, isTauriRuntime } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
+import { ZingSelect } from "./ZingSelect";
 
 interface BatchModalProps {
   queues: QueueConfig[];
@@ -116,7 +117,7 @@ export const BatchModal: React.FC<BatchModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div className="zing-modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
       <motion.div
         role="dialog"
         aria-modal="true"
@@ -125,7 +126,7 @@ export const BatchModal: React.FC<BatchModalProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
         transition={silk}
-        className="flex max-h-[82vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+        className="zing-modal flex max-h-[82vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl"
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <h2 className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
@@ -188,7 +189,7 @@ export const BatchModal: React.FC<BatchModalProps> = ({
               <span className="text-[11px] text-[var(--text-muted)]">
                 {t("batch.previewCount", { count: preview.length })}
               </span>
-              <select
+              <ZingSelect
                 value={queueId}
                 onChange={(e) => setQueueId(e.target.value)}
                 className="rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
@@ -198,7 +199,7 @@ export const BatchModal: React.FC<BatchModalProps> = ({
                     {q.name}
                   </option>
                 ))}
-              </select>
+              </ZingSelect>
             </div>
           </div>
 

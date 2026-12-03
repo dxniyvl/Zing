@@ -1,6 +1,13 @@
 pub mod args;
 
+#[cfg(not(feature = "in-process-engine"))]
+use std::ffi::OsString;
+#[cfg(any(test, not(feature = "in-process-engine")))]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(test, not(feature = "in-process-engine")))]
+use std::process::{Command, Stdio};
+#[cfg(feature = "in-process-engine")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +15,12 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "in-process-engine")]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+#[cfg(feature = "in-process-engine")]
 use zing_core::ipc_server::serve_named_pipe;
-use zing_core::net::proxy::parse_proxy_url;
-use zing_core::torrent::preview::MAX_TORRENT_BYTES;
-use zing_core::torrent::{is_magnet_uri, is_torrent_file_url};
+#[cfg(feature = "in-process-engine")]
 use zing_core::{DownloadEngine, EngineConfig};
 use zing_ipc::{
     AddDownloadParams, ClientKind, DownloadState, DownloadSummary, IpcError, PipeClient,
@@ -22,9 +29,13 @@ use zing_ipc::{
 };
 
 use crate::args::{
-    CliArgs, CliSubcommand, parse_category, parse_ftp_mode, parse_rate_limit,
+    CliArgs, CliSubcommand, parse_category, parse_ftp_mode, parse_proxy_url, parse_rate_limit,
 };
 
+const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(feature = "in-process-engine"))]
+const COLD_START_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "in-process-engine")]
 const DAEMON_CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome returned by `execute_cli` for programmatic verification and CLI stdout reporting.
@@ -49,12 +60,269 @@ pub enum CliOutcome {
 
 enum ExecutionRoute {
     Ipc(PipeClient),
+    #[cfg(feature = "in-process-engine")]
     Headless(SingleInstanceGuard),
+    #[cfg(not(feature = "in-process-engine"))]
+    NoOp,
 }
 
-/// Entrypoint invoked by both `zing` and `idmctl` binaries.
+fn is_magnet_uri(raw: &str) -> bool {
+    raw.trim_start()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+}
+
+fn is_torrent_file_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    parsed.path().to_ascii_lowercase().ends_with(".torrent")
+}
+
+/// Discovers `zing-desktop.exe` from the directory containing `zing.exe` (either in the same
+/// directory for dev builds in `target\debug`, or one level up from `<install_dir>\bin\zing.exe`
+/// in NSIS, WiX, and Portable ZIP layouts).
+pub fn discover_desktop_binary_from_exe_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let same_dir = exe_dir.join("zing-desktop.exe");
+    if same_dir.is_file() {
+        return Some(same_dir);
+    }
+    if let Some(parent) = exe_dir.parent() {
+        let parent_candidate = parent.join("zing-desktop.exe");
+        if parent_candidate.is_file() {
+            return Some(parent_candidate);
+        }
+    }
+    None
+}
+
+/// Discovers `zing-desktop.exe` adjacent to `zing.exe` or in its parent directory.
+pub fn discover_desktop_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    discover_desktop_binary_from_exe_dir(dir)
+}
+
+#[cfg(all(windows, not(feature = "in-process-engine")))]
+fn spawn_desktop_background(desktop_exe: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    Command::new(desktop_exe)
+        .arg("--background")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(feature = "in-process-engine")))]
+fn spawn_desktop_background(desktop_exe: &Path) -> std::io::Result<()> {
+    Command::new(desktop_exe)
+        .arg("--background")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(all(windows, any(test, not(feature = "in-process-engine"))))]
+struct KillOnCloseJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(all(windows, any(test, not(feature = "in-process-engine"))))]
+impl KillOnCloseJob {
+    fn create_and_assign(child: &std::process::Child) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Valid pointers and sizes for Win32 Job Object setup; handle is owned and closed on Drop.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(anyhow::anyhow!(
+                    "CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let guard = Self(job);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_set = SetInformationJobObject(
+                guard.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok_set == 0 {
+                return Err(anyhow::anyhow!(
+                    "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let proc_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            if AssignProcessToJobObject(guard.0, proc_handle) == 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(anyhow::anyhow!("AssignProcessToJobObject failed: {err}"));
+            }
+            Ok(guard)
+        }
+    }
+}
+
+#[cfg(all(windows, any(test, not(feature = "in-process-engine"))))]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned Win32 Job Object handle created by `CreateJobObjectW`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "in-process-engine"))]
+fn build_daemon_forward_args(args: &CliArgs) -> Vec<OsString> {
+    let mut out = vec![OsString::from("--daemon")];
+    if let Some(ref pipe) = args.pipe_name {
+        out.push(OsString::from("--pipe"));
+        out.push(OsString::from(pipe));
+    }
+    if let Some(ref db) = args.db_path {
+        out.push(OsString::from("--db"));
+        out.push(db.as_os_str().to_os_string());
+    }
+    if let Some(ref path) = args.local_path {
+        out.push(OsString::from("--path"));
+        out.push(path.as_os_str().to_os_string());
+    }
+    if let Some(ref limit) = args.limit {
+        out.push(OsString::from("--limit"));
+        out.push(OsString::from(limit));
+    }
+    if let Some(ref proxy) = args.proxy {
+        out.push(OsString::from("--proxy"));
+        out.push(OsString::from(proxy));
+    }
+    out
+}
+
+#[cfg(any(test, not(feature = "in-process-engine")))]
+fn pump_pipes_concurrently<R1, R2, W1, W2>(
+    stdout_pipe: Option<R1>,
+    stderr_pipe: Option<R2>,
+    mut out_sink: W1,
+    mut err_sink: W2,
+) -> (usize, usize)
+where
+    R1: Read + Send + 'static,
+    R2: Read + Send + 'static,
+    W1: Write + Send + 'static,
+    W2: Write + Send + 'static,
+{
+    let stdout_thread = std::thread::spawn(move || {
+        let mut total = 0usize;
+        if let Some(mut reader) = stdout_pipe {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        let _ = out_sink.write_all(&buf[..n]);
+                        let _ = out_sink.flush();
+                    }
+                }
+            }
+        }
+        total
+    });
+
+    let stderr_thread = std::thread::spawn(move || {
+        let mut total = 0usize;
+        if let Some(mut reader) = stderr_pipe {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        let _ = err_sink.write_all(&buf[..n]);
+                        let _ = err_sink.flush();
+                    }
+                }
+            }
+        }
+        total
+    });
+
+    let out_bytes = stdout_thread.join().unwrap_or(0);
+    let err_bytes = stderr_thread.join().unwrap_or(0);
+    (out_bytes, err_bytes)
+}
+
+/// Spawns `zing-desktop.exe --daemon ...`, attaches a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// Job Object, and pumps `stdout` and `stderr` concurrently on two separate threads until both
+/// reach EOF BEFORE calling `child.wait()` (avoiding Windows 4 KiB pipe buffer deadlocks).
+#[cfg(not(feature = "in-process-engine"))]
+fn spawn_and_relay_daemon_blocking(desktop_exe: &Path, forward_args: &[OsString]) -> Result<()> {
+    let mut cmd = Command::new(desktop_exe);
+    cmd.args(forward_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn daemon '{}'", desktop_exe.display()))?;
+
+    #[cfg(windows)]
+    let _job_guard = match KillOnCloseJob::create_and_assign(&child) {
+        Ok(g) => Some(g),
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let _ = pump_pipes_concurrently(stdout_pipe, stderr_pipe, std::io::stdout(), std::io::stderr());
+
+    let status = child
+        .wait()
+        .context("failed waiting for spawned Zing daemon process")?;
+    if !status.success() {
+        bail!("Zing daemon exited with status {status}");
+    }
+    Ok(())
+}
+
+/// Entrypoint invoked by `zing.exe` (and forwarded by `idmctl.exe`).
 pub async fn run_from_env() -> Result<()> {
-    let normalized = args::normalize_idm_args(std::env::args());
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let normalized = args::normalize_idm_args(raw_args);
     let args = match <args::CliArgs as clap::Parser>::try_parse_from(normalized) {
         Ok(parsed) => parsed,
         Err(err)
@@ -171,9 +439,8 @@ pub fn resolve_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&Path>) -> Strin
     default_pipe_name()
 }
 
-/// Core CLI command dispatcher: enforces single-instance ownership via `SingleInstanceGuard`
-/// before ever opening SQLite headlessly, and retries Named Pipe IPC on both `ERROR_PIPE_BUSY`
-/// and `ERROR_FILE_NOT_FOUND` whenever another Zing instance already holds the mutex.
+/// Core CLI command dispatcher: connects over Named Pipe IPC, auto-spawning `zing-desktop.exe --background`
+/// when no daemon is running (or delegating `daemon` / `--daemon` to `zing-desktop.exe --daemon`).
 pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
     if args.add_only && args.wait && !args.start_main_queue {
         bail!(
@@ -181,46 +448,62 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         );
     }
     let pipe_name = resolve_pipe_name(args.pipe_name.as_deref(), args.db_path.as_deref());
-    let db_path = args.db_path.clone().unwrap_or_else(default_db_path);
-    let default_save_dir = args
-        .local_path
-        .clone()
-        .unwrap_or_else(zing_core::storage::file::default_downloads_dir);
     let mutex_name = mutex_name_for(&args, &pipe_name);
     let transfer_timeout = args.timeout_secs.map(Duration::from_secs);
 
-    // Handle daemon subcommand directly (never forwards to itself).
-    if matches!(args.command, Some(CliSubcommand::Daemon)) {
-        let guard = SingleInstanceGuard::acquire(&mutex_name)
-            .context("failed to acquire single-instance mutex")?;
+    // Handle daemon mode (`zing daemon` or `zing --daemon`).
+    if args.daemon || matches!(args.command, Some(CliSubcommand::Daemon)) {
+        #[cfg(feature = "in-process-engine")]
+        {
+            let db_path = args.db_path.clone().unwrap_or_else(default_db_path);
+            let default_save_dir = args
+                .local_path
+                .clone()
+                .unwrap_or_else(zing_core::storage::file::default_downloads_dir);
+            let guard = SingleInstanceGuard::acquire(&mutex_name)
+                .context("failed to acquire single-instance mutex")?;
 
-        let mut cfg = EngineConfig::new(db_path.clone(), default_save_dir);
-        if let Some(parent) = db_path.parent() {
-            cfg.managed_tools_dir = Some(parent.join("bin"));
-        }
-        if let Some(lim) = &args.limit {
-            cfg.global_speed_limit_bps = parse_rate_limit(lim)?;
-        }
-        if let Some(proxy_raw) = &args.proxy {
-            cfg.default_proxy = Some(parse_proxy_url(proxy_raw)?);
-        }
+            let mut cfg = EngineConfig::new(db_path.clone(), default_save_dir);
+            if let Some(parent) = db_path.parent() {
+                cfg.managed_tools_dir = Some(parent.join("bin"));
+            }
+            if let Some(lim) = &args.limit {
+                cfg.global_speed_limit_bps = parse_rate_limit(lim)?;
+            }
+            if let Some(proxy_raw) = &args.proxy {
+                cfg.default_proxy = Some(parse_proxy_url(proxy_raw)?);
+            }
 
-        let shutdown = CancellationToken::new();
-        cfg.power_executor =
-            zing_core::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
-        let engine = Arc::new(DownloadEngine::new_with_guard(cfg, guard)?);
-        let shutdown_sig = shutdown.clone();
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            shutdown_sig.cancel();
-        });
+            let shutdown = CancellationToken::new();
+            cfg.power_executor =
+                zing_core::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
+            let engine = Arc::new(DownloadEngine::new_with_guard(cfg, guard)?);
+            let shutdown_sig = shutdown.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                shutdown_sig.cancel();
+            });
 
-        serve_named_pipe(pipe_name, engine.clone(), shutdown).await?;
-        engine.shutdown_graceful().await;
-        return Ok(CliOutcome::DaemonExited);
+            serve_named_pipe(pipe_name, engine.clone(), shutdown).await?;
+            engine.shutdown_graceful().await;
+            return Ok(CliOutcome::DaemonExited);
+        }
+        #[cfg(not(feature = "in-process-engine"))]
+        {
+            let desktop_exe = discover_desktop_binary().ok_or_else(|| {
+                anyhow::anyhow!("failed to locate sibling zing-desktop.exe for --daemon mode")
+            })?;
+            let forward_args = build_daemon_forward_args(&args);
+            tokio::task::spawn_blocking(move || {
+                spawn_and_relay_daemon_blocking(&desktop_exe, &forward_args)
+            })
+            .await
+            .context("daemon launcher task panicked")??;
+            return Ok(CliOutcome::DaemonExited);
+        }
     }
 
-    // Validate arguments early before acquiring mutex or opening IPC/SQLite when possible.
+    // Validate arguments early before touching IPC/mutex when possible.
     if args.command.is_none()
         && args.target_url().is_none()
         && !args.start_main_queue
@@ -230,15 +513,26 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         bail!("No download URL (/d), queue action (/s), or subcommand specified. Run with --help.");
     }
 
-    // Acquire either an active IPC connection to the running daemon OR the exclusive OS mutex
-    // for headless SQLite access. Never open SQLite while another instance holds the mutex!
+    let is_standalone_quit = args.command.is_none()
+        && args.target_url().is_none()
+        && !args.start_main_queue
+        && args.limit.is_none()
+        && args.quit_after_done;
+
     let route = resolve_execution_route(
         &mutex_name,
         &pipe_name,
-        DAEMON_CONNECT_RETRY_TIMEOUT,
-        false,
+        !is_standalone_quit,
     )
     .await?;
+
+    #[cfg(feature = "in-process-engine")]
+    let db_path = args.db_path.clone().unwrap_or_else(default_db_path);
+    #[cfg(feature = "in-process-engine")]
+    let default_save_dir = args
+        .local_path
+        .clone()
+        .unwrap_or_else(zing_core::storage::file::default_downloads_dir);
 
     // Handle explicit subcommands first.
     if let Some(sub) = &args.command {
@@ -253,6 +547,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                     )?;
                     Ok(CliOutcome::Listed(items))
                 }
+                #[cfg(feature = "in-process-engine")]
                 ExecutionRoute::Headless(guard) => {
                     let engine = DownloadEngine::new_with_guard(
                         EngineConfig::new(db_path, default_save_dir),
@@ -262,6 +557,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                     engine.shutdown_graceful().await;
                     Ok(CliOutcome::Listed(items))
                 }
+                #[cfg(not(feature = "in-process-engine"))]
+                ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
             },
             CliSubcommand::Pause { id } => {
                 let uuid = Uuid::parse_str(id)?;
@@ -276,6 +573,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(feature = "in-process-engine")]
                     ExecutionRoute::Headless(guard) => {
                         let engine = DownloadEngine::new_with_guard(
                             EngineConfig::new(db_path, default_save_dir),
@@ -289,6 +587,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(not(feature = "in-process-engine"))]
+                    ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
                 }
             }
             CliSubcommand::Resume { id } => {
@@ -325,6 +625,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(feature = "in-process-engine")]
                     ExecutionRoute::Headless(guard) => {
                         let engine = DownloadEngine::new_with_guard(
                             EngineConfig::new(db_path, default_save_dir),
@@ -349,6 +650,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(not(feature = "in-process-engine"))]
+                    ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
                 }
             }
             CliSubcommand::Remove { id, delete_file } => {
@@ -368,6 +671,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(feature = "in-process-engine")]
                     ExecutionRoute::Headless(guard) => {
                         let engine = DownloadEngine::new_with_guard(
                             EngineConfig::new(db_path, default_save_dir),
@@ -381,6 +685,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                             started_ids: Vec::new(),
                         })
                     }
+                    #[cfg(not(feature = "in-process-engine"))]
+                    ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
                 }
             }
             CliSubcommand::ZipPreview { url } => match route {
@@ -391,6 +697,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                     let preview: ZipArchivePreview = serde_json::from_value(res)?;
                     Ok(CliOutcome::ZipPreviewed(preview))
                 }
+                #[cfg(feature = "in-process-engine")]
                 ExecutionRoute::Headless(guard) => {
                     let mut cfg = EngineConfig::new(db_path, default_save_dir);
                     if let Some(proxy_raw) = &args.proxy {
@@ -403,11 +710,14 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                     engine.shutdown_graceful().await;
                     Ok(CliOutcome::ZipPreviewed(preview))
                 }
+                #[cfg(not(feature = "in-process-engine"))]
+                ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
             },
             CliSubcommand::TorrentPreview { input } => {
-                let (preview_url, torrent_b64) = read_torrent_preview_input(input).await?;
+                let (preview_url, torrent_b64) = read_torrent_preview_input(input)?;
                 match route {
                     ExecutionRoute::Ipc(ipc_client) => {
+                        let proxy = args.proxy.as_deref().map(parse_proxy_url).transpose()?;
                         let res = ipc_client
                             .call(
                                 ClientKind::Cli,
@@ -415,12 +725,14 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                                 json!({
                                     "input": preview_url,
                                     "torrent_base64": torrent_b64,
+                                    "proxy": proxy,
                                 }),
                             )
                             .await?;
                         let preview: TorrentPreview = serde_json::from_value(res)?;
                         Ok(CliOutcome::TorrentPreviewed(preview))
                     }
+                    #[cfg(feature = "in-process-engine")]
                     ExecutionRoute::Headless(guard) => {
                         let mut cfg = EngineConfig::new(db_path, default_save_dir);
                         if let Some(proxy_raw) = &args.proxy {
@@ -439,6 +751,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         engine.shutdown_graceful().await;
                         Ok(CliOutcome::TorrentPreviewed(preview))
                     }
+                    #[cfg(not(feature = "in-process-engine"))]
+                    ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
                 }
             }
             CliSubcommand::Daemon => unreachable!(),
@@ -475,6 +789,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         started_ids: Vec::new(),
                     })
                 }
+                #[cfg(feature = "in-process-engine")]
                 ExecutionRoute::Headless(guard) => {
                     let cfg = EngineConfig::new(db_path.clone(), default_save_dir);
                     let engine = DownloadEngine::new_with_guard(cfg, guard)?;
@@ -488,6 +803,8 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         started_ids: Vec::new(),
                     })
                 }
+                #[cfg(not(feature = "in-process-engine"))]
+                ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
             };
         }
         if args.quit_after_done {
@@ -502,14 +819,17 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                         started_ids: Vec::new(),
                     })
                 }
+                #[cfg(feature = "in-process-engine")]
                 ExecutionRoute::Headless(_guard) => Ok(CliOutcome::NoOp),
+                #[cfg(not(feature = "in-process-engine"))]
+                ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
             };
         }
         bail!("No download URL (/d), queue action (/s), or subcommand specified. Run with --help.");
     }
 
     let add_params = if let Some(raw_target) = target_url {
-        let (effective_url, torrent_base64) = resolve_torrent_add_input(&raw_target).await?;
+        let (effective_url, torrent_base64) = resolve_torrent_add_input(&raw_target)?;
         let mut p = AddDownloadParams::new(effective_url.clone());
         p.save_dir_override = args
             .local_path
@@ -558,7 +878,6 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
     };
 
     match route {
-        // Route 1: Running instance found -> forward over Named Pipe IPC!
         ExecutionRoute::Ipc(ipc_client) => {
             let mut download_id = None;
             let mut started_ids = Vec::new();
@@ -639,7 +958,7 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
             })
         }
 
-        // Route 2: Exclusive mutex acquired & no daemon running -> execute headlessly on SQLite.
+        #[cfg(feature = "in-process-engine")]
         ExecutionRoute::Headless(guard) => {
             let mut cfg = EngineConfig::new(db_path.clone(), default_save_dir);
             if let Some(parent) = db_path.parent() {
@@ -719,26 +1038,24 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                 started_ids,
             })
         }
+
+        #[cfg(not(feature = "in-process-engine"))]
+        ExecutionRoute::NoOp => Ok(CliOutcome::NoOp),
     }
 }
 
-/// Acquires either a live Named Pipe connection or the single-instance mutex for headless mode.
-/// When `SingleInstanceGuard::acquire` returns `AlreadyRunning`, retries connecting to the
-/// Named Pipe (handling both `ERROR_PIPE_BUSY` and `ERROR_FILE_NOT_FOUND`) and never opens
-/// SQLite directly while another instance holds the mutex.
+#[cfg(feature = "in-process-engine")]
 async fn resolve_execution_route(
     mutex_name: &str,
     pipe_name: &str,
-    retry_timeout: Duration,
-    skip_pipe_probe: bool,
+    _auto_spawn_if_missing: bool,
 ) -> Result<ExecutionRoute> {
     let ipc_client = PipeClient::new(pipe_name);
+    let retry_timeout = DAEMON_CONNECT_RETRY_TIMEOUT;
 
     match SingleInstanceGuard::acquire(mutex_name) {
         Ok(guard) => {
-            // Handle servers launched without the mutex (e.g. embedded test fixtures), unless
-            // `--db` was explicitly passed without `--pipe` (isolated headless DB mode).
-            if !skip_pipe_probe && ipc_client.is_running().await {
+            if ipc_client.is_running().await {
                 drop(guard);
                 return Ok(ExecutionRoute::Ipc(ipc_client));
             }
@@ -754,8 +1071,6 @@ async fn resolve_execution_route(
                     return Ok(ExecutionRoute::Ipc(ipc_client));
                 }
 
-                // If the previous holder was a transient headless CLI that finished without
-                // ever opening a pipe, we can safely take ownership of the mutex now.
                 match SingleInstanceGuard::acquire(mutex_name) {
                     Ok(guard) => {
                         if ipc_client.is_running().await {
@@ -779,6 +1094,76 @@ async fn resolve_execution_route(
             }
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(feature = "in-process-engine"))]
+async fn resolve_execution_route(
+    mutex_name: &str,
+    pipe_name: &str,
+    auto_spawn_if_missing: bool,
+) -> Result<ExecutionRoute> {
+    let ipc_client = PipeClient::new(pipe_name);
+    let mut spawned = false;
+    let mut deadline = tokio::time::Instant::now() + COLD_START_TIMEOUT;
+    let mut backoff_ms = 20u64;
+
+    loop {
+        if ipc_client.is_running().await {
+            return Ok(ExecutionRoute::Ipc(ipc_client));
+        }
+
+        match SingleInstanceGuard::acquire(mutex_name) {
+            Ok(guard) => {
+                if ipc_client.is_running().await {
+                    drop(guard);
+                    return Ok(ExecutionRoute::Ipc(ipc_client));
+                }
+                if !auto_spawn_if_missing {
+                    drop(guard);
+                    return Ok(ExecutionRoute::NoOp);
+                }
+                // Drop mutex guard BEFORE spawning `zing-desktop.exe --background` so the desktop
+                // instance can acquire ownership immediately on startup.
+                drop(guard);
+                if !spawned {
+                    let desktop_exe = discover_desktop_binary().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Zing Named Pipe '{pipe_name}' is not reachable and zing-desktop.exe was not found"
+                        )
+                    })?;
+                    spawn_desktop_background(&desktop_exe).with_context(|| {
+                        format!("failed to auto-start '{}'", desktop_exe.display())
+                    })?;
+                    spawned = true;
+                    deadline = tokio::time::Instant::now() + COLD_START_TIMEOUT;
+                }
+            }
+            Err(IpcError::AlreadyRunning) => {
+                // Another Zing instance already owns the mutex (likely cold-starting); wait for pipe.
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "timed out after {:?} waiting for Zing Named Pipe '{pipe_name}'",
+                COLD_START_TIMEOUT
+            );
+        }
+        let slice = remaining.min(Duration::from_millis(200));
+        if ipc_client.wait_until_ready(slice).await.is_ok() {
+            return Ok(ExecutionRoute::Ipc(ipc_client));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timed out after {:?} waiting for Zing Named Pipe '{pipe_name}'",
+                COLD_START_TIMEOUT
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms + 15).min(50);
     }
 }
 
@@ -841,9 +1226,8 @@ async fn poll_remote_queue_until_idle(
     }
 }
 
-async fn read_local_torrent_b64(path: &Path) -> Result<(String, String)> {
-    let meta = tokio::fs::metadata(path)
-        .await
+fn read_local_torrent_b64(path: &Path) -> Result<(String, String)> {
+    let meta = std::fs::metadata(path)
         .with_context(|| format!("failed to access torrent file '{}'", path.display()))?;
     if !meta.is_file() {
         bail!("torrent path is not a file: '{}'", path.display());
@@ -858,8 +1242,7 @@ async fn read_local_torrent_b64(path: &Path) -> Result<(String, String)> {
             path.display()
         );
     }
-    let bytes = tokio::fs::read(path)
-        .await
+    let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read torrent file '{}'", path.display()))?;
     let name = path
         .file_name()
@@ -883,27 +1266,27 @@ fn looks_like_remote_or_magnet(raw: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("torrent://"))
 }
 
-async fn resolve_torrent_add_input(raw: &str) -> Result<(String, Option<String>)> {
+fn resolve_torrent_add_input(raw: &str) -> Result<(String, Option<String>)> {
     let trimmed = raw.trim();
     if looks_like_remote_or_magnet(trimmed) {
         return Ok((trimmed.to_string(), None));
     }
     let path = Path::new(trimmed);
     if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
-        let (name, b64) = read_local_torrent_b64(path).await?;
+        let (name, b64) = read_local_torrent_b64(path)?;
         return Ok((format!("torrent://local/{name}"), Some(b64)));
     }
     Ok((trimmed.to_string(), None))
 }
 
-async fn read_torrent_preview_input(raw: &str) -> Result<(Option<String>, Option<String>)> {
+fn read_torrent_preview_input(raw: &str) -> Result<(Option<String>, Option<String>)> {
     let trimmed = raw.trim();
     if looks_like_remote_or_magnet(trimmed) {
         return Ok((Some(trimmed.to_string()), None));
     }
     let path = Path::new(trimmed);
     if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
-        let (_name, b64) = read_local_torrent_b64(path).await?;
+        let (_name, b64) = read_local_torrent_b64(path)?;
         return Ok((None, Some(b64)));
     }
     Ok((Some(trimmed.to_string()), None))
@@ -949,6 +1332,7 @@ pub fn resolve_data_dir_from(custom_env: Option<&str>, exe_path: Option<&Path>) 
     base.join("Zing")
 }
 
+#[cfg(feature = "in-process-engine")]
 fn default_db_path() -> PathBuf {
     let custom_env = std::env::var("ZING_DATA_DIR").ok();
     let exe_path = std::env::current_exe().ok();
@@ -997,5 +1381,65 @@ mod tests {
             resolve_data_dir_from(Some(&custom.to_string_lossy()), Some(&bin_exe)),
             custom
         );
+    }
+
+    #[test]
+    fn discovers_desktop_binary_in_flat_dev_and_packaged_bin_layouts() {
+        let tmp = TempDir::new().expect("tmp");
+        let flat_dir = tmp.path().join("flat");
+        let pkg_root = tmp.path().join("packaged");
+        let pkg_bin = pkg_root.join("bin");
+        std::fs::create_dir_all(&flat_dir).expect("mkdir flat");
+        std::fs::create_dir_all(&pkg_bin).expect("mkdir pkg/bin");
+
+        let flat_desktop = flat_dir.join("zing-desktop.exe");
+        let pkg_desktop = pkg_root.join("zing-desktop.exe");
+        std::fs::write(&flat_desktop, b"MZ").expect("write flat desktop");
+        std::fs::write(&pkg_desktop, b"MZ").expect("write pkg desktop");
+
+        assert_eq!(
+            discover_desktop_binary_from_exe_dir(&flat_dir),
+            Some(flat_desktop)
+        );
+        assert_eq!(
+            discover_desktop_binary_from_exe_dir(&pkg_bin),
+            Some(pkg_desktop)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_stdout_stderr_pipe_pump_handles_over_32kb_without_deadlock() {
+        // Create two real 4 KiB Windows OS pipes and write 64 KiB to stderr BEFORE writing 64 KiB
+        // to stdout on a single writer thread — sequential stdout-then-stderr reading would deadlock,
+        // whereas `pump_pipes_concurrently` drains both cleanly.
+        let (out_r, mut out_w) = std::io::pipe().expect("stdout pipe");
+        let (err_r, mut err_w) = std::io::pipe().expect("stderr pipe");
+
+        let writer = std::thread::spawn(move || {
+            let err_payload = vec![b'E'; 64 * 1024];
+            let out_payload = vec![b'O'; 64 * 1024];
+            err_w.write_all(&err_payload).expect("write 64KiB stderr");
+            out_w.write_all(&out_payload).expect("write 64KiB stdout");
+            drop(err_w);
+            drop(out_w);
+        });
+
+        let (out_bytes, err_bytes) =
+            pump_pipes_concurrently(Some(out_r), Some(err_r), std::io::sink(), std::io::sink());
+        writer.join().expect("join writer");
+        assert_eq!(out_bytes, 64 * 1024);
+        assert_eq!(err_bytes, 64 * 1024);
+
+        // Also verify KillOnCloseJob assigns cleanly to a spawned child process.
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let _job = KillOnCloseJob::create_and_assign(&child).expect("assign job");
+        assert!(child.wait().expect("wait child").success());
     }
 }

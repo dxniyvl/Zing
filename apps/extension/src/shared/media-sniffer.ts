@@ -11,10 +11,166 @@ const CONTENT_RANGE_TOTAL_RE = /^bytes\s+\d+-\d+\/(\d+)$/i;
 
 const DIRECT_FILE_EXT_RE =
   /\.(?:m3u8|mpd|mp4|mkv|webm|mp3|m4a|zip|7z|rar|exe|msi|pdf|iso|tar|gz|png|jpe?g|gif|webp|css|js|json|xml|svg|woff2?)$/i;
+const URL_TOKEN_RE = /^(?:https?:\/\/|www\.)\S+$/i;
+const GENERIC_MEDIA_TITLE_RE =
+  /^(?:instagram(?:\s*[•|\-–—:]\s*.*)?|.*?\s+•\s+instagram(?:\s+photos\s+and\s+videos)?|(?:video|reel|post|story|photo)\s+by\s+.+|video|stream)$/i;
+
+export function isInstagramHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am";
+}
+
+export function isInstagramCdnHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "cdninstagram.com" ||
+    host.endsWith(".cdninstagram.com") ||
+    host === "fbcdn.net" ||
+    host.endsWith(".fbcdn.net")
+  );
+}
+
+interface InstagramMediaTarget {
+  kind: "reel" | "p" | "tv" | "stories";
+  id: string;
+  user?: string;
+}
+
+export function parseInstagramMediaTarget(u: URL): InstagramMediaTarget | null {
+  if (!isInstagramHost(u.hostname)) return null;
+  const segs = u.pathname.split("/").filter(Boolean);
+  if (segs.length < 2) return null;
+
+  const first = segs[0].toLowerCase();
+  if (first === "reel" && segs[1]) {
+    return { kind: "reel", id: segs[1] };
+  }
+  if (first === "reels" && segs[1] && segs[1].toLowerCase() !== "audio") {
+    return { kind: "reel", id: segs[1] };
+  }
+  if ((first === "p" || first === "tv") && segs[1]) {
+    return { kind: first, id: segs[1] };
+  }
+  if (first === "stories" && segs.length >= 3 && segs[1] && segs[2]) {
+    return { kind: "stories", user: segs[1], id: segs[2] };
+  }
+  if (segs.length >= 3 && segs[2]) {
+    const second = segs[1].toLowerCase();
+    if (second === "reel" || (second === "reels" && segs[2].toLowerCase() !== "audio")) {
+      return { kind: "reel", id: segs[2] };
+    }
+    if (second === "p" || second === "tv") {
+      return { kind: second, id: segs[2] };
+    }
+  }
+  return null;
+}
+
+export function extractInstagramShortcode(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    return parseInstagramMediaTarget(new URL(rawUrl.trim()))?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isGenericMediaTitle(title?: string | null): boolean {
+  const trimmed = (title ?? "").trim();
+  if (!trimmed) return true;
+  return GENERIC_MEDIA_TITLE_RE.test(trimmed);
+}
+
+/**
+ * Formats a social video caption into a short, readable, Windows-safe title using
+ * the first `maxWords` words (capped at `maxChars` code points on a word boundary).
+ */
+export function formatCaptionTitle(
+  rawCaption?: string | null,
+  maxWords = 7,
+  maxChars = 60
+): string | null {
+  if (!rawCaption) return null;
+  let tokens = rawCaption
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && !URL_TOKEN_RE.test(tok));
+  if (tokens.length === 0) return null;
+
+  const hasNonHashtag = tokens.some((tok) => !tok.startsWith("#"));
+  if (hasNonHashtag) {
+    while (tokens.length > 1 && tokens[tokens.length - 1].startsWith("#")) {
+      tokens.pop();
+    }
+  } else {
+    tokens = tokens.map((tok) => tok.replace(/^#+/, "")).filter(Boolean);
+  }
+  if (tokens.length === 0) return null;
+
+  const chosen: string[] = [];
+  let currentLen = 0;
+  for (const tok of tokens) {
+    if (chosen.length >= maxWords) break;
+    const tokLen = Array.from(tok).length;
+    const nextLen = chosen.length === 0 ? tokLen : currentLen + 1 + tokLen;
+    if (nextLen > maxChars) {
+      if (chosen.length === 0) {
+        chosen.push(Array.from(tok).slice(0, maxChars).join(""));
+      }
+      break;
+    }
+    chosen.push(tok);
+    currentLen = nextLen;
+  }
+
+  const sanitized = chosen
+    .join(" ")
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
+    .trim()
+    .replace(/[. ]+$/, "");
+  if (!sanitized || sanitized === "." || sanitized === ".." || /^[_.\s]+$/.test(sanitized)) {
+    return null;
+  }
+  return sanitized;
+}
+
+function extractGoogleDriveFileId(u: URL): string | null {
+  const host = u.hostname.toLowerCase();
+  if (host !== "drive.google.com" && host !== "docs.google.com") return null;
+
+  const segs = u.pathname.split("/").filter(Boolean);
+  if (segs.length === 0) return null;
+
+  let offset = 0;
+  if (segs.length >= 2 && segs[0].toLowerCase() === "u" && /^\d+$/.test(segs[1])) {
+    offset = 2;
+  } else if (segs.length >= 2 && segs[0].toLowerCase() === "a" && segs[1].length > 0) {
+    offset = 2;
+  }
+
+  const tail = segs.slice(offset);
+  if (
+    tail.length >= 3 &&
+    tail[0].toLowerCase() === "file" &&
+    tail[1].toLowerCase() === "d" &&
+    /^[a-zA-Z0-9_-]{10,}$/.test(tail[2]) &&
+    (tail.length === 3 || /^(?:view|preview|edit)$/i.test(tail[3]))
+  ) {
+    return tail[2];
+  }
+
+  if (host === "drive.google.com" && tail.length === 1 && tail[0].toLowerCase() === "open") {
+    const id = (u.searchParams.get("id") ?? "").trim();
+    if (/^[a-zA-Z0-9_-]{10,}$/.test(id)) return id;
+  }
+
+  return null;
+}
 
 /**
  * Returns `true` when `rawUrl` is a watch/media page on a known custom-MSE site
- * (YouTube, YouTube Music, SoundCloud, Bilibili, Vimeo, Twitch VOD/clip, Dailymotion, TikTok, etc.)
+ * (YouTube, YouTube Music, SoundCloud, Bilibili, Vimeo, Twitch VOD/clip, Dailymotion, TikTok, Google Drive, etc.)
  * that should be probed via Zing's `yt-dlp` extractor backend.
  */
 export function isExtractorWatchUrl(rawUrl: string): boolean {
@@ -97,6 +253,12 @@ export function isExtractorWatchUrl(rawUrl: string): boolean {
   if (host === "odysee.com" || host.endsWith(".odysee.com")) {
     return path.split("/").filter(Boolean).length >= 2;
   }
+  if (parseInstagramMediaTarget(u) !== null) {
+    return true;
+  }
+  if (extractGoogleDriveFileId(u) !== null) {
+    return true;
+  }
 
   return false;
 }
@@ -117,6 +279,19 @@ export function normalizeExtractorWatchUrl(rawUrl: string): string {
       if (vid) {
         return `https://${u.hostname}/watch?v=${encodeURIComponent(vid)}`;
       }
+    }
+    const igTarget = parseInstagramMediaTarget(u);
+    if (igTarget) {
+      if (igTarget.kind === "stories" && igTarget.user) {
+        return `https://www.instagram.com/stories/${encodeURIComponent(igTarget.user)}/${encodeURIComponent(igTarget.id)}/`;
+      }
+      return `https://www.instagram.com/${igTarget.kind}/${encodeURIComponent(igTarget.id)}/`;
+    }
+    const gdriveId = extractGoogleDriveFileId(u);
+    if (gdriveId) {
+      const resourceKey = u.searchParams.get("resourcekey");
+      const base = `https://drive.google.com/file/d/${encodeURIComponent(gdriveId)}/view`;
+      return resourceKey ? `${base}?resourcekey=${encodeURIComponent(resourceKey)}` : base;
     }
     u.hash = "";
     return u.toString();
@@ -200,12 +375,14 @@ export function classifyMediaRequest(
   let pathname = "";
   let hostname = "";
   let search = "";
+  let hasByteRangeParams = false;
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     pathname = u.pathname.toLowerCase();
     hostname = u.hostname.toLowerCase();
     search = u.search.toLowerCase();
+    hasByteRangeParams = u.searchParams.has("bytestart") || u.searchParams.has("byteend");
   } catch {
     return null;
   }
@@ -217,6 +394,11 @@ export function classifyMediaRequest(
     hostname.endsWith(".googlevideo.com") ||
     (pathname.includes("/videoplayback") && (search.includes("range=") || search.includes("sq=")))
   ) {
+    return null;
+  }
+
+  // Never snag Meta / Instagram MSE byte-range chunks (`bytestart=...&byteend=...`).
+  if (hasByteRangeParams || search.includes("bytestart=") || search.includes("byteend=")) {
     return null;
   }
 
@@ -289,15 +471,24 @@ export function buildFallbackManifestSummary(
   manifestUrl: string,
   streamType: MediaStreamKind,
   pageTitle?: string | null,
-  contentLength?: number | null
+  contentLength?: number | null,
+  pageUrl?: string | null
 ): MediaManifestSummary {
-  let title = (pageTitle ?? "").trim();
+  const rawTitle = (pageTitle ?? "").trim();
+  let title = !isGenericMediaTitle(rawTitle) ? rawTitle : "";
   if (!title) {
-    try {
-      const seg = new URL(manifestUrl).pathname.split("/").filter(Boolean).pop() ?? "stream";
-      title = seg.replace(/\.(m3u8|mpd)$/i, "") || "stream";
-    } catch {
-      title = "stream";
+    const igShortcode =
+      extractInstagramShortcode(pageUrl) ?? extractInstagramShortcode(manifestUrl);
+    if (igShortcode) {
+      title = `Instagram - ${igShortcode}`;
+    } else {
+      try {
+        const seg = new URL(manifestUrl).pathname.split("/").filter(Boolean).pop() ?? "stream";
+        const cleanedSeg = seg.replace(/\.(m3u8|mpd)$/i, "");
+        title = isGenericMediaTitle(cleanedSeg) ? "stream" : cleanedSeg || "stream";
+      } catch {
+        title = "stream";
+      }
     }
   }
   return {
@@ -324,5 +515,60 @@ export function buildFallbackManifestSummary(
     ],
     audio_tracks: [],
     subtitle_tracks: [],
+  };
+}
+
+/**
+ * Builds a fallback `MediaManifestSummary` for an `extractor` watch page when `yt-dlp`
+ * metadata probing is slow/unavailable or the desktop engine is closed, keeping the pill
+ * visible and routing clicks through `SourceKind::YtDlp`.
+ */
+export function buildFallbackExtractorSummary(
+  normalizedUrl: string,
+  pageTitle?: string | null,
+  pageUrl?: string | null,
+  probing = false
+): MediaManifestSummary & { probing?: boolean } {
+  const rawTitle = (pageTitle ?? "").trim();
+  let title = !isGenericMediaTitle(rawTitle) ? rawTitle : "";
+  if (!title) {
+    const igShortcode =
+      extractInstagramShortcode(pageUrl) ?? extractInstagramShortcode(normalizedUrl);
+    if (igShortcode) {
+      title = `Instagram - ${igShortcode}`;
+    } else {
+      try {
+        const u = new URL(normalizedUrl);
+        title = u.hostname.replace(/^www\./i, "") + " video";
+      } catch {
+        title = "Video";
+      }
+    }
+  }
+  return {
+    stream_key: normalizedUrl,
+    stream_type: "extractor",
+    manifest_url: normalizedUrl,
+    title,
+    duration_seconds: null,
+    is_live: false,
+    drm_protected: false,
+    drm_system: null,
+    aes_128_encrypted: false,
+    video_variants: [
+      {
+        variant_id: "",
+        width: 0,
+        height: 0,
+        fps: null,
+        vcodec: "mp4",
+        acodec: null,
+        bandwidth_bps: 0,
+        estimated_bytes: null,
+      },
+    ],
+    audio_tracks: [],
+    subtitle_tracks: [],
+    ...(probing ? { probing: true } : {}),
   };
 }

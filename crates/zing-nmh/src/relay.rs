@@ -224,7 +224,7 @@ fn rpc_total_timeout(method: &str, cold_start_timeout: Duration) -> Duration {
             Duration::from_millis(2400)
         }
         "ext.report_media_stream" | "media.probe_manifest" | "media.probe_playlist" => {
-            Duration::from_secs(10)
+            Duration::from_secs(45)
         }
         "ext.intercept_download"
         | "download.add"

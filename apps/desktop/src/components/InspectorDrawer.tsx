@@ -40,6 +40,7 @@ import { api } from "../lib/ipc";
 import { telemetryStore } from "../lib/telemetryStore";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
+import { ZingSelect } from "./ZingSelect";
 
 type HttpInspectorTab = "segments" | "limiter" | "completion" | "headers";
 type TorrentInspectorTab = "pieces" | "files" | "peers" | "seeding";
@@ -369,11 +370,11 @@ const SpeedSparkline: React.FC<{ itemId: string }> = ({ itemId }) => {
  * HiDPI `<canvas>` strip visualizing BitTorrent piece states (`0` = missing, `1` = partial, `2` = have).
  */
 const TorrentPiecesCanvas: React.FC<{
-  pieceStates: number[];
+  pieceStates?: number[];
   completed: boolean;
   progressRatio: number;
   heightClass?: string;
-}> = ({ pieceStates, completed, progressRatio, heightClass = "h-[14px]" }) => {
+}> = ({ pieceStates = [], completed, progressRatio, heightClass = "h-[14px]" }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -613,9 +614,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     item.state === "completed" &&
     (liveMetrics?.seeding ?? item.torrent?.seeding ?? false);
 
-  // Periodically refresh peer/tracker/piece snapshots while a torrent is active or seeding.
+  // Periodically refresh peer/tracker/piece snapshots while a torrent is active or seeding;
+  // skip polling once completed and not seeding.
   useEffect(() => {
-    if (!isTorrent || (!isActive && !isSeeding)) return;
+    if (!isTorrent || (item.state === "completed" && !isSeeding) || (!isActive && !isSeeding)) {
+      return;
+    }
     let active = true;
     const timer = window.setInterval(() => {
       api
@@ -1148,7 +1152,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
                     {t("addModal.queue")}
                   </span>
-                  <select
+                  <ZingSelect
                     value={item.queue_id}
                     onChange={(e) => onMoveToQueue(e.target.value)}
                     className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
@@ -1158,7 +1162,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         {q.name}
                       </option>
                     ))}
-                  </select>
+                  </ZingSelect>
                 </label>
               )}
             </div>
@@ -1169,7 +1173,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
                     {t("torrent.seedingPolicy")}
                   </span>
-                  <select
+                  <ZingSelect
                     value={seedingPolicy.mode}
                     onChange={(e) =>
                       setSeedingPolicy((p) => ({
@@ -1183,7 +1187,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     <option value="seed_until_ratio">{t("torrent.seedingUntilRatio")}</option>
                     <option value="seed_until_time">{t("torrent.seedingUntilTime")}</option>
                     <option value="unlimited">{t("torrent.seedingUnlimited")}</option>
-                  </select>
+                  </ZingSelect>
                 </label>
 
                 {seedingPolicy.mode === "seed_until_ratio" && (
@@ -1371,7 +1375,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <label className="text-[11.5px] font-medium text-[var(--text-primary)]">
                     {t("inspector.queuePostAction")} ({queue.name}):
                   </label>
-                  <select
+                  <ZingSelect
                     value={queue.post_action.action}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -1394,7 +1398,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     <option value="sleep">{t("scheduler.actionSleep")}</option>
                     <option value="hibernate">{t("scheduler.actionHibernate")}</option>
                     <option value="shutdown">{t("scheduler.actionShutdown")}</option>
-                  </select>
+                  </ZingSelect>
                 </div>
               )}
             </div>

@@ -103,6 +103,8 @@ jobs:
             "--disable-debug"
             "--disable-doc"
             "--disable-ffplay"
+            "--disable-swscale"
+            "--disable-avdevice"
             "--disable-network"
             "--disable-autodetect"
             "--disable-pthreads"

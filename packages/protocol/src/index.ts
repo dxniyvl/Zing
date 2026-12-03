@@ -192,7 +192,7 @@ export interface TorrentInspectorDetail {
   magnet_uri?: string | null;
   piece_count: number;
   piece_length: number;
-  piece_states: number[];
+  piece_states?: number[];
   files: TorrentFileInfo[];
   peers: TorrentPeerInfo[];
   trackers: TorrentTrackerInfo[];

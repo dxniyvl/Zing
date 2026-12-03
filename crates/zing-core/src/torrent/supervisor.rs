@@ -889,7 +889,8 @@ async fn resolve_torrent_source(
 
     let url = rec.summary.url.trim();
     if is_magnet_uri(url) {
-        let (bytes, trackers) = resolve_magnet_bytes(&ctx.runtime, url).await?;
+        let (bytes, trackers) =
+            resolve_magnet_bytes(&ctx.runtime, url, rec.ephemeral_session).await?;
         return Ok((bytes, trackers, Some(url.to_string())));
     }
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,7 @@ use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
 use crate::media::aes128::{Aes128CbcDecryptWriter, decrypt_aes_128_cbc_pkcs7};
-use crate::media::dash::{parse_mpd, parse_mpd_metadata_only};
+use crate::media::dash::{parse_mpd_for_representations, parse_mpd_metadata_only};
 use crate::media::ffmpeg::{
     MuxRequest, mux_media_streams, resolve_ffmpeg_binary_with_resources, run_ffmpeg_concat,
 };
@@ -38,7 +38,7 @@ use crate::storage::vault::CredentialVault;
 /// Hard upper bound for fetched text manifests (`.m3u8` / `.mpd`) to prevent OOM.
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper bound for AES-128 encrypted or init segments buffered in memory.
-pub const MAX_BUFFERED_SEGMENT_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_BUFFERED_SEGMENT_BYTES: usize = 48 * 1024 * 1024;
 /// Tighter upper bound for `#EXT-X-MAP` / DASH init segments buffered in memory (16 MiB).
 pub const MAX_MEDIA_INIT_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper bound for AES-128 key responses (must be 16 bytes).
@@ -1159,6 +1159,36 @@ impl Drop for ActiveWorkerGuard {
     }
 }
 
+struct PrefixMergerQueue {
+    ready: std::sync::Mutex<BTreeSet<usize>>,
+    notify: Notify,
+    finished: AtomicBool,
+}
+
+impl PrefixMergerQueue {
+    fn new() -> Self {
+        Self {
+            ready: std::sync::Mutex::new(BTreeSet::new()),
+            notify: Notify::new(),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    fn push_ready(&self, idx: usize) {
+        if let Ok(mut guard) = self.ready.lock() {
+            guard.insert(idx);
+        }
+        // `notify_one()` stores a permit so check-under-lock -> `notified().await` is race-free
+        // for a single merger consumer even when segment 0 stalls across 128+ later segments.
+        self.notify.notify_one();
+    }
+
+    fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 async fn run_streaming_prefix_merger(
     combined_eff: PathBuf,
     merged_idx_eff: PathBuf,
@@ -1166,7 +1196,7 @@ async fn run_streaming_prefix_merger(
     init_prefix: Option<Vec<u8>>,
     resume_append: bool,
     mut next_idx: usize,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    queue: Arc<PrefixMergerQueue>,
 ) -> Result<usize, CoreError> {
     let _total_segs = seg_paths.len();
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<std::io::BufWriter<std::fs::File>> {
@@ -1191,52 +1221,57 @@ async fn run_streaming_prefix_merger(
     .map_err(|e| CoreError::Internal(format!("prefix merge init panicked: {e}")))??;
 
     let mut state = Some((writer, vec![0u8; 512 * 1024]));
-    let mut ready = BTreeSet::new();
 
-    while let Some(first_idx) = rx.recv().await {
-        ready.insert(first_idx);
-        while let Ok(more) = rx.try_recv() {
-            ready.insert(more);
-        }
+    loop {
+        let (batch, is_finished) = {
+            let mut guard = queue.ready.lock().unwrap_or_else(|e| e.into_inner());
+            let mut batch = Vec::new();
+            while guard.remove(&next_idx) {
+                batch.push(seg_paths[next_idx].clone());
+                next_idx += 1;
+            }
+            let done = queue.finished.load(Ordering::Acquire);
+            (batch, done)
+        };
 
-        let mut batch: Vec<PathBuf> = Vec::new();
-        while ready.remove(&next_idx) {
-            batch.push(seg_paths[next_idx].clone());
-            next_idx += 1;
-        }
-        if batch.is_empty() {
+        if !batch.is_empty() {
+            let Some((mut w, mut copy_buf)) = state.take() else {
+                break;
+            };
+            let idx_file = merged_idx_eff.clone();
+            let next_str = next_idx.to_string();
+            let updated = tokio::task::spawn_blocking(
+                move || -> std::io::Result<(std::io::BufWriter<std::fs::File>, Vec<u8>)> {
+                    use std::io::{Read, Write};
+                    for seg_path in batch {
+                        let eff_seg = to_windows_extended_path(&seg_path);
+                        let mut seg_file = std::fs::File::open(&eff_seg)?;
+                        loop {
+                            let n = seg_file.read(&mut copy_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            w.write_all(&copy_buf[..n])?;
+                        }
+                        drop(seg_file);
+                        let _ = std::fs::remove_file(&eff_seg);
+                    }
+                    w.flush()?;
+                    std::fs::write(&idx_file, next_str.as_bytes())?;
+                    Ok((w, copy_buf))
+                },
+            )
+            .await
+            .map_err(|e| CoreError::Internal(format!("prefix merge task panicked: {e}")))??;
+            state = Some(updated);
             continue;
         }
 
-        let Some((mut w, mut copy_buf)) = state.take() else {
+        if is_finished {
             break;
-        };
-        let idx_file = merged_idx_eff.clone();
-        let next_str = next_idx.to_string();
-        let updated = tokio::task::spawn_blocking(
-            move || -> std::io::Result<(std::io::BufWriter<std::fs::File>, Vec<u8>)> {
-                use std::io::{Read, Write};
-                for seg_path in batch {
-                    let eff_seg = to_windows_extended_path(&seg_path);
-                    let mut seg_file = std::fs::File::open(&eff_seg)?;
-                    loop {
-                        let n = seg_file.read(&mut copy_buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        w.write_all(&copy_buf[..n])?;
-                    }
-                    drop(seg_file);
-                    let _ = std::fs::remove_file(&eff_seg);
-                }
-                w.flush()?;
-                std::fs::write(&idx_file, next_str.as_bytes())?;
-                Ok((w, copy_buf))
-            },
-        )
-        .await
-        .map_err(|e| CoreError::Internal(format!("prefix merge task panicked: {e}")))??;
-        state = Some(updated);
+        }
+
+        queue.notify.notified().await;
     }
 
     if let Some((mut w, _)) = state.take() {
@@ -1439,11 +1474,9 @@ async fn download_segment_list(
     let in_flight = gate.in_flight.clone();
     let slot_released = gate.slot_released.clone();
     let total_tasks = tasks.len();
-    let mut handles = Vec::with_capacity(total_tasks.saturating_sub(resume_merged_idx));
-    let mut spawn_err: Option<CoreError> = None;
 
-    let (prefix_tx, merger_handle) = if stream_prefix_merge && resume_merged_idx < total_tasks {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let (prefix_queue, merger_handle) = if stream_prefix_merge && resume_merged_idx < total_tasks {
+        let q = Arc::new(PrefixMergerQueue::new());
         let init_prefix = if resume_merged_idx == 0 {
             expected_specs
                 .first()
@@ -1460,9 +1493,9 @@ async fn download_segment_list(
             init_prefix,
             resume_merged_idx > 0,
             resume_merged_idx,
-            rx,
+            q.clone(),
         ));
-        (Some(tx), Some(handle))
+        (Some(q), Some(handle))
     } else {
         (None, None)
     };
@@ -1492,186 +1525,208 @@ async fn download_segment_list(
         }
     });
 
-    for (idx, task) in tasks.into_iter().enumerate().skip(resume_merged_idx) {
-        // Dynamic concurrency gate respecting live `download.set_connections` updates.
-        loop {
-            if batch_cancel.is_cancelled() {
-                spawn_err = Some(CoreError::Cancelled);
-                break;
+    // Bounded worker JoinSet (<= 32 live tasks) pulling segments lazily from `task_iter`.
+    let mut workers: tokio::task::JoinSet<Result<(), CoreError>> = tokio::task::JoinSet::new();
+    let mut task_iter = tasks.into_iter().enumerate().skip(resume_merged_idx).peekable();
+    let mut first_err: Option<CoreError> = None;
+
+    while task_iter.peek().is_some() {
+        if batch_cancel.is_cancelled() {
+            if first_err.is_none() {
+                first_err = Some(CoreError::Cancelled);
             }
-            let cap = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
-            let cur = in_flight.load(Ordering::Acquire);
-            if cur < cap {
-                if in_flight
-                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    break;
-                }
-                continue;
-            }
-            tokio::select! {
-                biased;
-                _ = batch_cancel.cancelled() => {
-                    spawn_err = Some(CoreError::Cancelled);
-                    break;
-                }
-                _ = slot_released.notified() => {}
-                _ = max_connections_notify.notified() => {}
-            }
-        }
-        if spawn_err.is_some() {
             break;
         }
+        let cap = max_connections_live.load(Ordering::Relaxed).clamp(1, 32);
+        let cur = in_flight.load(Ordering::Acquire);
+        if (workers.len() as u32) < cap
+            && cur < cap
+            && in_flight
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let Some((idx, task)) = task_iter.next() else {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+                slot_released.notify_waiters();
+                break;
+            };
+            let worker_guard = ActiveWorkerGuard::new(
+                in_flight.clone(),
+                telemetry.clone(),
+                slot_released.clone(),
+            );
+            let client = client.clone();
+            let manifest_origin = manifest_origin.clone();
+            let proxy_owned = proxy.cloned();
+            let headers = headers.clone();
+            let cookies = cookies.to_vec();
+            let vault = vault.clone();
+            let limiter = limiter.clone();
+            let telemetry = telemetry.clone();
+            let downloaded_acc = downloaded_acc.clone();
+            let worker_cancel = batch_cancel.clone();
+            let key_cache = key_cache.clone();
+            let prefix_q_w = prefix_queue.clone();
 
-        let worker_guard = ActiveWorkerGuard::new(
-            in_flight.clone(),
-            telemetry.clone(),
-            slot_released.clone(),
-        );
-        let client = client.clone();
-        let manifest_origin = manifest_origin.clone();
-        let proxy_owned = proxy.cloned();
-        let headers = headers.clone();
-        let cookies = cookies.to_vec();
-        let vault = vault.clone();
-        let limiter = limiter.clone();
-        let telemetry = telemetry.clone();
-        let downloaded_acc = downloaded_acc.clone();
-        let worker_cancel = batch_cancel.clone();
-        let key_cache = key_cache.clone();
-        let prefix_tx_w = prefix_tx.clone();
-
-        handles.push(tokio::spawn(async move {
-            let mut guard = worker_guard;
-            // Segment-level resume: reuse already downloaded non-empty segment file
-            // without triggering a fake EWMA network speed spike.
-            if let Ok(meta) = tokio::fs::metadata(to_windows_extended_path(&task.out_path)).await
-                && meta.len() > 0
-            {
-                telemetry.add_cached_bytes(meta.len());
-                let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
-                telemetry.set_downloaded_bytes(total);
-                if let Some(ref tx) = prefix_tx_w {
-                    let _ = tx.send(idx);
+            workers.spawn(async move {
+                let mut guard = worker_guard;
+                // Segment-level resume: reuse already downloaded non-empty segment file
+                // without triggering a fake EWMA network speed spike.
+                if let Ok(meta) = tokio::fs::metadata(to_windows_extended_path(&task.out_path)).await
+                    && meta.len() > 0
+                {
+                    telemetry.add_cached_bytes(meta.len());
+                    let total = downloaded_acc.fetch_add(meta.len(), Ordering::Relaxed) + meta.len();
+                    telemetry.set_downloaded_bytes(total);
+                    if let Some(ref q) = prefix_q_w {
+                        q.push_ready(idx);
+                    }
+                    return Ok::<_, CoreError>(());
                 }
-                return Ok::<_, CoreError>(());
-            }
 
-            guard.mark_network_active();
-            let tmp_path = task.out_path.with_extension("tmp");
-            let res: Result<(), CoreError> = async {
-                match task.key.as_ref() {
-                    Some(key_info) if key_info.method == "AES-128" => {
-                        let key_uri = key_info.uri.as_deref().ok_or_else(|| {
-                            CoreError::DrmProtected(
-                                "AES-128 HLS segment missing key URI".to_string(),
+                guard.mark_network_active();
+                let tmp_path = task.out_path.with_extension("tmp");
+                let res: Result<(), CoreError> = async {
+                    match task.key.as_ref() {
+                        Some(key_info) if key_info.method == "AES-128" => {
+                            let key_uri = key_info.uri.as_deref().ok_or_else(|| {
+                                CoreError::DrmProtected(
+                                    "AES-128 HLS segment missing key URI".to_string(),
+                                )
+                            })?;
+                            let key = fetch_or_cached_aes_key(
+                                &key_cache,
+                                &client,
+                                key_uri,
+                                &manifest_origin,
+                                proxy_owned.as_ref(),
+                                &headers,
+                                &cookies,
+                                &vault,
+                                &limiter,
+                                &worker_cancel,
+                                max_retries,
+                                retry_base_ms,
                             )
-                        })?;
-                        let key = fetch_or_cached_aes_key(
-                            &key_cache,
-                            &client,
-                            key_uri,
-                            &manifest_origin,
-                            proxy_owned.as_ref(),
-                            &headers,
-                            &cookies,
-                            &vault,
-                            &limiter,
-                            &worker_cancel,
-                            max_retries,
-                            retry_base_ms,
-                        )
-                        .await?;
-                        let iv = effective_segment_iv(key_info, task.sequence);
-                        fetch_and_decrypt_aes128_to_file_with_retry(
-                            &client,
-                            &task.url,
-                            &manifest_origin,
-                            proxy_owned.as_ref(),
-                            task.byte_range,
-                            MAX_DISK_SEGMENT_BYTES,
-                            key,
-                            iv,
-                            &tmp_path,
-                            &headers,
-                            &cookies,
-                            &vault,
-                            &limiter,
-                            &worker_cancel,
-                            max_retries,
-                            retry_base_ms,
-                            |n| {
-                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
-                                telemetry.set_downloaded_bytes(total);
-                            },
-                        )
-                        .await?;
-                        tokio::fs::rename(
-                            to_windows_extended_path(&tmp_path),
-                            to_windows_extended_path(&task.out_path),
-                        )
-                        .await?;
+                            .await?;
+                            let iv = effective_segment_iv(key_info, task.sequence);
+                            fetch_and_decrypt_aes128_to_file_with_retry(
+                                &client,
+                                &task.url,
+                                &manifest_origin,
+                                proxy_owned.as_ref(),
+                                task.byte_range,
+                                MAX_DISK_SEGMENT_BYTES,
+                                key,
+                                iv,
+                                &tmp_path,
+                                &headers,
+                                &cookies,
+                                &vault,
+                                &limiter,
+                                &worker_cancel,
+                                max_retries,
+                                retry_base_ms,
+                                |n| {
+                                    let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                                    telemetry.set_downloaded_bytes(total);
+                                },
+                            )
+                            .await?;
+                            tokio::fs::rename(
+                                to_windows_extended_path(&tmp_path),
+                                to_windows_extended_path(&task.out_path),
+                            )
+                            .await?;
+                        }
+                        Some(key_info) if key_info.method != "NONE" => {
+                            return Err(CoreError::DrmProtected(format!(
+                                "unsupported HLS segment encryption method '{}'",
+                                key_info.method
+                            )));
+                        }
+                        _ => {
+                            // Stream unencrypted segment directly to disk without full-segment RAM buffering.
+                            fetch_to_file_with_retry(
+                                &client,
+                                &task.url,
+                                &manifest_origin,
+                                proxy_owned.as_ref(),
+                                task.byte_range,
+                                MAX_DISK_SEGMENT_BYTES,
+                                &tmp_path,
+                                &headers,
+                                &cookies,
+                                &vault,
+                                &limiter,
+                                &worker_cancel,
+                                max_retries,
+                                retry_base_ms,
+                                |n| {
+                                    let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
+                                    telemetry.set_downloaded_bytes(total);
+                                },
+                            )
+                            .await?;
+                            tokio::fs::rename(
+                                to_windows_extended_path(&tmp_path),
+                                to_windows_extended_path(&task.out_path),
+                            )
+                            .await?;
+                        }
                     }
-                    Some(key_info) if key_info.method != "NONE" => {
-                        return Err(CoreError::DrmProtected(format!(
-                            "unsupported HLS segment encryption method '{}'",
-                            key_info.method
-                        )));
+                    Ok(())
+                }
+                .await;
+
+                if res.is_ok()
+                    && let Some(ref q) = prefix_q_w
+                {
+                    q.push_ready(idx);
+                }
+                if res.is_err() {
+                    worker_cancel.cancel();
+                }
+                res
+            });
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            _ = batch_cancel.cancelled() => {
+                if first_err.is_none() {
+                    first_err = Some(CoreError::Cancelled);
+                }
+                break;
+            }
+            Some(done) = workers.join_next(), if !workers.is_empty() => {
+                match done {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        batch_cancel.cancel();
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
-                    _ => {
-                        // Stream unencrypted segment directly to disk without full-segment RAM buffering.
-                        fetch_to_file_with_retry(
-                            &client,
-                            &task.url,
-                            &manifest_origin,
-                            proxy_owned.as_ref(),
-                            task.byte_range,
-                            MAX_DISK_SEGMENT_BYTES,
-                            &tmp_path,
-                            &headers,
-                            &cookies,
-                            &vault,
-                            &limiter,
-                            &worker_cancel,
-                            max_retries,
-                            retry_base_ms,
-                            |n| {
-                                let total = downloaded_acc.fetch_add(n, Ordering::Relaxed) + n;
-                                telemetry.set_downloaded_bytes(total);
-                            },
-                        )
-                        .await?;
-                        tokio::fs::rename(
-                            to_windows_extended_path(&tmp_path),
-                            to_windows_extended_path(&task.out_path),
-                        )
-                        .await?;
+                    Err(e) => {
+                        batch_cancel.cancel();
+                        if first_err.is_none() {
+                            first_err = Some(CoreError::Internal(format!("segment task panicked: {e}")));
+                        }
                     }
                 }
-                Ok(())
             }
-            .await;
-
-            if res.is_ok()
-                && let Some(ref tx) = prefix_tx_w
-            {
-                let _ = tx.send(idx);
-            }
-            if res.is_err() {
-                worker_cancel.cancel();
-            }
-            res
-        }));
+            _ = slot_released.notified() => {}
+            _ = max_connections_notify.notified() => {}
+        }
     }
 
-    // Always join all spawned handles before closing the streaming prefix merger channel.
-    let mut first_err: Option<CoreError> = spawn_err;
     if first_err.is_some() {
         batch_cancel.cancel();
     }
-    for h in handles {
-        match h.await {
+    while let Some(done) = workers.join_next().await {
+        match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 batch_cancel.cancel();
@@ -1688,7 +1743,9 @@ async fn download_segment_list(
         }
     }
 
-    drop(prefix_tx);
+    if let Some(ref q) = prefix_queue {
+        q.mark_finished();
+    }
     if let Some(mh) = merger_handle {
         match mh.await {
             Ok(Ok(_)) => {}
@@ -2401,45 +2458,92 @@ pub async fn run_hls_dash_download(
         subtitle_files.extend(subs_res.into_iter().flatten());
     } else {
         summary.source_kind = zing_ipc::SourceKind::Dash;
-        let mpd = parse_mpd(&final_url, &manifest_body)?;
-        if mpd.drm_protected {
+        let mpd_meta = parse_mpd_metadata_only(&final_url, &manifest_body)?;
+        if mpd_meta.drm_protected {
             return Err(CoreError::DrmProtected(format!(
                 "{} DRM stream cannot be downloaded",
-                mpd.drm_system.as_deref().unwrap_or("Encrypted")
+                mpd_meta.drm_system.as_deref().unwrap_or("Encrypted")
             )));
         }
-        if mpd.is_live {
+        if mpd_meta.is_live {
             return Err(CoreError::Media(
                 "Live DASH (type=\"dynamic\") streams cannot be downloaded as a finite file"
                     .to_string(),
             ));
         }
-        expected_duration_secs = mpd.duration_seconds;
 
-        let selected_audio = media_selection
+        let selected_audio_id = media_selection
             .and_then(|sel| sel.audio_track_id.as_deref())
-            .and_then(|aid| mpd.audio_tracks.iter().find(|(a, _)| a.track_id == aid))
-            .or_else(|| mpd.audio_tracks.first())
-            .map(|(_, rep)| rep.clone());
+            .and_then(|aid| {
+                mpd_meta
+                    .audio_tracks
+                    .iter()
+                    .find(|(a, _)| a.track_id == aid)
+            })
+            .or_else(|| mpd_meta.audio_tracks.first())
+            .map(|(a, _)| a.track_id.clone());
 
-        let selected_video = if audio_only {
-            if selected_audio.is_none() {
-                mpd.video_variants.last().map(|(_, rep)| rep.clone())
+        let selected_video_id = if audio_only {
+            if selected_audio_id.is_none() {
+                mpd_meta
+                    .video_variants
+                    .last()
+                    .map(|(v, _)| v.variant_id.clone())
             } else {
                 None
             }
         } else {
             media_selection
                 .and_then(|sel| sel.video_variant_id.as_deref())
-                .and_then(|vid| mpd.video_variants.iter().find(|(v, _)| v.variant_id == vid))
-                .or_else(|| mpd.video_variants.first())
-                .map(|(_, rep)| rep.clone())
+                .and_then(|vid| {
+                    mpd_meta
+                        .video_variants
+                        .iter()
+                        .find(|(v, _)| v.variant_id == vid)
+                })
+                .or_else(|| mpd_meta.video_variants.first())
+                .map(|(v, _)| v.variant_id.clone())
         };
+
+        let selected_sub_ids: Vec<String> = mpd_meta
+            .subtitle_tracks
+            .iter()
+            .filter(|(s, _)| requested_sub_ids.iter().any(|id| id == &s.track_id))
+            .map(|(s, _)| s.track_id.clone())
+            .collect();
+
+        let mut selected_ids = HashSet::new();
+        if let Some(ref vid) = selected_video_id {
+            selected_ids.insert(vid.clone());
+        }
+        if let Some(ref aid) = selected_audio_id {
+            selected_ids.insert(aid.clone());
+        }
+        for sid in &selected_sub_ids {
+            selected_ids.insert(sid.clone());
+        }
+
+        let mpd = parse_mpd_for_representations(&final_url, &manifest_body, &selected_ids)?;
+        expected_duration_secs = mpd.duration_seconds;
+
+        let selected_audio = selected_audio_id.as_deref().and_then(|aid| {
+            mpd.audio_tracks
+                .iter()
+                .find(|(a, _)| a.track_id == aid)
+                .map(|(_, rep)| rep.clone())
+        });
+
+        let selected_video = selected_video_id.as_deref().and_then(|vid| {
+            mpd.video_variants
+                .iter()
+                .find(|(v, _)| v.variant_id == vid)
+                .map(|(_, rep)| rep.clone())
+        });
 
         let selected_subs: Vec<(String, crate::media::dash::DashRepresentation)> = mpd
             .subtitle_tracks
             .iter()
-            .filter(|(s, _)| requested_sub_ids.iter().any(|id| id == &s.track_id))
+            .filter(|(s, _)| selected_sub_ids.iter().any(|id| id == &s.track_id))
             .map(|(s, rep)| (s.format.clone(), rep.clone()))
             .collect();
 
@@ -2965,5 +3069,58 @@ mod p0_4_tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_prefix_merger_survives_segment_0_stall_over_150_segments() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let total = 151usize;
+        let mut seg_paths = Vec::with_capacity(total);
+        let mut expected = Vec::new();
+        for i in 0..total {
+            let p = scratch.join(format!("seg_{i:04}.bin"));
+            let data = format!("S{i:04}|");
+            std::fs::write(&p, data.as_bytes()).unwrap();
+            expected.extend_from_slice(data.as_bytes());
+            seg_paths.push(p);
+        }
+
+        let combined = scratch.join("out.bin");
+        let merged_idx = scratch.join("out.bin.merged_idx");
+        let q = Arc::new(PrefixMergerQueue::new());
+        let merger = tokio::spawn(run_streaming_prefix_merger(
+            combined.clone(),
+            merged_idx.clone(),
+            seg_paths,
+            None,
+            false,
+            0,
+            q.clone(),
+        ));
+
+        // Segments 1..=150 complete while segment 0 is still stalled/retrying.
+        for i in 1..total {
+            q.push_ready(i);
+            if i % 32 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Now segment 0 completes and merger finishes cleanly with zero lost wakeups.
+        q.push_ready(0);
+        q.mark_finished();
+
+        let merged_count = tokio::time::timeout(Duration::from_secs(5), merger)
+            .await
+            .expect("merger did not deadlock")
+            .expect("join")
+            .expect("merge ok");
+        assert_eq!(merged_count, total);
+        assert_eq!(std::fs::read(&combined).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&merged_idx).unwrap(), total.to_string());
     }
 }

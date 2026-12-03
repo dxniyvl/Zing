@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -114,6 +114,8 @@ pub struct AppState {
     pub main_suspended: Arc<AtomicBool>,
     pub main_minimized: Arc<AtomicBool>,
     pub main_dirty: Arc<AtomicBool>,
+    pub main_pending_reveal: Arc<AtomicBool>,
+    pub main_reveal_gen: Arc<AtomicU64>,
     pub main_event_gate: Mutex<MainEventGate>,
     pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
@@ -255,8 +257,32 @@ pub(crate) fn flush_pending_main_events(app: &tauri::AppHandle, state: &AppState
     }
 }
 
-/// Marks `main` ready and atomically drains any buffered events queued prior to readiness.
+/// Reveals and focuses a newly created `main` window once React hydration + DWM appearance sync
+/// complete (or if the safety fallback timer fires), applying saved maximize state and refreshing
+/// native DWM material on the now-visible HWND so the very first visible frame has no transparent flash.
+pub(crate) fn reveal_main_window_if_pending(app: &tauri::AppHandle, state: &AppState) {
+    if !state.main_pending_reveal.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let (theme, backdrop) = state
+        .last_appearance
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
+    let _ = win.restore_state(StateFlags::MAXIMIZED);
+    let _ = dwm::apply_window_material(&win, &theme, &backdrop, false);
+    let _ = win.show();
+    let _ = win.set_focus();
+    recompute_telemetry_mode(app, state);
+}
+
+/// Marks `main` ready, reveals the freshly hydrated window if still pending, and atomically drains
+/// any buffered events queued prior to readiness.
 pub(crate) fn mark_main_ready_and_flush(app: &tauri::AppHandle, state: &AppState) {
+    reveal_main_window_if_pending(app, state);
     let has_window = app.get_webview_window("main").is_some();
     let drained: Vec<PendingMainEvent> = state
         .main_event_gate
@@ -299,13 +325,17 @@ pub(crate) fn recompute_telemetry_mode(app: &tauri::AppHandle, state: &AppState)
     state.engine.set_telemetry_mode(next_mode);
 }
 
-/// Lazily creates (or restores/focuses) the `main` WebView2 window, applying DWM Mica/rounded
-/// corners and hardened WebView2 settings BEFORE calling `.show()` so reopen has zero white flash.
+/// Lazily creates (or restores/focuses) the `main` WebView2 window, keeping a newly created
+/// window hidden until `notify_main_ready` (with a safety timeout fallback) so it never paints
+/// an empty/uncomposited frame before downloads & DWM backdrop are ready.
 pub(crate) fn show_or_create_main_window(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
+        if state.main_pending_reveal.load(Ordering::Acquire) {
+            return Ok(());
+        }
         state.main_minimized.store(false, Ordering::Release);
         state.main_suspended.store(false, Ordering::Release);
         if let Ok(mut gate) = state.main_event_gate.lock() {
@@ -335,6 +365,8 @@ pub(crate) fn show_or_create_main_window(
     state.main_minimized.store(false, Ordering::Release);
     state.main_suspended.store(false, Ordering::Release);
     state.main_dirty.store(false, Ordering::Release);
+    state.main_pending_reveal.store(true, Ordering::Release);
+    let reveal_gen = state.main_reveal_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
     let (theme, backdrop) = state
         .last_appearance
@@ -359,13 +391,35 @@ pub(crate) fn show_or_create_main_window(
         builder = builder.additional_browser_args(dwm::WEBVIEW_BROWSER_ARGS);
     }
 
-    let win = builder.build().map_err(|e| e.to_string())?;
+    let win = match builder.build() {
+        Ok(win) => win,
+        Err(e) => {
+            state.main_pending_reveal.store(false, Ordering::Release);
+            return Err(e.to_string());
+        }
+    };
     let _ = dwm::apply_window_material(&win, &theme, &backdrop, false);
     dwm::configure_webview_settings(&win);
-    let _ = win.restore_state(StateFlags::MAXIMIZED);
-    win.show().map_err(|e| e.to_string())?;
-    let _ = win.set_focus();
-    recompute_telemetry_mode(app, state);
+
+    // Safety fallback: reveal `main` on the GUI thread if frontend boot ever stalls > 1.5 s.
+    let app_handle = app.clone();
+    let shutdown = state.shutdown.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+        }
+        let main_handle = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if let Some(st) = main_handle.try_state::<Arc<AppState>>()
+                && st.main_reveal_gen.load(Ordering::Acquire) == reveal_gen
+                && st.main_pending_reveal.load(Ordering::Acquire)
+            {
+                reveal_main_window_if_pending(&main_handle, &st);
+            }
+        });
+    });
+
     Ok(())
 }
 
@@ -373,6 +427,8 @@ pub(crate) fn show_or_create_main_window(
 /// window so closing to tray frees 100% of `main` renderer + GPU WebView2 Private Commit.
 pub(crate) fn destroy_main_window(app: &tauri::AppHandle, state: &AppState) {
     let _ = app.save_window_state(StateFlags::all());
+    state.main_pending_reveal.store(false, Ordering::Release);
+    state.main_reveal_gen.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut subs) = state.event_subs.lock()
         && let Some(tok) = subs.remove("main")
     {
@@ -473,6 +529,19 @@ pub(crate) fn destroy_basket(app: &tauri::AppHandle, state: &AppState) {
     recompute_telemetry_mode(app, state);
 }
 
+const CRASH_LOG_ROTATE_BYTES: u64 = 1024 * 1024;
+
+fn rotate_crash_log_in_dir(log_dir: &std::path::Path) {
+    let log_path = log_dir.join("crash.log");
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() > CRASH_LOG_ROTATE_BYTES
+    {
+        let rotated = log_dir.join("crash.log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&log_path, &rotated);
+    }
+}
+
 /// Appends a timestamped crash/fatal diagnostic entry to `%LOCALAPPDATA%\Zing\logs\crash.log`
 /// (or `$ZING_DATA_DIR/logs/crash.log`) so panics and startup failures are never silently lost
 /// when running under `windows_subsystem = "windows"` with `panic = "abort"`.
@@ -540,11 +609,264 @@ pub(crate) fn initiate_graceful_exit(app: tauri::AppHandle) {
     });
 }
 
+#[derive(Debug, Default)]
+struct DaemonCliOptions {
+    db_path: Option<PathBuf>,
+    pipe_name: Option<String>,
+    save_dir: Option<PathBuf>,
+    limit: Option<String>,
+    proxy: Option<String>,
+}
+
+fn should_run_headless_daemon<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| {
+        let s = arg.as_ref();
+        s == "--daemon" || s == "--db" || s.starts_with("--db=")
+    })
+}
+
+fn parse_daemon_cli_options<I, S>(args: I) -> DaemonCliOptions
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut opts = DaemonCliOptions::default();
+    let mut iter = args.into_iter().map(Into::into);
+    let _ = iter.next();
+    while let Some(tok) = iter.next() {
+        if let Some(v) = tok.strip_prefix("--db=") {
+            opts.db_path = Some(PathBuf::from(v));
+        } else if tok == "--db" {
+            if let Some(v) = iter.next() {
+                opts.db_path = Some(PathBuf::from(v));
+            }
+        } else if let Some(v) = tok.strip_prefix("--pipe=") {
+            opts.pipe_name = Some(v.to_string());
+        } else if tok == "--pipe" {
+            if let Some(v) = iter.next() {
+                opts.pipe_name = Some(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("--path=") {
+            opts.save_dir = Some(PathBuf::from(v));
+        } else if tok == "--path" {
+            if let Some(v) = iter.next() {
+                opts.save_dir = Some(PathBuf::from(v));
+            }
+        } else if let Some(v) = tok.strip_prefix("--limit=") {
+            opts.limit = Some(v.to_string());
+        } else if tok == "--limit" {
+            if let Some(v) = iter.next() {
+                opts.limit = Some(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("--proxy=") {
+            opts.proxy = Some(v.to_string());
+        } else if tok == "--proxy"
+            && let Some(v) = iter.next()
+        {
+            opts.proxy = Some(v);
+        }
+    }
+    opts
+}
+
+fn parse_daemon_rate_limit(raw: &str) -> Result<Option<u64>, String> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || s == "OFF" || s == "NONE" || s == "0" || s == "UNLIMITED" {
+        return Ok(None);
+    }
+    let (num_part, mult): (&str, f64) = if let Some(n) = s
+        .strip_suffix("GB/S")
+        .or_else(|| s.strip_suffix("GB"))
+        .or_else(|| s.strip_suffix('G'))
+    {
+        (n, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(n) = s
+        .strip_suffix("MB/S")
+        .or_else(|| s.strip_suffix("MB"))
+        .or_else(|| s.strip_suffix('M'))
+    {
+        (n, 1024.0 * 1024.0)
+    } else if let Some(n) = s
+        .strip_suffix("KB/S")
+        .or_else(|| s.strip_suffix("KB"))
+        .or_else(|| s.strip_suffix('K'))
+    {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix("B/S").or_else(|| s.strip_suffix('B')) {
+        (n, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let val: f64 = num_part
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid --limit '{raw}': {e}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("--limit must be non-negative: '{raw}'"));
+    }
+    let bps = (val * mult).round() as u64;
+    Ok((bps > 0).then_some(bps))
+}
+
+fn resolve_daemon_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&std::path::Path>) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(p) = pipe_arg {
+        return p.to_string();
+    }
+    if let Some(db) = db_arg {
+        let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        return format!(r"\\.\pipe\zing.engine.db.{}", &digest[..16]);
+    }
+    #[cfg(windows)]
+    {
+        default_pipe_name()
+    }
+    #[cfg(not(windows))]
+    {
+        r"\\.\pipe\zing.engine.v1".to_string()
+    }
+}
+
+fn mimalloc_idle_trim_hook() -> Arc<dyn Fn() + Send + Sync> {
+    // `libmimalloc-sys` always compiles `mi_collect` in its static C library, though its Rust
+    // binding is gated behind `extended` (which requires `cty`). Importing the symbol directly
+    // keeps `Cargo.lock` unchanged while calling `mi_collect(true)` on idle trim.
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    Arc::new(|| {
+        // SAFETY: `mi_collect(true)` asks mimalloc to release unused segments back to the OS.
+        unsafe {
+            mi_collect(true);
+        }
+    })
+}
+
+fn run_headless_daemon_from_args() {
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let opts = parse_daemon_cli_options(raw_args);
+    let data_dir = shell::resolve_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let db_path = opts.db_path.clone().unwrap_or_else(|| data_dir.join("state.db"));
+    let default_downloads = opts
+        .save_dir
+        .clone()
+        .unwrap_or_else(shell::resolve_default_downloads_dir);
+    let _ = std::fs::create_dir_all(&default_downloads);
+    let pipe_name = resolve_daemon_pipe_name(opts.pipe_name.as_deref(), opts.db_path.as_deref());
+
+    let worker_threads = 4.min(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    );
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(64)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .thread_stack_size(1024 * 1024)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            append_crash_log("FATAL", &format!("daemon Tokio runtime build failed: {e}"));
+            eprintln!("failed to build Tokio runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let res: Result<(), String> = rt.block_on(async move {
+        let shutdown = CancellationToken::new();
+        let mut cfg = EngineConfig::new(db_path.clone(), default_downloads);
+        cfg.managed_tools_dir = Some(
+            db_path
+                .parent()
+                .map(|p| p.join("bin"))
+                .unwrap_or_else(|| data_dir.join("bin")),
+        );
+        cfg.power_executor =
+            zing_core::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
+        cfg.on_idle_trim = Some(mimalloc_idle_trim_hook());
+
+        if let Some(ref lim) = opts.limit {
+            cfg.global_speed_limit_bps = parse_daemon_rate_limit(lim)?;
+        }
+        if let Some(ref proxy_raw) = opts.proxy {
+            cfg.default_proxy = Some(
+                zing_core::net::proxy::parse_proxy_url(proxy_raw)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+
+        #[cfg(windows)]
+        let engine = {
+            let sanitize = |raw: &str| -> String {
+                raw.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect()
+            };
+            let mutex_name = if opts.pipe_name.is_some() {
+                format!("Local\\Zing.Instance.Custom.{}", sanitize(&pipe_name))
+            } else if let Some(ref db) = opts.db_path {
+                format!(
+                    "Local\\Zing.Instance.Db.{}",
+                    sanitize(&db.to_string_lossy())
+                )
+            } else {
+                default_mutex_name()
+            };
+            let guard = SingleInstanceGuard::acquire(&mutex_name)
+                .map_err(|e| format!("failed to acquire single-instance mutex: {e}"))?;
+            Arc::new(
+                DownloadEngine::new_with_guard(cfg, guard).map_err(|e| e.to_string())?,
+            )
+        };
+        #[cfg(not(windows))]
+        let engine = Arc::new(DownloadEngine::new(cfg).map_err(|e| e.to_string())?);
+
+        let shutdown_sig = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown_sig.cancel();
+        });
+
+        #[cfg(windows)]
+        {
+            zing_core::ipc_server::serve_named_pipe(pipe_name, engine.clone(), shutdown)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(windows))]
+        {
+            shutdown.cancelled().await;
+        }
+        engine.shutdown_graceful().await;
+        Ok(())
+    });
+
+    if let Err(err) = res {
+        append_crash_log("FATAL", &format!("headless daemon error: {err}"));
+        eprintln!("Zing headless daemon error: {err}");
+        std::process::exit(1);
+    }
+}
+
 /// Initializes the single-instance desktop shell, embeds `DownloadEngine`, binds the
 /// per-user Windows Named Pipe RPC server, applies native DWM Mica + `DWMWCP_ROUND`,
 /// and wires the Floating Drop Basket and System Tray.
 pub fn run() {
     install_panic_hook();
+    rotate_crash_log_in_dir(&shell::resolve_data_dir().join("logs"));
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -552,6 +874,15 @@ pub fn run() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zing_core=info")),
         )
         .try_init();
+
+    // Early headless daemon/DB check BEFORE any Tauri/WebView2 setup.
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if should_run_headless_daemon(&raw_args) {
+        run_headless_daemon_from_args();
+        return;
+    }
 
     let startup_torrent_inputs = parse_startup_torrent_inputs(std::env::args());
     let start_background =
@@ -606,6 +937,7 @@ pub fn run() {
 
     let data_dir = shell::resolve_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
+    let _ = zing_core::nmh_installer::repair_legacy_nmh_manifests();
     let db_path = data_dir.join("state.db");
     let default_downloads = shell::resolve_default_downloads_dir();
     let _ = std::fs::create_dir_all(&default_downloads);
@@ -615,6 +947,7 @@ pub fn run() {
     cfg.managed_tools_dir = Some(data_dir.join("bin"));
     cfg.power_executor =
         zing_core::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
+    cfg.on_idle_trim = Some(mimalloc_idle_trim_hook());
 
     // Strip `StateFlags::VISIBLE` and `StateFlags::MAXIMIZED` from automatic plugin restore so
     // `main` stays strictly hidden while DWM Mica + theme styling are applied before `.show()`,
@@ -764,6 +1097,8 @@ pub fn run() {
                 main_suspended: Arc::new(AtomicBool::new(start_background)),
                 main_minimized: Arc::new(AtomicBool::new(false)),
                 main_dirty: Arc::new(AtomicBool::new(false)),
+                main_pending_reveal: Arc::new(AtomicBool::new(false)),
+                main_reveal_gen: Arc::new(AtomicU64::new(0)),
                 main_event_gate: Mutex::new(MainEventGate::new(start_background)),
                 last_appearance: Mutex::new((initial_theme_str.clone(), initial_backdrop_str.clone())),
                 tray: Mutex::new(None),
@@ -944,6 +1279,7 @@ pub fn run() {
             commands::poll_telemetry,
             commands::notify_main_ready,
             commands::apply_appearance,
+            commands::get_appearance_state,
             commands::set_basket_visible,
             commands::is_basket_visible,
             commands::open_main_window,
@@ -1054,5 +1390,59 @@ mod startup_tests {
         assert!(g.queue.is_empty(), "zero events may remain stranded after notify_main_ready");
         let got = delivered.lock().unwrap();
         assert_eq!(got.len(), 100, "expected all 100 events delivered");
+    }
+
+    #[test]
+    fn rotates_oversized_crash_log_over_1mib() {
+        let tmp = std::env::temp_dir().join(format!("zing_crash_rotate_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let log_path = tmp.join("crash.log");
+        let rotated_path = tmp.join("crash.log.1");
+
+        // Under 1 MiB -> must not rotate
+        std::fs::write(&log_path, vec![b'a'; 1024]).expect("write small");
+        rotate_crash_log_in_dir(&tmp);
+        assert!(log_path.is_file());
+        assert!(!rotated_path.exists());
+
+        // Over 1 MiB -> rotates to crash.log.1
+        std::fs::write(&log_path, vec![b'b'; 1024 * 1024 + 1]).expect("write large");
+        rotate_crash_log_in_dir(&tmp);
+        assert!(!log_path.exists());
+        assert!(rotated_path.is_file());
+        assert_eq!(std::fs::metadata(&rotated_path).unwrap().len(), 1024 * 1024 + 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_and_parses_headless_daemon_argv() {
+        assert!(!should_run_headless_daemon(["zing-desktop.exe", "--background"]));
+        assert!(should_run_headless_daemon(["zing-desktop.exe", "--daemon"]));
+        assert!(should_run_headless_daemon([
+            "zing-desktop.exe",
+            "--db",
+            r"C:\tmp\state.db"
+        ]));
+        assert!(should_run_headless_daemon([
+            "zing-desktop.exe",
+            r"--db=C:\tmp\state.db"
+        ]));
+
+        let opts = parse_daemon_cli_options([
+            "zing-desktop.exe",
+            "--daemon",
+            "--db",
+            r"C:\tmp\test.db",
+            "--pipe",
+            r"\\.\pipe\custom",
+            "--limit=2M",
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+        ]);
+        assert_eq!(opts.db_path, Some(PathBuf::from(r"C:\tmp\test.db")));
+        assert_eq!(opts.pipe_name.as_deref(), Some(r"\\.\pipe\custom"));
+        assert_eq!(opts.limit.as_deref(), Some("2M"));
+        assert_eq!(opts.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
     }
 }

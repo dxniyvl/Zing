@@ -20,7 +20,7 @@ use crate::storage::vault::{CredentialVault, dpapi_protect, dpapi_unprotect};
 
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const READ_POOL_MAX_CONNS: usize = 2;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SQL_CREATE_SCHEDULED_DOWNLOADS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS scheduled_downloads (
@@ -361,8 +361,9 @@ impl DbActor {
                     job(&mut conn);
                 }
 
-                // Cleanly truncate WAL and update planner stats on shutdown (skip for :memory:).
+                // Cleanly truncate WAL, reclaim excess freelist pages, and update planner stats on shutdown (skip for :memory:).
                 if !is_memory {
+                    maybe_incremental_vacuum(&conn);
                     let _ = conn.execute_batch(
                         "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
                     );
@@ -493,10 +494,22 @@ impl DbActor {
         }
         let _ = self
             .write_async(|conn| {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+                let _ = conn.execute_batch(
+                    "PRAGMA mmap_size = 0; PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;",
+                );
+                maybe_incremental_vacuum(conn);
                 Ok(())
             })
             .await;
+    }
+}
+
+fn maybe_incremental_vacuum(conn: &Connection) {
+    let freelist: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    if freelist > 512 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
     }
 }
 
@@ -538,8 +551,22 @@ fn init_write_connection(path: &Path) -> Result<Connection, CoreError> {
         PRAGMA wal_autocheckpoint = 1000;
         PRAGMA cache_size = -2000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA mmap_size = 8388608;
+        PRAGMA mmap_size = 0;
+        PRAGMA auto_vacuum = INCREMENTAL;
+        ",
+    )?;
 
+    // Strictly outside any active transaction and BEFORE ReadConnPool::new runs:
+    // if an existing DB wasn't created with `auto_vacuum = INCREMENTAL` (2), convert it now via VACUUM.
+    let auto_vac: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .unwrap_or(0);
+    if auto_vac != 2 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+    }
+
+    conn.execute_batch(
+        "
         CREATE TABLE IF NOT EXISTS downloads (
             id TEXT PRIMARY KEY,
             url TEXT NOT NULL,
@@ -938,34 +965,47 @@ impl StateDb {
         completed_at_ms: i64,
     ) -> Result<(), CoreError> {
         if let Ok(mut g) = self.ephemeral.lock()
-            && let Some(rec) = g.downloads.get_mut(&id)
+            && g.downloads.contains_key(&id)
         {
-            rec.summary.state = DownloadState::Completed;
-            if total_bytes.is_some() {
-                rec.summary.total_bytes = total_bytes;
+            if let Some(rec) = g.downloads.get_mut(&id) {
+                rec.summary.state = DownloadState::Completed;
+                if total_bytes.is_some() {
+                    rec.summary.total_bytes = total_bytes;
+                }
+                rec.summary.downloaded_bytes = downloaded_bytes;
+                rec.summary.error = None;
+                rec.summary.completed_at_ms = Some(completed_at_ms);
             }
-            rec.summary.downloaded_bytes = downloaded_bytes;
-            rec.summary.error = None;
-            rec.summary.completed_at_ms = Some(completed_at_ms);
+            g.segments.remove(&id);
             return Ok(());
         }
         self.actor
             .write_async(move |conn| {
-                let mut stmt = conn.prepare_cached(
-                    "UPDATE downloads
-                     SET state = 'completed',
-                         total_bytes = COALESCE(?2, total_bytes),
-                         downloaded_bytes = ?3,
-                         error_json = NULL,
-                         completed_at_ms = ?4
-                     WHERE id = ?1",
-                )?;
-                stmt.execute(params![
-                    id.to_string(),
-                    total_bytes.map(|v| v as i64),
-                    downloaded_bytes as i64,
-                    completed_at_ms,
-                ])?;
+                let tx = conn.transaction()?;
+                let id_str = id.to_string();
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE downloads
+                         SET state = 'completed',
+                             total_bytes = COALESCE(?2, total_bytes),
+                             downloaded_bytes = ?3,
+                             error_json = NULL,
+                             completed_at_ms = ?4
+                         WHERE id = ?1",
+                    )?;
+                    stmt.execute(params![
+                        &id_str,
+                        total_bytes.map(|v| v as i64),
+                        downloaded_bytes as i64,
+                        completed_at_ms,
+                    ])?;
+                }
+                {
+                    let mut del =
+                        tx.prepare_cached("DELETE FROM segments WHERE download_id = ?1")?;
+                    del.execute(params![&id_str])?;
+                }
+                tx.commit()?;
                 Ok(())
             })
             .await
@@ -1264,6 +1304,32 @@ impl StateDb {
             Ok(count.max(0) as u32)
         })?;
         Ok(db_queued.saturating_add(eph_queued))
+    }
+
+    /// Returns distinct persisted `save_dir`s and `id -> DownloadState` map for startup temp cleanup.
+    pub fn list_save_dirs_and_states(
+        &self,
+    ) -> Result<(Vec<PathBuf>, HashMap<Uuid, DownloadState>), CoreError> {
+        self.actor.read_sync(|conn| {
+            let mut dirs_set = std::collections::HashSet::new();
+            let mut states = HashMap::new();
+            let mut stmt = conn.prepare("SELECT id, save_dir, state FROM downloads")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id_str: String = row.get(0)?;
+                let save_dir: String = row.get(1)?;
+                let state_str: String = row.get(2)?;
+                if !save_dir.trim().is_empty() {
+                    dirs_set.insert(PathBuf::from(save_dir));
+                }
+                if let Ok(id) = Uuid::parse_str(&id_str)
+                    && let Ok(st) = str_to_download_state(&state_str)
+                {
+                    states.insert(id, st);
+                }
+            }
+            Ok((dirs_set.into_iter().collect(), states))
+        })
     }
 
     /// Loads a single persisted download record by ID.
@@ -4085,4 +4151,121 @@ fn find_duplicate_torrent_by_info_hash_on_conn(
         )
         .optional()?;
     Ok(id_str.and_then(|s| Uuid::parse_str(&s).ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn db_enables_incremental_auto_vacuum_upgrades_legacy_db_and_deletes_segments_on_complete()
+    {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Pre-create a legacy auto_vacuum=NONE (0) database at user_version=3.
+        let legacy_path = tmp.path().join("legacy.db");
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA auto_vacuum = NONE;
+                CREATE TABLE dummy (id INTEGER PRIMARY KEY);
+                PRAGMA user_version = 3;
+                ",
+            )
+            .unwrap();
+            let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, 0);
+        }
+
+        // Opening via StateDb upgrades auto_vacuum -> INCREMENTAL (2) and mmap_size -> 0.
+        let db = StateDb::open_with_save_dir(&legacy_path, tmp.path()).unwrap();
+        let (auto_vac, mmap_sz, user_ver): (i64, i64, i64) = db
+            .actor
+            .write_sync(|conn| {
+                Ok((
+                    conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(auto_vac, 2);
+        assert_eq!(mmap_sz, 0);
+        assert_eq!(user_ver, SCHEMA_VERSION);
+
+        // 2. mark_download_completed_async deletes segments atomically in one transaction.
+        let id = Uuid::now_v7();
+        let rec = PersistedDownload {
+            summary: DownloadSummary {
+                id,
+                url: "https://example.com/a.bin".to_string(),
+                source_page_url: None,
+                filename: "a.bin".to_string(),
+                save_dir: tmp.path().to_string_lossy().into_owned(),
+                category: CategoryKind::General,
+                queue_id: "main".to_string(),
+                state: DownloadState::Downloading,
+                total_bytes: Some(1024),
+                downloaded_bytes: 512,
+                resumable: true,
+                max_connections: 4,
+                active_connections: 0,
+                speed_bps: 0,
+                speed_limit_bps: None,
+                eta_seconds: None,
+                source_kind: SourceKind::Http,
+                etag: None,
+                last_modified: None,
+                expected_checksum: None,
+                error: None,
+                link_refresh_armed: false,
+                ephemeral_session: false,
+                created_at_ms: 1,
+                completed_at_ms: None,
+                torrent: None,
+            },
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            part_path: tmp.path().join("a.bin.zingpart").to_string_lossy().into_owned(),
+            proxy: None,
+            ftp_mode: FtpMode::Passive,
+            conflict_policy: ConflictPolicy::AutoRename,
+            explicit_save_dir: false,
+            explicit_category: false,
+            ephemeral_session: false,
+            media_selection: None,
+        };
+        db.upsert_download_async(rec).await.unwrap();
+        db.checkpoint_segments_async(
+            id,
+            512,
+            vec![SegmentSpan {
+                index: 0,
+                start_byte: 0,
+                downloaded_bytes: 512,
+                end_byte: 1023,
+                active: true,
+            }],
+        )
+        .await
+        .unwrap();
+
+        db.mark_download_completed_async(id, Some(1024), 1024, 100)
+            .await
+            .unwrap();
+
+        let seg_count: i64 = db
+            .actor
+            .read_sync(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(seg_count, 0, "segments must be deleted on completion");
+    }
 }

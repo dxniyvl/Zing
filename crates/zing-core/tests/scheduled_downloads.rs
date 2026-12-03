@@ -202,11 +202,11 @@ async fn sqlite_v2_to_v3_migration_preserves_rows_and_creates_scheduled_download
 
     drop(db);
 
-    let conn = Connection::open(&db_path).expect("reopen migrated v3 db");
+    let conn = Connection::open(&db_path).expect("reopen migrated v4 db");
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert!(version >= 4, "expected schema version >= 4, got {version}");
 
     let has_table: i64 = conn
         .query_row(

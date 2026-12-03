@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildFallbackExtractorSummary,
   buildFallbackManifestSummary,
   classifyMediaRequest,
+  formatCaptionTitle,
   formatMediaBytes,
   formatVariantLabel,
   inferProgressiveExtension,
   isExtractorWatchUrl,
+  isGenericMediaTitle,
   normalizeExtractorWatchUrl,
   parseContentRangeTotalBytes,
 } from "../shared/media-sniffer";
@@ -110,6 +113,24 @@ describe("media stream sniffer", () => {
     expect(isExtractorWatchUrl("https://x.com/user/status/1234567890")).toBe(true);
     expect(isExtractorWatchUrl("https://twitter.com/user/status/1234567890")).toBe(true);
     expect(isExtractorWatchUrl("https://clips.twitch.tv/ClipSlug123")).toBe(true);
+    expect(
+      isExtractorWatchUrl("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing")
+    ).toBe(true);
+    expect(
+      isExtractorWatchUrl("https://drive.google.com/u/1/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/preview")
+    ).toBe(true);
+    expect(isExtractorWatchUrl("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz")).toBe(
+      true
+    );
+    expect(
+      isExtractorWatchUrl("https://docs.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view")
+    ).toBe(true);
+    expect(isExtractorWatchUrl("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp")).toBe(
+      false
+    );
+    expect(
+      isExtractorWatchUrl("https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOp")
+    ).toBe(false);
     expect(isExtractorWatchUrl("https://clips.twitch.tv/")).toBe(false);
     expect(isExtractorWatchUrl("https://soundcloud.com/discover/sets")).toBe(false);
 
@@ -130,6 +151,12 @@ describe("media stream sniffer", () => {
     expect(
       normalizeExtractorWatchUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123&index=2")
     ).toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    expect(
+      normalizeExtractorWatchUrl("https://drive.google.com/u/0/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/preview?usp=sharing")
+    ).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view");
+    expect(
+      normalizeExtractorWatchUrl("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?resourcekey=0-xyz&usp=sharing")
+    ).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?resourcekey=0-xyz");
   });
 
   it("builds fallback manifest summaries cleanly", () => {
@@ -166,5 +193,90 @@ describe("media stream sniffer", () => {
       "webm"
     );
     expect(inferProgressiveExtension("https://cdn.example.com/stream?id=10")).toBe("mp4");
+  });
+
+  it("supports Instagram extractor URLs, normalizes permalinks, and filters CDN byte-range chunks", () => {
+    expect(isExtractorWatchUrl("https://www.instagram.com/reel/Cx9AbCdEfGh/?igsh=abc")).toBe(true);
+    expect(isExtractorWatchUrl("https://www.instagram.com/reels/Cx9AbCdEfGh/")).toBe(true);
+    expect(isExtractorWatchUrl("https://www.instagram.com/p/Cx9AbCdEfGh/?img_index=2")).toBe(true);
+    expect(isExtractorWatchUrl("https://www.instagram.com/tv/Cx9AbCdEfGh/")).toBe(true);
+    expect(isExtractorWatchUrl("https://www.instagram.com/stories/natgeo/34567890123/")).toBe(true);
+    expect(isExtractorWatchUrl("https://www.instagram.com/natgeo/reel/Cx9AbCdEfGh/")).toBe(true);
+    expect(isExtractorWatchUrl("https://instagr.am/p/Cx9AbCdEfGh/")).toBe(true);
+
+    expect(isExtractorWatchUrl("https://www.instagram.com/")).toBe(false);
+    expect(isExtractorWatchUrl("https://www.instagram.com/reels/")).toBe(false);
+    expect(isExtractorWatchUrl("https://www.instagram.com/reels/audio/123456789/")).toBe(false);
+    expect(isExtractorWatchUrl("https://www.instagram.com/explore/")).toBe(false);
+
+    expect(
+      normalizeExtractorWatchUrl("https://www.instagram.com/reels/Cx9AbCdEfGh/?igsh=xyz&utm_source=ig_web")
+    ).toBe("https://www.instagram.com/reel/Cx9AbCdEfGh/");
+    expect(
+      normalizeExtractorWatchUrl("https://instagr.am/p/Cx9AbCdEfGh/?img_index=2")
+    ).toBe("https://www.instagram.com/p/Cx9AbCdEfGh/");
+
+    expect(
+      classifyMediaRequest(
+        "https://scontent-iad3-1.cdninstagram.com/v/t66.30100-16/123_n.mp4?bytestart=0&byteend=524287",
+        "video/mp4",
+        "xmlhttprequest"
+      )
+    ).toBeNull();
+    expect(
+      classifyMediaRequest(
+        "https://video-ord5-1.xx.fbcdn.net/v/t42.1790-2/audio.mp4?byteend=131071",
+        "audio/mp4",
+        "xmlhttprequest"
+      )
+    ).toBeNull();
+  });
+
+  it("formats captions cleanly and rejects generic Instagram tab titles in fallbacks", () => {
+    expect(formatCaptionTitle("How I built this desk #woodworking #reels", 7, 60)).toBe(
+      "How I built this desk"
+    );
+    expect(formatCaptionTitle("Line one\nLine two   #tag1 #tag2", 7, 60)).toBe("Line one Line two");
+    expect(formatCaptionTitle("#woodworking #diy #reels", 7, 60)).toBe("woodworking diy reels");
+    expect(formatCaptionTitle("One two three four five six seven eight nine", 7, 60)).toBe(
+      "One two three four five six seven"
+    );
+    expect(formatCaptionTitle("Wait: what?! 🔥\nTest / path", 7, 60)).toBe(
+      "Wait_ what_! 🔥 Test _ path"
+    );
+    expect(formatCaptionTitle("https://instagram.com/reel/abc", 7, 60)).toBeNull();
+
+    expect(isGenericMediaTitle("Instagram")).toBe(true);
+    expect(isGenericMediaTitle("Video by natgeo")).toBe(true);
+    expect(isGenericMediaTitle("Alex (@alex) • Instagram photos and videos")).toBe(true);
+    expect(isGenericMediaTitle("How I built this desk")).toBe(false);
+
+    const igFallback = buildFallbackManifestSummary(
+      "https://scontent.cdninstagram.com/v/video.mp4",
+      "progressive",
+      "Instagram",
+      1024,
+      "https://www.instagram.com/reel/Cx9AbCdEfGh/"
+    );
+    expect(igFallback.title).toBe("Instagram - Cx9AbCdEfGh");
+
+    const igExtractorFallback = buildFallbackExtractorSummary(
+      "https://www.instagram.com/reel/Cx9AbCdEfGh/",
+      "Instagram",
+      "https://www.instagram.com/reels/Cx9AbCdEfGh/"
+    );
+    expect(igExtractorFallback.stream_type).toBe("extractor");
+    expect(igExtractorFallback.title).toBe("Instagram - Cx9AbCdEfGh");
+    expect(igExtractorFallback.video_variants[0]?.variant_id).toBe("");
+    expect(igExtractorFallback.probing).toBeUndefined();
+
+    const ytProbing = buildFallbackExtractorSummary(
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "Rick Astley",
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      true
+    );
+    expect(ytProbing.probing).toBe(true);
+    expect(ytProbing.title).toBe("Rick Astley");
   });
 });

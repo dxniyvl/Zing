@@ -1,3 +1,50 @@
+# Zing v1.2.11 (`v1.2.11`)
+
+Instagram Reels/Posts/Stories capture & caption-based naming, major binary size, RAM, and disk footprint reductions, and crisp solid-surface UI overlays for **Zing** (Windows 10/11 x64).
+
+## What's New in v1.2.11
+
+### Instagram Video & Reel Downloading
+- **Native `yt-dlp` routing & chunk filtering**: Recognizes and canonicalizes Instagram `/reel/`, `/reels/`, `/p/`, `/tv/`, and `/stories/` URLs in the browser extension, desktop **Add URL**, and `zing-core`, while dropping Meta/Instagram `bytestart`/`byteend` MSE chunks when an extractor stream is resolved.
+- **SPA & feed/Reels scroll tracking**: Tracks Navigation API and scroll transitions on Instagram to resolve the active visible Reel/Post permalink and caption, with `cdninstagram.com` / `fbcdn.net` cookie fallback.
+- **Clean caption-based naming**: Derives legible filenames from post descriptions (stripping URLs, UI chrome, and trailing hashtag clusters within safe Windows filename limits), falling back cleanly to `<uploader> - <shortcode>`.
+
+### Binary Size, RAM & Disk Footprint Optimizations
+- **54%+ smaller companion binaries & slimmed packages**: Removed the duplicate `idm-native-host.exe` binary (auto-repairing legacy NMH manifests to `zing-nmh.exe`), converted `idmctl.exe` (`~209 KB`) into a lightweight forwarder and `zing.exe` (`~1.4 MB`) into a thin `zing-ipc` client, tuned workspace release optimization (`opt-level = "s"`, shrinking `zing-desktop.exe` from ~20.7 MB to ~14.5 MB), stripped bundled variable fonts to 3 `.woff2` subsets (~129 KB saved), and removed duplicate extension archives inside desktop bundles.
+- **Idle memory reclaim & disk hygiene**: Added idle cache eviction (`yt-dlp` info, HTTP, and Site Grabber clients), `PRAGMA mmap_size = 0`, `mi_collect(true)` heap trimming, SQLite `auto_vacuum = INCREMENTAL` (schema v4) with immediate completed-segment cleanup, `crash.log` rotation (`> 1 MiB`), and startup cleanup for orphaned `.zing_<uuid>` temp directories.
+- **Tighter streaming, torrent, grabber & extension bounds**: Capped `PreviewCache` at `64 MiB` with race-safe ephemeral magnet session teardown, reduced HLS/DASH buffer limits (`48 MiB`) with bounded `JoinSet` concurrency and selective DASH representation expansion, slimmed `TorrentInspectorDetail.piece_states` + `broadcast::channel(128)` lag resync, capped Site Grabber HTML parse size (`2 MiB`) with `discovered_links` pruning, and narrowed extension `onBeforeSendHeaders` listeners.
+
+### UI Polish
+- **Consistent solid menus & dialogs**: Menus, `ZingSelect` dropdowns, popovers, toasts, and modal dialogs now always render on crisp solid Dark/Light surfaces regardless of whether the main window uses **Mica**, **Acrylic**, or **Solid**, eliminating background row bleed-through and keeping nested ContextMenu submenus sharp.
+
+---
+
+## Which File Should I Download?
+
+| File | Recommended For | Notes |
+| :--- | :--- | :--- |
+| **`Zing_1.2.11_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing_1.2.11_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing-v1.2.11-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `tools\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
+| **`Zing-Extension-v1.2.11-chrome.zip`** | Chrome / Edge / Brave | Standalone unpacked MV3 extension archive (also included inside all desktop packages under `extension\chrome`). |
+| **`Zing-Extension-v1.2.11-firefox.xpi`** | Firefox 140+ | Standalone Firefox WebExtension package (also included inside all desktop packages under `extension\`). |
+| **`SHA256SUMS.txt`** | Checksum verification | SHA-256 hashes for the installer, portable, and extension release assets. |
+
+---
+
+## Windows SmartScreen & SHA-256 Verification
+
+```powershell
+Get-FileHash .\Zing_1.2.11_x64-setup.exe -Algorithm SHA256
+```
+
+Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.2.0</summary>
+
 # Zing v1.2.0 (`v1.2.0`)
 
 Integrated **BitTorrent & Magnet** downloading, **Scalable UI (`80%–150%`)**, **Windows 10 Solid theme fallback**, and comprehensive security, concurrency, privacy, and reliability upgrades for **Zing** (Windows 10/11 x64).
@@ -39,6 +86,8 @@ Get-FileHash .\Zing_1.2.0_x64-setup.exe -Algorithm SHA256
 ```
 
 Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+</details>
 
 ---
 

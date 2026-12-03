@@ -175,6 +175,17 @@ body {
   word-break: break-all;
 }
 
+.perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.perm-banner .refresh-detail {
+  word-break: normal;
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);

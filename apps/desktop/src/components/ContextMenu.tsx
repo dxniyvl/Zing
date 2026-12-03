@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   Archive,
@@ -68,6 +68,38 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const { t } = useI18n();
   const { silk, exit, reduced } = useZingMotion(reducedMotion);
   const [showQueueSub, setShowQueueSub] = useState(false);
+  const [queueSubTop, setQueueSubTop] = useState(0);
+  const queueBtnRef = useRef<HTMLButtonElement | null>(null);
+  const subCloseTimerRef = useRef<number | null>(null);
+
+  const openQueueSub = () => {
+    if (subCloseTimerRef.current !== null) {
+      window.clearTimeout(subCloseTimerRef.current);
+      subCloseTimerRef.current = null;
+    }
+    if (queueBtnRef.current) {
+      setQueueSubTop(queueBtnRef.current.offsetTop);
+    }
+    setShowQueueSub(true);
+  };
+
+  const scheduleCloseQueueSub = () => {
+    if (subCloseTimerRef.current !== null) {
+      window.clearTimeout(subCloseTimerRef.current);
+    }
+    subCloseTimerRef.current = window.setTimeout(() => {
+      subCloseTimerRef.current = null;
+      setShowQueueSub(false);
+    }, 120);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (subCloseTimerRef.current !== null) {
+        window.clearTimeout(subCloseTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -126,6 +158,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     </button>
   );
 
+  const menuLeft = Math.max(8, clampedX);
+  const menuTop = Math.max(8, clampedY);
+  const flipSubLeft =
+    typeof window !== "undefined" && clampedX + menuW + 184 > window.innerWidth;
+
   return (
     <>
       <div
@@ -136,93 +173,93 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onClose();
         }}
       />
-      <motion.div
-        role="menu"
-        initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, transition: exit }}
-        transition={silk}
-        style={{ left: Math.max(8, clampedX), top: Math.max(8, clampedY) }}
-        className="zing-popover fixed z-50 w-[224px] rounded-xl p-1.5"
-      >
-        {selectedCount > 1 && (
-          <div className="mb-1 border-b border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-            {t("table.selectedCount", { count: selectedCount })}
-          </div>
-        )}
-
-        {!isCompleted && !isActive && entry(t("context.resume"), Play, onResume)}
-        {isActive && entry(t("context.pause"), Pause, onPause)}
-        {isError && entry(t("context.retry"), RotateCw, onRetry)}
-        {isTorrent && isCompleted && isSeeding && entry(t("context.stopSeeding"), Pause, onStopSeeding)}
-        {isTorrent && isCompleted && !isSeeding && entry(t("context.startSeeding"), Play, onStartSeeding)}
-        {!isTorrent &&
-          entry(t("context.refreshAddress"), RefreshCw, onRefreshAddress, false, isCompleted)}
-
-        <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-        {entry(t("context.openFile"), ExternalLink, onOpenFile, false, !isCompleted)}
-        {entry(t("context.openFolder"), FolderOpen, onOpenFolder)}
-        {!isTorrent && entry(t("context.zipPreview"), Archive, onZipPreview)}
-        {!isTorrent && entry(t("context.trackSync"), RefreshCw, onTrackSync)}
-        {entry(t("context.properties"), Info, onInspect)}
-
-        {/* Move to Queue submenu */}
-        <div
-          className="relative"
-          onMouseEnter={() => setShowQueueSub(true)}
-          onMouseLeave={() => setShowQueueSub(false)}
+      <div className="fixed z-50" style={{ left: menuLeft, top: menuTop }}>
+        <motion.div
+          role="menu"
+          initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, transition: exit }}
+          transition={silk}
+          className="zing-popover w-[224px] rounded-xl p-1.5"
         >
-          <button
-            type="button"
-            onClick={() => setShowQueueSub((s) => !s)}
-            className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
-          >
-            <span className="flex items-center gap-2.5">
-              <ListOrdered className="h-3.5 w-3.5 opacity-80" strokeWidth={1.5} />
-              <span>{t("context.moveToQueue")}</span>
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          </button>
-
-          {showQueueSub && (
-            <div
-              className={`zing-popover absolute top-0 w-[176px] rounded-xl p-1.5 ${
-                clampedX + menuW + 184 > window.innerWidth
-                  ? "right-full mr-1"
-                  : "left-full ml-1"
-              }`}
-            >
-              {queues.map((q) => (
-                <button
-                  key={q.id}
-                  type="button"
-                  onClick={() => {
-                    onMoveToQueue(q.id);
-                    onClose();
-                  }}
-                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--accent-soft)] ${
-                    q.id === item.queue_id
-                      ? "font-semibold text-[var(--accent)]"
-                      : "text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span className="truncate">{q.name}</span>
-                  {q.id === item.queue_id && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                  )}
-                </button>
-              ))}
+          {selectedCount > 1 && (
+            <div className="mb-1 border-b border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+              {t("table.selectedCount", { count: selectedCount })}
             </div>
           )}
-        </div>
 
-        <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {!isCompleted && !isActive && entry(t("context.resume"), Play, onResume)}
+          {isActive && entry(t("context.pause"), Pause, onPause)}
+          {isError && entry(t("context.retry"), RotateCw, onRetry)}
+          {isTorrent && isCompleted && isSeeding && entry(t("context.stopSeeding"), Pause, onStopSeeding)}
+          {isTorrent && isCompleted && !isSeeding && entry(t("context.startSeeding"), Play, onStartSeeding)}
+          {!isTorrent &&
+            entry(t("context.refreshAddress"), RefreshCw, onRefreshAddress, false, isCompleted)}
 
-        {entry(isTorrent ? t("context.copyMagnet") : t("context.copyUrl"), Copy, onCopyUrl)}
-        {entry(t("context.remove"), Trash2, () => onRemove(false))}
-        {entry(t("context.removeAndDelete"), Trash2, () => onRemove(true), true)}
-      </motion.div>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          {entry(t("context.openFile"), ExternalLink, onOpenFile, false, !isCompleted)}
+          {entry(t("context.openFolder"), FolderOpen, onOpenFolder)}
+          {!isTorrent && entry(t("context.zipPreview"), Archive, onZipPreview)}
+          {!isTorrent && entry(t("context.trackSync"), RefreshCw, onTrackSync)}
+          {entry(t("context.properties"), Info, onInspect)}
+
+          {/* Move to Queue submenu trigger */}
+          <div onMouseEnter={openQueueSub} onMouseLeave={scheduleCloseQueueSub}>
+            <button
+              ref={queueBtnRef}
+              type="button"
+              onClick={() => (showQueueSub ? setShowQueueSub(false) : openQueueSub())}
+              className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+            >
+              <span className="flex items-center gap-2.5">
+                <ListOrdered className="h-3.5 w-3.5 opacity-80" strokeWidth={1.5} />
+                <span>{t("context.moveToQueue")}</span>
+              </span>
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            </button>
+          </div>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          {entry(isTorrent ? t("context.copyMagnet") : t("context.copyUrl"), Copy, onCopyUrl)}
+          {entry(t("context.remove"), Trash2, () => onRemove(false))}
+          {entry(t("context.removeAndDelete"), Trash2, () => onRemove(true), true)}
+        </motion.div>
+
+        {showQueueSub && (
+          <div
+            role="menu"
+            onMouseEnter={openQueueSub}
+            onMouseLeave={scheduleCloseQueueSub}
+            style={{ top: queueSubTop }}
+            className={`zing-popover absolute w-[176px] rounded-xl p-1.5 ${
+              flipSubLeft ? "right-full mr-1" : "left-full ml-1"
+            }`}
+          >
+            {queues.map((q) => (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => {
+                  onMoveToQueue(q.id);
+                  onClose();
+                }}
+                className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--accent-soft)] ${
+                  q.id === item.queue_id
+                    ? "font-semibold text-[var(--accent)]"
+                    : "text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="truncate">{q.name}</span>
+                {q.id === item.queue_id && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </>
   );
 };

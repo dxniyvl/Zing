@@ -2464,6 +2464,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
+name = "idmctl"
+version = "1.2.11"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7503,7 +7510,7 @@ dependencies = [
 
 [[package]]
 name = "zing-cli"
-version = "1.2.0"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7518,13 +7525,14 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
  "zing-core",
  "zing-ipc",
 ]
 
 [[package]]
 name = "zing-core"
-version = "1.2.0"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7537,7 +7545,7 @@ dependencies = [
  "http",
  "librqbit",
  "md-5",
- "quick-xml 0.42.0",
+ "quick-xml 0.41.0",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -7562,13 +7570,14 @@ dependencies = [
 
 [[package]]
 name = "zing-desktop"
-version = "1.2.0"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "crc32fast",
  "futures-util",
  "hex",
+ "libmimalloc-sys",
  "mimalloc",
  "reqwest",
  "serde",
@@ -7597,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "zing-ipc"
-version = "1.2.0"
+version = "1.2.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -7611,7 +7620,7 @@ dependencies = [
 
 [[package]]
 name = "zing-nmh"
-version = "1.2.0"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "hex",

@@ -288,7 +288,7 @@ export const GrabberWizardModal: React.FC<GrabberWizardModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div className="zing-modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
       <motion.div
         role="dialog"
         aria-modal="true"
@@ -297,7 +297,7 @@ export const GrabberWizardModal: React.FC<GrabberWizardModalProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
         transition={silk}
-        className="flex max-h-[86vh] w-full max-w-[700px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+        className="zing-modal flex max-h-[86vh] w-full max-w-[700px] flex-col overflow-hidden rounded-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">

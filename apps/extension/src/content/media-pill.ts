@@ -1,10 +1,10 @@
-import type { MediaManifestSummary, MediaSelection } from "@zing/protocol";
+import type { MediaSelection } from "@zing/protocol";
 import {
   formatMediaBytes,
   formatVariantLabel,
   inferProgressiveExtension,
 } from "../shared/media-sniffer";
-import type { ExtensionMessage } from "../shared/types";
+import type { ExtensionMediaSummary, ExtensionMessage } from "../shared/types";
 import { sendRuntimeMessage } from "./runtime";
 
 const HOST_ELEMENT_ID = "zing-media-pill-host";
@@ -107,6 +107,34 @@ const PILL_STYLES = `
 
 .zing-dot.drm {
   background: #EF4444;
+}
+
+.zing-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--zing-accent-soft);
+  border-top-color: var(--zing-accent);
+  flex-shrink: 0;
+  animation: zing-spin 720ms linear infinite;
+}
+
+@keyframes zing-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.zing-probing-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--zing-row-bg);
+  color: var(--zing-text-sec);
+  font-size: 11.5px;
+  margin-bottom: 4px;
 }
 
 .zing-count-badge {
@@ -281,6 +309,9 @@ const PILL_STYLES = `
     transition: opacity 80ms linear !important;
     transform: none !important;
   }
+  .zing-spinner {
+    animation-duration: 1800ms;
+  }
 }
 `;
 
@@ -294,7 +325,7 @@ export class ZingMediaPill {
   private shadow: ShadowRoot | null = null;
   private wrap: HTMLDivElement | null = null;
   private popover: HTMLDivElement | null = null;
-  private streams: MediaManifestSummary[] = [];
+  private streams: ExtensionMediaSummary[] = [];
   private appearance: MediaPillAppearance = {};
   private expanded = false;
   private dismissed = false;
@@ -304,8 +335,8 @@ export class ZingMediaPill {
   private resizeObserver: ResizeObserver | null = null;
   private observedAnchor: HTMLElement | null = null;
 
-  public update(streams: MediaManifestSummary[], appearance?: MediaPillAppearance) {
-    const nextKey = streams[0]?.stream_key ?? null;
+  public update(streams: ExtensionMediaSummary[], appearance?: MediaPillAppearance) {
+    const nextKey = streams[0]?.manifest_url ?? streams[0]?.stream_key ?? null;
     if (nextKey !== this.lastStreamKey) {
       this.lastStreamKey = nextKey;
       this.dismissed = false;
@@ -550,6 +581,7 @@ export class ZingMediaPill {
 
     const primary = this.streams[0];
     const hasDrm = this.streams.every((s) => s.drm_protected);
+    const isProbing = this.streams.every((s) => Boolean(s.probing));
 
     const btn = document.createElement("button");
     btn.type = "button";
@@ -557,19 +589,25 @@ export class ZingMediaPill {
     btn.setAttribute("aria-expanded", String(this.expanded));
 
     const dot = document.createElement("span");
-    dot.className = hasDrm ? "zing-dot drm" : "zing-dot";
+    dot.className = hasDrm ? "zing-dot drm" : isProbing ? "zing-spinner" : "zing-dot";
     btn.appendChild(dot);
 
     const label = document.createElement("span");
-    label.textContent = hasDrm ? "DRM Protected" : "Download video";
+    label.textContent = hasDrm
+      ? "DRM Protected"
+      : isProbing
+        ? "Probing…"
+        : "Download video";
     btn.appendChild(label);
 
-    const badge = document.createElement("span");
-    badge.className = "zing-count-badge";
-    badge.textContent = String(
-      primary.video_variants.length > 0 ? primary.video_variants.length : this.streams.length
-    );
-    btn.appendChild(badge);
+    if (!isProbing) {
+      const badge = document.createElement("span");
+      badge.className = "zing-count-badge";
+      badge.textContent = String(
+        primary.video_variants.length > 0 ? primary.video_variants.length : this.streams.length
+      );
+      btn.appendChild(badge);
+    }
 
     const closeX = document.createElement("span");
     closeX.className = "zing-close-x";
@@ -604,8 +642,11 @@ export class ZingMediaPill {
       titleEl.textContent = stream.title || "Video stream";
       const typeEl = document.createElement("span");
       typeEl.className = "zing-stream-type";
-      typeEl.textContent =
-        stream.stream_type === "extractor" ? "VIDEO" : stream.stream_type.toUpperCase();
+      typeEl.textContent = stream.probing
+        ? "PROBING"
+        : stream.stream_type === "extractor"
+          ? "VIDEO"
+          : stream.stream_type.toUpperCase();
       hdr.append(titleEl, typeEl);
       pop.appendChild(hdr);
 
@@ -615,6 +656,17 @@ export class ZingMediaPill {
         drmBanner.textContent = `[DRM Protected - Unsupported]${stream.drm_system ? ` (${stream.drm_system})` : ""}`;
         pop.appendChild(drmBanner);
         continue;
+      }
+
+      if (stream.probing) {
+        const probingRow = document.createElement("div");
+        probingRow.className = "zing-probing-row";
+        const spin = document.createElement("span");
+        spin.className = "zing-spinner";
+        const probingText = document.createElement("span");
+        probingText.textContent = "Probing video qualities…";
+        probingRow.append(spin, probingText);
+        pop.appendChild(probingRow);
       }
 
       const list = document.createElement("div");
@@ -745,7 +797,7 @@ export class ZingMediaPill {
     return row;
   }
 
-  private async triggerDownload(stream: MediaManifestSummary, selection: MediaSelection) {
+  private async triggerDownload(stream: ExtensionMediaSummary, selection: MediaSelection) {
     const res = (await sendRuntimeMessage({
       type: "download_media_stream",
       url: stream.manifest_url,

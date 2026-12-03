@@ -318,7 +318,7 @@ class NativeHostClient {
     return this.call<MediaManifestSummary>(
       "ext.report_media_stream",
       params as unknown as Record<string, unknown>,
-      10000
+      45000
     );
   }
 }
@@ -338,7 +338,7 @@ export class IsolatedNativeHostClient extends NativeHostClient {
     return nativeMediaHost.call<MediaManifestSummary>(
       "ext.report_media_stream",
       params as unknown as Record<string, unknown>,
-      10000
+      45000
     );
   }
 }

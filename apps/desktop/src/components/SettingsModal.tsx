@@ -52,6 +52,7 @@ import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
 import { api, isTauriRuntime, type AppUpdateInfo } from "../lib/ipc";
 import { useZingMotion } from "../lib/motion";
 import { getMissingTools, TOOL_META } from "./Overlays";
+import { ZingSelect } from "./ZingSelect";
 
 type SettingsTab = "appearance" | "general" | "categories" | "torrents" | "network" | "about";
 
@@ -315,7 +316,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const proxyKind: ProxyKind = draft.default_proxy?.kind ?? "system";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div className="zing-modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
       <motion.div
         role="dialog"
         aria-modal="true"
@@ -324,7 +325,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
         transition={silk}
-        className="flex max-h-[85vh] w-full max-w-[740px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+        className="zing-modal flex max-h-[85vh] w-full max-w-[740px] flex-col overflow-hidden rounded-2xl"
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <h2 className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
@@ -391,7 +392,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label className="mb-1.5 block font-medium text-[var(--text-secondary)]">
                       {t("settings.theme")}
                     </label>
-                    <select
+                    <ZingSelect
                       value={draft.theme}
                       onChange={(e) =>
                         applyImmediateAppearance({ theme: e.target.value as ThemeMode })
@@ -401,14 +402,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <option value="system">{t("settings.themeSystem")}</option>
                       <option value="dark">{t("settings.themeDark")}</option>
                       <option value="light">{t("settings.themeLight")}</option>
-                    </select>
+                    </ZingSelect>
                   </div>
 
                   <div>
                     <label className="mb-1.5 block font-medium text-[var(--text-secondary)]">
                       {t("settings.backdrop")}
                     </label>
-                    <select
+                    <ZingSelect
                       value={
                         isWin10 &&
                         (draft.backdrop_mode === "mica" || draft.backdrop_mode === "acrylic")
@@ -440,7 +441,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {t("settings.backdropAcrylic")}
                       </option>
                       <option value="solid">{t("settings.backdropSolid")}</option>
-                    </select>
+                    </ZingSelect>
                     {isWin10 && (
                       <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
                         {t("settings.backdropWin10Disabled")}
@@ -520,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label className="mb-1.5 block font-medium text-[var(--text-secondary)]">
                       {t("settings.motion")}
                     </label>
-                    <select
+                    <ZingSelect
                       value={draft.reduced_motion}
                       onChange={(e) =>
                         applyImmediateAppearance({
@@ -532,7 +533,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <option value="system">{t("settings.motionSystem")}</option>
                       <option value="never">{t("settings.motionNever")}</option>
                       <option value="always">{t("settings.motionAlways")}</option>
-                    </select>
+                    </ZingSelect>
                   </div>
 
                   <div>
@@ -540,7 +541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Globe className="h-3.5 w-3.5" />
                       {t("settings.language")}
                     </label>
-                    <select
+                    <ZingSelect
                       value={draft.locale}
                       onChange={(e) =>
                         applyImmediateAppearance({ locale: e.target.value as LocaleCode })
@@ -552,7 +553,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {loc.nativeLabel} ({loc.label})
                         </option>
                       ))}
-                    </select>
+                    </ZingSelect>
                   </div>
                 </div>
 
@@ -1173,7 +1174,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {t("settings.proxyMode")}
                   </div>
                   <div className="grid grid-cols-3 gap-2">
-                    <select
+                    <ZingSelect
                       value={proxyKind}
                       onChange={(e) => {
                         const kind = e.target.value as ProxyKind;
@@ -1200,7 +1201,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <option value="https">HTTPS</option>
                       <option value="socks4">SOCKS4</option>
                       <option value="socks5">SOCKS5</option>
-                    </select>
+                    </ZingSelect>
 
                     {proxyKind !== "system" && proxyKind !== "none" && (
                       <>
@@ -1313,7 +1314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="text-[12px] font-medium text-[var(--text-secondary)]">
                       {t("settings.torrentDefaultSeeding")}
                     </span>
-                    <select
+                    <ZingSelect
                       value={draft.torrent.default_seeding_policy.mode}
                       onChange={(e) =>
                         setDraft((d) => ({
@@ -1333,7 +1334,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <option value="seed_until_ratio">{t("torrent.seedingUntilRatio")}</option>
                       <option value="seed_until_time">{t("torrent.seedingUntilTime")}</option>
                       <option value="unlimited">{t("torrent.seedingUnlimited")}</option>
-                    </select>
+                    </ZingSelect>
                   </label>
 
                   {draft.torrent.default_seeding_policy.mode === "seed_until_ratio" && (
@@ -1690,7 +1691,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.2.0"}
+                        v{systemPing?.version ?? "1.2.11"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1703,7 +1704,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.2.0"}
+                      v{systemPing?.version ?? "1.2.11"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">

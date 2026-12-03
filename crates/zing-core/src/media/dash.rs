@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use url::Url;
@@ -91,8 +93,9 @@ struct SegmentListCfg {
 fn attr_str(e: &BytesStart<'_>, name: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        if key.eq_ignore_ascii_case(name) {
-            return Some(attr.value.as_ref().replace("&amp;", "&"));
+        if key.eq_ignore_ascii_case(name.as_bytes()) {
+            let val = String::from_utf8_lossy(attr.value.as_ref());
+            return Some(val.replace("&amp;", "&"));
         }
     }
     None
@@ -348,6 +351,13 @@ fn parse_rep_context(e: &BytesStart<'_>) -> RepContext {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SegmentExpansion<'a> {
+    All,
+    None,
+    Selected(&'a HashSet<String>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_representation(
     rep: &RepContext,
@@ -356,7 +366,7 @@ fn finalize_representation(
     mpd_base: Option<&str>,
     period_base: Option<&str>,
     eff_dur: Option<f64>,
-    expand_segments: bool,
+    expansion: SegmentExpansion<'_>,
     video_variants: &mut Vec<(MediaVideoVariant, DashRepresentation)>,
     audio_tracks: &mut Vec<(MediaAudioTrack, DashRepresentation)>,
     subtitle_tracks: &mut Vec<(MediaSubtitleTrack, DashRepresentation)>,
@@ -401,6 +411,11 @@ fn finalize_representation(
         .sum();
     let remaining_budget = MAX_GLOBAL_MPD_SEGMENTS.saturating_sub(allocated_segments);
 
+    let expand_segments = match expansion {
+        SegmentExpansion::All => true,
+        SegmentExpansion::None => false,
+        SegmentExpansion::Selected(ids) => ids.contains(&rep.id),
+    };
     let (init_url, segments) = if expand_segments && remaining_budget > 0 {
         let merged_tmpl =
             merge_segment_template(rep.seg_template.as_ref(), adapt.seg_template.as_ref());
@@ -489,19 +504,29 @@ fn finalize_representation(
 
 /// Parses an MPEG-DASH `.mpd` XML manifest, expanding all segment URLs.
 pub fn parse_mpd(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
-    parse_mpd_inner(base_url, xml, true)
+    parse_mpd_inner(base_url, xml, SegmentExpansion::All)
 }
 
 /// Parses an MPEG-DASH `.mpd` XML manifest for track/variant metadata only,
 /// skipping full segment URL expansion (avoids allocating up to 1M URLs during probe).
 pub fn parse_mpd_metadata_only(base_url: &str, xml: &str) -> Result<DashManifest, CoreError> {
-    parse_mpd_inner(base_url, xml, false)
+    parse_mpd_inner(base_url, xml, SegmentExpansion::None)
+}
+
+/// Parses an MPEG-DASH `.mpd` XML manifest, expanding segment URLs ONLY for the
+/// selected representation IDs (skipping unselected resolutions/audio tracks/subtitles).
+pub fn parse_mpd_for_representations(
+    base_url: &str,
+    xml: &str,
+    selected_ids: &HashSet<String>,
+) -> Result<DashManifest, CoreError> {
+    parse_mpd_inner(base_url, xml, SegmentExpansion::Selected(selected_ids))
 }
 
 fn parse_mpd_inner(
     base_url: &str,
     xml: &str,
-    expand_segments: bool,
+    expansion: SegmentExpansion<'_>,
 ) -> Result<DashManifest, CoreError> {
     let root_url = Url::parse(base_url)
         .map_err(|e| CoreError::Media(format!("invalid DASH URL '{base_url}': {e}")))?;
@@ -541,8 +566,7 @@ fn parse_mpd_inner(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let local = e.local_name().into_inner().to_owned();
-                match local.as_str() {
+                match std::str::from_utf8(e.local_name().into_inner()).unwrap_or("") {
                     "MPD" => {
                         if let Some(d) = attr_str(e, "mediaPresentationDuration") {
                             duration_seconds = parse_iso8601_duration(&d);
@@ -627,8 +651,7 @@ fn parse_mpd_inner(
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                let local = e.local_name().into_inner().to_owned();
-                match local.as_str() {
+                match std::str::from_utf8(e.local_name().into_inner()).unwrap_or("") {
                     "Representation" => {
                         let empty_rep = parse_rep_context(e);
                         let eff_dur = period_duration.or(duration_seconds);
@@ -639,7 +662,7 @@ fn parse_mpd_inner(
                             mpd_base.as_deref(),
                             period_base.as_deref(),
                             eff_dur,
-                            expand_segments,
+                            expansion,
                             &mut video_variants,
                             &mut audio_tracks,
                             &mut subtitle_tracks,
@@ -694,16 +717,16 @@ fn parse_mpd_inner(
                 }
             }
             Ok(Event::Text(ref t)) if reading_base_url => {
-                base_url_buf.push_str(t.as_ref());
+                base_url_buf.push_str(&String::from_utf8_lossy(t.as_ref()));
             }
             Ok(Event::CData(ref c)) if reading_base_url => {
-                base_url_buf.push_str(c.as_ref());
+                base_url_buf.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
             Ok(Event::GeneralRef(ref r)) if reading_base_url => {
                 if let Ok(Some(ch)) = r.resolve_char_ref() {
                     base_url_buf.push(ch);
                 } else {
-                    match r.as_ref() {
+                    match std::str::from_utf8(r.as_ref()).unwrap_or("") {
                         "amp" => base_url_buf.push('&'),
                         "lt" => base_url_buf.push('<'),
                         "gt" => base_url_buf.push('>'),
@@ -718,8 +741,7 @@ fn parse_mpd_inner(
                 }
             }
             Ok(Event::End(ref e)) => {
-                let local = e.local_name().into_inner().to_owned();
-                match local.as_str() {
+                match std::str::from_utf8(e.local_name().into_inner()).unwrap_or("") {
                     "BaseURL" => {
                         reading_base_url = false;
                         let val = base_url_buf.trim().to_string();
@@ -762,7 +784,7 @@ fn parse_mpd_inner(
                             mpd_base.as_deref(),
                             period_base.as_deref(),
                             eff_dur,
-                            expand_segments,
+                            expansion,
                             &mut video_variants,
                             &mut audio_tracks,
                             &mut subtitle_tracks,
@@ -1072,5 +1094,40 @@ mod tests {
         let m = parse_mpd("https://cdn.example/clearkey.mpd", xml_clearkey).expect("parse clearkey");
         assert!(m.drm_protected, "ClearKey MPD must be marked drm_protected");
         assert_eq!(m.drm_system.as_deref(), Some("ClearKey"));
+    }
+
+    #[test]
+    fn parse_mpd_for_representations_expands_only_selected_ids() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="v_$RepresentationID$_$Number$.m4s"/>
+      <Representation id="1080p" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028"/>
+      <Representation id="720p" bandwidth="2500000" width="1280" height="720" codecs="avc1.64001f"/>
+      <Representation id="480p" bandwidth="1000000" width="854" height="480" codecs="avc1.4d401f"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="a_$RepresentationID$_$Number$.m4s"/>
+      <Representation id="a_en" bandwidth="128000" codecs="mp4a.40.2"/>
+      <Representation id="a_es" bandwidth="128000" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let selected: HashSet<String> = ["720p".to_string(), "a_en".to_string()].into_iter().collect();
+        let m = parse_mpd_for_representations("https://cdn.example/manifest.mpd", xml, &selected)
+            .expect("selective MPD parse");
+
+        let v1080 = m.video_variants.iter().find(|(v, _)| v.variant_id == "1080p").unwrap();
+        let v720 = m.video_variants.iter().find(|(v, _)| v.variant_id == "720p").unwrap();
+        let v480 = m.video_variants.iter().find(|(v, _)| v.variant_id == "480p").unwrap();
+        assert!(v1080.1.segments.is_empty());
+        assert_eq!(v720.1.segments.len(), 5);
+        assert!(v480.1.segments.is_empty());
+
+        let a_en = m.audio_tracks.iter().find(|(a, _)| a.track_id == "a_en").unwrap();
+        let a_es = m.audio_tracks.iter().find(|(a, _)| a.track_id == "a_es").unwrap();
+        assert_eq!(a_en.1.segments.len(), 5);
+        assert!(a_es.1.segments.is_empty());
     }
 }

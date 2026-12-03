@@ -26,6 +26,7 @@ import { formatBytes, formatInfoHashShort } from "../lib/format";
 import { api, isTauriRuntime } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
+import { ZingSelect } from "./ZingSelect";
 
 export interface TorrentPromptRequest {
   input?: string;
@@ -204,7 +205,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
     preview?.disk_free_bytes != null && selectedBytes > preview.disk_free_bytes;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div className="zing-modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
       <motion.div
         role="dialog"
         aria-modal="true"
@@ -213,7 +214,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
         transition={silk}
-        className="flex max-h-[88vh] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+        className="zing-modal flex max-h-[88vh] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
@@ -397,7 +398,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                     <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
                       {t("addModal.queue")}
                     </span>
-                    <select
+                    <ZingSelect
                       value={queueId}
                       onChange={(e) => setQueueId(e.target.value)}
                       className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -407,7 +408,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                           {q.name}
                         </option>
                       ))}
-                    </select>
+                    </ZingSelect>
                   </label>
                 </div>
 
@@ -417,7 +418,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                     <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
                       {t("torrent.seedingPolicy")}
                     </span>
-                    <select
+                    <ZingSelect
                       value={seedingPolicy.mode}
                       onChange={(e) =>
                         setSeedingPolicy((p) => ({
@@ -431,7 +432,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                       <option value="seed_until_ratio">{t("torrent.seedingUntilRatio")}</option>
                       <option value="seed_until_time">{t("torrent.seedingUntilTime")}</option>
                       <option value="unlimited">{t("torrent.seedingUnlimited")}</option>
-                    </select>
+                    </ZingSelect>
                   </label>
 
                   {seedingPolicy.mode === "seed_until_ratio" && (

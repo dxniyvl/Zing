@@ -155,6 +155,7 @@ async fn cli_forwards_idm_flags_over_named_pipe_to_running_daemon() {
     engine.shutdown_graceful().await;
 }
 
+#[cfg(feature = "in-process-engine")]
 #[tokio::test]
 async fn cli_headless_queues_with_slash_a_and_starts_main_queue_with_slash_s() {
     let payload: Vec<u8> = (0..600_000u32).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
@@ -672,31 +673,36 @@ async fn cli_torrent_preview_and_loopback_wait_exits_at_completed_without_blocki
     let torrent_path = tmp.path().join("cli_pack.torrent");
     std::fs::write(&torrent_path, &torrent_bytes).expect("write .torrent");
 
-    // 1. Headless `torrent-preview <local.torrent>`
     let unused_pipe = format!(r"\\.\pipe\zing-cli-unused-{}", Uuid::now_v7());
-    let preview_db = tmp.path().join("preview_data").join("preview.db");
-    let preview_args = parse_cli_args([
-        "zing",
-        "--pipe",
-        &unused_pipe,
-        "--db",
-        &preview_db.to_string_lossy(),
-        "torrent-preview",
-        &torrent_path.to_string_lossy(),
-    ])
-    .expect("parse headless torrent-preview");
-    let preview_out = execute_cli(preview_args)
-        .await
-        .expect("headless torrent-preview");
-    match preview_out {
-        CliOutcome::TorrentPreviewed(p) => {
-            assert_eq!(p.info_hash, info_hash);
-            assert_eq!(p.name, "cli_pack");
-            assert_eq!(p.files.len(), 2);
-            assert_eq!(p.total_bytes, 32_768);
+    // 1. Headless `torrent-preview <local.torrent>` (only when `in-process-engine` is enabled)
+    #[cfg(feature = "in-process-engine")]
+    {
+        let preview_db = tmp.path().join("preview_data").join("preview.db");
+        let preview_args = parse_cli_args([
+            "zing",
+            "--pipe",
+            &unused_pipe,
+            "--db",
+            &preview_db.to_string_lossy(),
+            "torrent-preview",
+            &torrent_path.to_string_lossy(),
+        ])
+        .expect("parse headless torrent-preview");
+        let preview_out = execute_cli(preview_args)
+            .await
+            .expect("headless torrent-preview");
+        match preview_out {
+            CliOutcome::TorrentPreviewed(p) => {
+                assert_eq!(p.info_hash, info_hash);
+                assert_eq!(p.name, "cli_pack");
+                assert_eq!(p.files.len(), 2);
+                assert_eq!(p.total_bytes, 32_768);
+            }
+            other => panic!("expected TorrentPreviewed, got {other:?}"),
         }
-        other => panic!("expected TorrentPreviewed, got {other:?}"),
     }
+    #[cfg(not(feature = "in-process-engine"))]
+    let _ = &unused_pipe;
 
     // 2. Spin up isolated seeder DownloadEngine + isolated daemon DownloadEngine.
     let seeder_dl = tmp.path().join("seeder_dl");
@@ -880,55 +886,60 @@ async fn cli_torrent_preview_and_loopback_wait_exits_at_completed_without_blocki
     );
 
     // 4. Headless download via positional `.torrent` + `--no-seed` exits cleanly at Completed.
-    let headless_dl = tmp.path().join("headless_dl");
-    let headless_db = tmp.path().join("headless_data").join("headless.db");
-    let headless_engine_pre = DownloadEngine::new(EngineConfig::new(
-        headless_db.clone(),
-        headless_dl.clone(),
-    ))
-    .expect("preconfig headless");
-    headless_engine_pre
-        .update_settings_async(serde_json::json!({
-            "auto_route_categories": false,
-            "torrent": { "enable_dht": false, "enable_pex": false, "enable_upnp": false }
-        }))
-        .await
-        .expect("settings headless");
-    headless_engine_pre.shutdown_graceful().await;
-    drop(headless_engine_pre);
+    #[cfg(feature = "in-process-engine")]
+    {
+        let headless_dl = tmp.path().join("headless_dl");
+        let headless_db = tmp.path().join("headless_data").join("headless.db");
+        let headless_engine_pre = DownloadEngine::new(EngineConfig::new(
+            headless_db.clone(),
+            headless_dl.clone(),
+        ))
+        .expect("preconfig headless");
+        headless_engine_pre
+            .update_settings_async(serde_json::json!({
+                "auto_route_categories": false,
+                "torrent": { "enable_dht": false, "enable_pex": false, "enable_upnp": false }
+            }))
+            .await
+            .expect("settings headless");
+        headless_engine_pre.shutdown_graceful().await;
+        drop(headless_engine_pre);
 
-    let headless_args = parse_cli_args([
-        "zing",
-        &torrent_path.to_string_lossy(),
-        "--path",
-        &headless_dl.to_string_lossy(),
-        "--no-seed",
-        "--sequential",
-        "--files",
-        "0",
-        "--timeout",
-        "20",
-        "--pipe",
-        &unused_pipe,
-        "--db",
-        &headless_db.to_string_lossy(),
-    ])
-    .expect("parse headless positional torrent");
-    let headless_out = execute_cli(headless_args)
-        .await
-        .expect("headless torrent transfer");
-    assert!(matches!(
-        headless_out,
-        CliOutcome::ExecutedHeadless {
-            final_state: Some(DownloadState::Completed),
-            ..
-        }
-    ));
-    assert_eq!(
-        compute_sha256_file(&headless_dl.join("cli_pack").join("alpha.bin"))
-            .expect("sha headless alpha"),
-        expected_alpha_sha
-    );
+        let headless_args = parse_cli_args([
+            "zing",
+            &torrent_path.to_string_lossy(),
+            "--path",
+            &headless_dl.to_string_lossy(),
+            "--no-seed",
+            "--sequential",
+            "--files",
+            "0",
+            "--timeout",
+            "20",
+            "--pipe",
+            &unused_pipe,
+            "--db",
+            &headless_db.to_string_lossy(),
+        ])
+        .expect("parse headless positional torrent");
+        let headless_out = execute_cli(headless_args)
+            .await
+            .expect("headless torrent transfer");
+        assert!(matches!(
+            headless_out,
+            CliOutcome::ExecutedHeadless {
+                final_state: Some(DownloadState::Completed),
+                ..
+            }
+        ));
+        assert_eq!(
+            compute_sha256_file(&headless_dl.join("cli_pack").join("alpha.bin"))
+                .expect("sha headless alpha"),
+            expected_alpha_sha
+        );
+    }
+    #[cfg(not(feature = "in-process-engine"))]
+    let _ = expected_alpha_sha;
 
     shutdown.cancel();
     let _ = srv_handle.await;
@@ -1022,30 +1033,33 @@ async fn p2_3_cli_headless_limit_derived_pipe_add_only_wait_and_quit_on_failure(
     );
 
     // 2. Standalone `--limit` in Headless mode persists global_speed_limit_bps into state.db
-    let lim_args = parse_cli_args([
-        "zing",
-        "--limit",
-        "1M",
-        "--db",
-        &db_a.to_string_lossy(),
-    ])
-    .expect("parse limit args");
-    let lim_out = execute_cli(lim_args)
-        .await
-        .expect("headless --limit persists setting");
-    assert!(matches!(
-        lim_out,
-        CliOutcome::ExecutedHeadless {
-            download_id: None,
-            ..
-        }
-    ));
-    let check_engine =
-        DownloadEngine::new(EngineConfig::new(db_a.clone(), tmp.path().to_path_buf()))
-            .expect("reopen db_a");
-    let settings = check_engine.get_settings_async().await.expect("get settings");
-    assert_eq!(settings.global_speed_limit_bps, Some(1_048_576));
-    check_engine.shutdown_graceful().await;
+    #[cfg(feature = "in-process-engine")]
+    {
+        let lim_args = parse_cli_args([
+            "zing",
+            "--limit",
+            "1M",
+            "--db",
+            &db_a.to_string_lossy(),
+        ])
+        .expect("parse limit args");
+        let lim_out = execute_cli(lim_args)
+            .await
+            .expect("headless --limit persists setting");
+        assert!(matches!(
+            lim_out,
+            CliOutcome::ExecutedHeadless {
+                download_id: None,
+                ..
+            }
+        ));
+        let check_engine =
+            DownloadEngine::new(EngineConfig::new(db_a.clone(), tmp.path().to_path_buf()))
+                .expect("reopen db_a");
+        let settings = check_engine.get_settings_async().await.expect("get settings");
+        assert_eq!(settings.global_speed_limit_bps, Some(1_048_576));
+        check_engine.shutdown_graceful().await;
+    }
 
     // 3. `--add-only` + `--wait` without `--start-main-queue` fails cleanly upfront
     let bad_combo = parse_cli_args([

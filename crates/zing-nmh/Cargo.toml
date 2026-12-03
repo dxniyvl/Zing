@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "zing-nmh"
 path = "src/main.rs"
 
-[[bin]]
-name = "idm-native-host"
-path = "src/bin/idm_native_host.rs"
-
 [dependencies]
 zing-ipc.workspace = true
 
@@ -25,7 +21,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.44", default-features = false, features = ["rt", "io-std", "io-util", "net", "time", "macros"] }
+tokio = { version = "1.44", default-features = false, features = ["rt", "io-std", "io-util", "net", "sync", "time", "macros"] }
 uuid.workspace = true
 zeroize.workspace = true
 

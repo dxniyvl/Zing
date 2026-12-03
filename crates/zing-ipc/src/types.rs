@@ -784,6 +784,7 @@ pub struct TorrentInspectorDetail {
     pub magnet_uri: Option<String>,
     pub piece_count: u32,
     pub piece_length: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub piece_states: Vec<u8>,
     pub files: Vec<TorrentFileInfo>,
     pub peers: Vec<TorrentPeerInfo>,

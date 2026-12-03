@@ -79,7 +79,13 @@ fn classify_pipe_peer(
         .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let same_install_dir = match (server_dir.as_deref(), canon_exe.parent()) {
-        (Some(srv_d), Some(peer_d)) => srv_d == peer_d,
+        (Some(srv_d), Some(peer_d)) => {
+            srv_d == peer_d
+                || std::fs::canonicalize(srv_d.join("bin"))
+                    .ok()
+                    .as_deref()
+                    == Some(peer_d)
+        }
         _ => false,
     };
     if !same_install_dir {
@@ -1386,16 +1392,18 @@ pub async fn dispatch_rpc(
                 headers: HashMap<String, String>,
                 cookies: Vec<CookieSpec>,
                 proxy: Option<ProxyConfig>,
+                ephemeral_session: bool,
             }
             let p: TorrentPreviewParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
             let preview = engine
-                .preview_torrent_async(
+                .preview_torrent_with_options_async(
                     p.input.or(p.url),
                     p.torrent_base64,
                     p.headers,
                     p.cookies,
                     p.proxy,
+                    p.ephemeral_session,
                 )
                 .await
                 .map_err(core_err_to_rpc)?;

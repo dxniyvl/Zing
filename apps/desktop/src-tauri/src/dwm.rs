@@ -218,10 +218,6 @@ pub fn apply_window_material_with_env(
             apply_dwm_attributes(raw_hwnd, is_dark, is_basket);
         }
 
-        // Clear prior vibrancy cleanly before applying new material.
-        let _ = window_vibrancy::clear_mica(window);
-        let _ = window_vibrancy::clear_acrylic(window);
-
         let applied_backdrop = match effective_backdrop {
             "mica" => {
                 if window_vibrancy::apply_mica(window, Some(is_dark)).is_ok() {
@@ -232,9 +228,9 @@ pub fn apply_window_material_with_env(
             }
             "acrylic" => {
                 let tint = if is_dark {
-                    Some((18, 18, 22, 185))
+                    Some((18, 18, 22, 155))
                 } else {
-                    Some((246, 246, 248, 200))
+                    Some((246, 246, 248, 170))
                 };
                 if window_vibrancy::apply_acrylic(window, tint).is_ok() {
                     "acrylic"
@@ -244,6 +240,22 @@ pub fn apply_window_material_with_env(
             }
             _ => "solid",
         };
+
+        if applied_backdrop == "solid" {
+            let _ = window_vibrancy::clear_mica(window);
+            let _ = window_vibrancy::clear_acrylic(window);
+        }
+
+        if let Ok(hwnd) = window.hwnd() {
+            extend_dwm_frame(hwnd.0, applied_backdrop != "solid");
+        }
+
+        let bg_color = match (applied_backdrop, is_dark) {
+            ("solid", true) => tauri::window::Color(9, 9, 11, 255),
+            ("solid", false) => tauri::window::Color(250, 250, 250, 255),
+            _ => tauri::window::Color(0, 0, 0, 0),
+        };
+        let _ = window.set_background_color(Some(bg_color));
 
         AppearanceState {
             effective_theme: effective_theme.to_string(),
@@ -501,6 +513,33 @@ fn apply_dwm_attributes(hwnd: windows_sys::Win32::Foundation::HWND, is_dark: boo
             (&corner_pref as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
+    }
+}
+
+#[cfg(windows)]
+fn extend_dwm_frame(hwnd: windows_sys::Win32::Foundation::HWND, extend: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+    use windows_sys::Win32::UI::Controls::MARGINS;
+
+    let margins = if extend {
+        MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        }
+    } else {
+        MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        }
+    };
+    // SAFETY: `margins` is a valid stack-allocated `MARGINS` struct passed to `DwmExtendFrameIntoClientArea`
+    // for a live HWND owned by the desktop shell.
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 }
 

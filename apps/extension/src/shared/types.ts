@@ -28,6 +28,10 @@ export interface PageLinkItem {
 
 export type DesktopConnectionState = "connected" | "desktop_closed" | "host_missing";
 
+export type ExtensionMediaSummary = MediaManifestSummary & {
+  probing?: boolean;
+};
+
 export interface PopupState {
   config: ExtensionConfig;
   currentHost: string | null;
@@ -37,7 +41,7 @@ export interface PopupState {
   connectionState: DesktopConnectionState;
   desktop: ExtStatusResult | null;
   refreshWatchers: LinkRefreshWatcherInfo[];
-  mediaStreams?: MediaManifestSummary[];
+  mediaStreams?: ExtensionMediaSummary[];
 }
 
 export type ExtensionMessage =
@@ -53,11 +57,16 @@ export type ExtensionMessage =
   | { type: "send_batch_links"; urls: string[]; tabUrl?: string | null }
   | {
       type: "media_streams_updated";
-      streams: MediaManifestSummary[];
+      streams: ExtensionMediaSummary[];
       accentHex?: string;
       theme?: string;
     }
-  | { type: "get_tab_media_streams" }
+  | {
+      type: "get_tab_media_streams";
+      resolvedUrl?: string;
+      title?: string;
+      hasVideo?: boolean;
+    }
   | {
       type: "download_media_stream";
       url: string;
@@ -66,4 +75,10 @@ export type ExtensionMessage =
       filename?: string;
     }
   | { type: "dismiss_media_pill_site"; host: string }
-  | { type: "page_url_changed"; url: string; title?: string };
+  | {
+      type: "page_url_changed";
+      url: string;
+      title?: string;
+      resolvedUrl?: string;
+      hasVideo?: boolean;
+    };

@@ -22,7 +22,15 @@ describe("desktop media & playlist URL classification parity", () => {
       "https://twitter.com/user/status/1234567890",
       "https://rumble.com/v1abcde-title.html",
       "https://odysee.com/@channel/video-slug",
+      "https://www.instagram.com/reel/Cx9AbCdEfGh/?igsh=abc",
+      "https://www.instagram.com/reels/Cx9AbCdEfGh/",
+      "https://www.instagram.com/p/Cx9AbCdEfGh/",
+      "https://www.instagram.com/tv/Cx9AbCdEfGh/",
+      "https://www.instagram.com/stories/natgeo/34567890123/",
+      "https://instagr.am/p/Cx9AbCdEfGh/",
       "https://clips.twitch.tv/FunClipSlug",
+      "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing",
+      "https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz",
       "https://cdn.example.com/live/master.m3u8",
       "https://cdn.example.com/vod/manifest.mpd",
     ];
@@ -37,6 +45,12 @@ describe("desktop media & playlist URL classification parity", () => {
       "https://soundcloud.com/discover/sets",
       "https://clips.twitch.tv/",
       "https://www.youtube.com/results?search_query=rust",
+      "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp",
+      "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOp",
+      "https://www.instagram.com/",
+      "https://www.instagram.com/reels/",
+      "https://www.instagram.com/reels/audio/123456789/",
+      "https://www.instagram.com/explore/",
     ];
     for (const u of negative) {
       expect(looksLikeMediaManifestUrl(u), u).toBe(false);

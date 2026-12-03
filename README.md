@@ -24,7 +24,7 @@
 
 ### Download
 
-<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.0_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing-v1.2.0-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
+<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.11_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.11_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing-v1.2.11-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
 
 <br />
 
@@ -41,7 +41,7 @@
 - **Dynamic work-stealing & dual HTTP stack:** Uses dedicated HTTP/1.1 connections per segment plus a 60s DNS cache and automatically bisects stalled (`>= 2 s`) ranges on `4 KiB` boundaries so slow TCP tails never bottleneck downloads.
 - **Crash-safe resume & expired-link refresh:** Checkpoints segment offsets to SQLite WAL every second, validates `If-Range` / `ETag`, and recovers expired `401`/`403`/`410` links with a mandatory 64-byte canary integrity check.
 - **Integrated BitTorrent & Magnet client:** Statically linked `librqbit` v9.1 (`rust-tls`, lazy startup with zero idle overhead) with selective file picking, DHT/PEX/UPnP, sequential mode, live piece/peer inspector, seeding policies, and `.torrent`/`magnet:` associations.
-- **Download YouTube, HLS & DASH videos:** Save 4K/1080p60 streams, playlists, subtitles, or MP3/M4A audio via the in-page **Floating Video Pill** or **Add URL**, with AES-128 HLS decryption and explicit DRM detection.
+- **Download YouTube, Instagram, HLS & DASH videos:** Save 4K/1080p60 streams, Instagram Reels/Posts/Stories, playlists, subtitles, or MP3/M4A audio via the in-page **Floating Video Pill** or **Add URL**, with AES-128 HLS decryption and explicit DRM detection.
 - **Full FTP/FTPS & proxy failover:** Implicit/Explicit FTPS (`AUTH TLS` over `rustls`), Passive/Active modes, HTTP/HTTPS/SOCKS4/SOCKS5/System proxy support with backup proxy failover, and Basic/Digest (`MD5`/`SHA-256`) auth.
 - **Automatic browser capture (`< 5 ms`):** Chrome, Edge, Brave, and Firefox extensions hand off cookies and headers over `zing-nmh.exe`, silently wake Zing in `--background` when closed, and keep Incognito sessions strictly in RAM.
 - **Preview remote ZIP / ZIP64 archives:** Inspect files inside remote `.zip` archives over HTTP Range requests (`< 5%` fetched) and extract only selected entries with Zip-Slip and CRC-32 protection.
@@ -136,7 +136,7 @@
 
 1. **Zero-Lock Hot Path & `mimalloc` Memory Allocator**
    - Uses `mimalloc` (`MiMalloc`) as the process-wide Rust allocator to eliminate multi-threaded heap contention across concurrent HTTP, BitTorrent, and Tokio tasks.
-   - Release builds compile with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and stripped symbols—while `zing-nmh.exe` builds with `opt-level = "z"` for `< 5 ms` browser cold starts.
+   - Release builds compile with `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and stripped symbols—while `zing-nmh.exe` and `idmctl.exe` build with `opt-level = "z"` for tiny footprints and `< 5 ms` browser cold starts.
    - Tokio runtime is tuned (`worker_threads = min(4, cores)`, `max_blocking_threads = 64`, `1 MiB` thread stacks, `15 s` keep-alive) to avoid excessive thread stacks on high-core CPUs while overlapping disk I/O across concurrent 32-segment downloads.
 
 2. **Overlapped Sparse Disk I/O & Corruption Guards**
@@ -145,7 +145,7 @@
    - On resume, `validate_persisted_segments` verifies contiguous, non-overlapping segment coverage against the actual `.zingpart` length on disk so truncated temp files never cause silent zero-filled corruption.
 
 3. **Dedicated SQLite WAL Actor & Read Pool**
-   - All writes serialize through a single dedicated OS thread (`zing-sqlite-writer`, bounded `256`-item semaphore) in WAL mode (`synchronous = NORMAL`, `journal_size_limit = 8 MiB`, `mmap_size = 8 MiB`, `cache_size = -2000`), paired with a separate `SQLITE_OPEN_READ_ONLY` connection pool—Tokio async tasks never stall on SQLite locks.
+   - All writes serialize through a single dedicated OS thread (`zing-sqlite-writer`, bounded `256`-item semaphore) in WAL mode (`synchronous = NORMAL`, `journal_size_limit = 8 MiB`, `mmap_size = 0`, `auto_vacuum = INCREMENTAL`, `cache_size = -2000`), paired with a separate `SQLITE_OPEN_READ_ONLY` connection pool—Tokio async tasks never stall on SQLite locks.
    - Segment progress checkpoints in batched transactions every `1000 ms` (and immediately on pause/shutdown), bounding crash re-download loss to `< 1 s` while pruning WAL cleanly (`PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;`) on exit.
 
 4. **Adaptive WebView2 Lifecycle & Memory Reclaim**
@@ -177,19 +177,19 @@ Switch between **Dark**, **Light**, and **Follow System** modes, pick native Win
 
 ## Installation (Windows 10/11 x64)
 
-Grab the latest build from the **[GitHub Releases page][release-url]**. Every desktop package includes `zing-desktop.exe`, CLI tools (`zing.exe`, `idmctl.exe`), the Native Messaging Host (`zing-nmh.exe`, `idm-native-host.exe`), bundled `tools\` (stripped FFmpeg + QuickJS-NG), and the Chrome/Firefox extensions (`extension\`).
+Grab the latest build from the **[GitHub Releases page][release-url]**. Every desktop package includes `zing-desktop.exe`, CLI tools (`zing.exe`, `idmctl.exe`), the Native Messaging Host (`zing-nmh.exe`), bundled `tools\` (stripped FFmpeg + QuickJS-NG), and the Chrome/Firefox extensions (`extension\`).
 
 | Package | File | Best For | Notes |
 | :--- | :--- | :--- | :--- |
-| **NSIS Setup** *(Recommended)* | `Zing_1.2.0_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller, supports in-app auto-updates. |
-| **MSI Installer** | `Zing_1.2.0_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
-| **Portable ZIP** | `Zing-v1.2.0-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, torrents, and logs stay in `.\data\`. |
+| **NSIS Setup** *(Recommended)* | `Zing_1.2.11_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller, supports in-app auto-updates. |
+| **MSI Installer** | `Zing_1.2.11_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
+| **Portable ZIP** | `Zing-v1.2.11-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, torrents, and logs stay in `.\data\`. |
 
 > [!NOTE]
 > **Windows SmartScreen & Checksum Verification**
 > Zing is an unsigned open-source indie release, so Windows SmartScreen may show a "Windows protected your PC" prompt on first launch. Verify your file against `SHA256SUMS.txt` from the release page in PowerShell:
 > ```powershell
-> Get-FileHash .\Zing_1.2.0_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Zing_1.2.11_x64-setup.exe -Algorithm SHA256
 > ```
 > After confirming the hash matches, click **More info** -> **Run anyway**.
 
@@ -213,26 +213,26 @@ Zing ships ready for HLS/DASH remuxing and YouTube JavaScript challenge solving 
 
 ## Browser Extension & Native Messaging
 
-Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.2.0-chrome.zip`, `Zing-Extension-v1.2.0-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
+Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.2.11-chrome.zip`, `Zing-Extension-v1.2.11-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
 
 ### 1. Load the Extension
 
 - **Chrome / Edge / Brave (Manifest V3):**
-  1. Extract `Zing-Extension-v1.2.0-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
+  1. Extract `Zing-Extension-v1.2.11-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
   2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
   3. Click **Load unpacked** and select the folder containing `manifest.json`.
   4. The manifest embeds a fixed public key, so Chromium browsers automatically assign the canonical ID `flenmfgcogbmkpkofogapodpcohdbjhf`.
 
 - **Firefox (140+):**
-  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.2.0-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
-  - **Unsigned testing (temporary):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `extension\firefox\manifest.json`.
+  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.2.11-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
+  - **Unsigned testing (temporary):** Extract `Zing-Extension-v1.2.11-firefox.xpi` (or `extension\zing-extension-firefox.xpi`) to a temporary folder, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `manifest.json`.
 
 ### 2. Connect Native Messaging in Zing
 
 1. Open Zing and click **Settings** in the toolbar.
 2. Go to **General -> Browser Integration (Native Messaging)** and click **Install**.
 3. Zing writes the manifests and per-user `HKCU` registry entries (`com.zing.nmh`) for Chrome, Edge, Brave, and Firefox and shows green checkmarks for each browser.
-4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.2.0` (or `Connected · N active`), synced to your desktop theme and accent color.
+4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.2.11` (or `Connected · N active`), synced to your desktop theme and accent color.
 
 <details>
   <summary>Troubleshooting: Extension shows "Desktop offline (install host)"</summary>

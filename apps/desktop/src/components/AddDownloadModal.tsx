@@ -35,6 +35,7 @@ import { looksLikeMediaManifestUrl, looksLikePlaylistUrl } from "../lib/mediaUrl
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 import type { TorrentPromptRequest } from "./TorrentPreviewModal";
+import { ZingSelect } from "./ZingSelect";
 
 interface AddDownloadModalProps {
   initialUrl?: string;
@@ -339,7 +340,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     (playlist != null && selectedPlaylistIndices.size === 0);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div className="zing-modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
       <motion.div
         role="dialog"
         aria-modal="true"
@@ -348,7 +349,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 6, transition: exit }}
         transition={silk}
-        className="flex max-h-[88vh] w-full max-w-[600px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+        className="zing-modal flex max-h-[88vh] w-full max-w-[600px] flex-col overflow-hidden rounded-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
@@ -517,7 +518,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                       <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                         {t("addModal.mediaContainer")}
                       </label>
-                      <select
+                      <ZingSelect
                         value={mediaContainer}
                         onChange={(e) => handleContainerChange(e.target.value as MediaContainer)}
                         className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -526,7 +527,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                         <option value="mkv">MKV (Video)</option>
                         <option value="m4a">M4A (Audio Only)</option>
                         <option value="mp3">MP3 (Audio Only)</option>
-                      </select>
+                      </ZingSelect>
                     </div>
 
                     {!isAudioOnly && mediaManifest.video_variants.length > 0 && (
@@ -534,7 +535,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                         <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                           {t("addModal.mediaQuality")}
                         </label>
-                        <select
+                        <ZingSelect
                           value={selectedVariantId}
                           onChange={(e) => setSelectedVariantId(e.target.value)}
                           className="font-telemetry w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -544,7 +545,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                               {formatVariantOption(v)}
                             </option>
                           ))}
-                        </select>
+                        </ZingSelect>
                       </div>
                     )}
                   </div>
@@ -554,7 +555,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                       <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                         {t("addModal.mediaAudio")}
                       </label>
-                      <select
+                      <ZingSelect
                         value={selectedAudioId}
                         onChange={(e) => setSelectedAudioId(e.target.value)}
                         className="font-telemetry w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -567,7 +568,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                             {a.acodec ? ` (${a.acodec})` : ""}
                           </option>
                         ))}
-                      </select>
+                      </ZingSelect>
                     </div>
                   )}
 
@@ -640,7 +641,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 <label className="text-[11px] font-medium text-[var(--text-secondary)]">
                   {t("addModal.mediaContainer")}:
                 </label>
-                <select
+                <ZingSelect
                   value={mediaContainer}
                   onChange={(e) => handleContainerChange(e.target.value as MediaContainer)}
                   className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)]"
@@ -649,7 +650,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                   <option value="mkv">MKV (Best Video)</option>
                   <option value="m4a">M4A (Audio Only)</option>
                   <option value="mp3">MP3 (Audio Only)</option>
-                </select>
+                </ZingSelect>
               </div>
 
               <div className="max-h-[190px] space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1.5">
@@ -710,7 +711,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 <label className="mb-1 block font-medium text-[var(--text-secondary)]">
                   {t("addModal.category")}
                 </label>
-                <select
+                <ZingSelect
                   value={category}
                   onChange={(e) => setCategory(e.target.value as CategoryKind)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -720,7 +721,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                       {t(`category.${c}` as const)}
                     </option>
                   ))}
-                </select>
+                </ZingSelect>
               </div>
             </div>
           )}
@@ -753,7 +754,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               <label className="mb-1 block font-medium text-[var(--text-secondary)]">
                 {t("addModal.queue")}
               </label>
-              <select
+              <ZingSelect
                 value={queueId}
                 onChange={(e) => setQueueId(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -763,7 +764,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                     {q.name}
                   </option>
                 ))}
-              </select>
+              </ZingSelect>
             </div>
 
             <div>
@@ -784,7 +785,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               <label className="mb-1 block font-medium text-[var(--text-secondary)]">
                 {t("addModal.conflict")}
               </label>
-              <select
+              <ZingSelect
                 value={conflictPolicy}
                 onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -792,7 +793,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 <option value="auto_rename">{t("addModal.conflictAutoRename")}</option>
                 <option value="overwrite">{t("addModal.conflictOverwrite")}</option>
                 <option value="resume_existing">{t("addModal.conflictResume")}</option>
-              </select>
+              </ZingSelect>
             </div>
           </div>
 
@@ -803,14 +804,14 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 {t("addModal.checksum")}
               </label>
               <div className="flex items-center gap-2">
-                <select
+                <ZingSelect
                   value={checksumAlgo}
                   onChange={(e) => setChecksumAlgo(e.target.value as "sha256" | "md5")}
                   className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
                 >
                   <option value="sha256">SHA-256</option>
                   <option value="md5">MD5</option>
-                </select>
+                </ZingSelect>
                 <input
                   type="text"
                   value={checksumHex}

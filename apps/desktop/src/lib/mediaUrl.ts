@@ -130,6 +130,46 @@ export function looksLikeMediaManifestUrl(raw: string): boolean {
     if (host === "odysee.com" || host.endsWith(".odysee.com")) {
       return path.split("/").filter(Boolean).length >= 2;
     }
+    if (host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am") {
+      const segs = path.split("/").filter(Boolean);
+      if (segs.length < 2) return false;
+      const first = segs[0];
+      if (first === "reel" || first === "p" || first === "tv") return true;
+      if (first === "reels" && segs[1] !== "audio") return true;
+      if (first === "stories" && segs.length >= 3) return true;
+      if (
+        segs.length >= 3 &&
+        (segs[1] === "reel" ||
+          (segs[1] === "reels" && segs[2] !== "audio") ||
+          segs[1] === "p" ||
+          segs[1] === "tv")
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (host === "drive.google.com" || host === "docs.google.com") {
+      const segs = u.pathname.split("/").filter(Boolean);
+      let offset = 0;
+      if (segs.length >= 2 && segs[0].toLowerCase() === "u" && /^\d+$/.test(segs[1])) {
+        offset = 2;
+      } else if (segs.length >= 2 && segs[0].toLowerCase() === "a" && segs[1].length > 0) {
+        offset = 2;
+      }
+      const tail = segs.slice(offset);
+      if (
+        tail.length >= 3 &&
+        tail[0].toLowerCase() === "file" &&
+        tail[1].toLowerCase() === "d" &&
+        /^[a-zA-Z0-9_-]{10,}$/.test(tail[2]) &&
+        (tail.length === 3 || /^(?:view|preview|edit)$/i.test(tail[3]))
+      ) {
+        return true;
+      }
+      if (host === "drive.google.com" && tail.length === 1 && tail[0].toLowerCase() === "open") {
+        return /^[a-zA-Z0-9_-]{10,}$/.test((u.searchParams.get("id") ?? "").trim());
+      }
+    }
     return false;
   } catch {
     return false;

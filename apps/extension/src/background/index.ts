@@ -13,10 +13,14 @@ import type {
   MediaManifestSummary,
 } from "@zing/protocol";
 import {
+  buildFallbackExtractorSummary,
   buildFallbackManifestSummary,
   classifyMediaRequest,
   inferProgressiveExtension,
   isExtractorWatchUrl,
+  isGenericMediaTitle,
+  isInstagramCdnHost,
+  isInstagramHost,
   normalizeExtractorWatchUrl,
   parseContentRangeTotalBytes,
 } from "../shared/media-sniffer";
@@ -33,6 +37,7 @@ import type {
   BypassModifier,
   DesktopConnectionState,
   ExtensionConfig,
+  ExtensionMediaSummary,
   ExtensionMessage,
   PageLinkItem,
   PopupState,
@@ -74,11 +79,15 @@ const TAB_MEDIA_SESSION_KEY = "zing.ext.tab_media";
 const EXT_STATE_SESSION_KEY = "zing.ext.session_state";
 const modifierHeldByTab = new Map<number, { held: boolean; modifier: BypassModifier }>();
 const processedDownloadIds = new Set<number>();
-const mediaStreamsByTab = new Map<number, Map<string, MediaManifestSummary>>();
+const mediaStreamsByTab = new Map<number, Map<string, ExtensionMediaSummary>>();
 const incognitoTabIds = new Set<number>();
 const normalTabIds = new Set<number>();
 const mediaMimeByUrl = new Map<string, { mime: string; tabId: number }>();
 const inFlightMediaKeys = new Set<string>();
+const activeExtractorTargetByTab = new Map<number, string>();
+const igProbeTimersByTab = new Map<number, ReturnType<typeof setTimeout>>();
+const captionHintsByTabUrl = new Map<string, string>();
+const INSTAGRAM_PROBE_DEBOUNCE_MS = 450;
 let mediaSessionHydrated = false;
 let extSessionHydrated = false;
 let cachedDesktopTheme = "system";
@@ -231,12 +240,16 @@ function persistTabMediaStreams(): Promise<void> {
         flush();
         return;
       }
-      const serialized: Record<string, Array<[string, MediaManifestSummary]>> = {};
+      const serialized: Record<string, Array<[string, ExtensionMediaSummary]>> = {};
       for (const [tabId, map] of mediaStreamsByTab.entries()) {
         // Never persist Incognito / Private Window media URLs or titles into browser.storage.session.
         if (incognitoTabIds.has(tabId)) continue;
         if (map.size > 0) {
-          serialized[String(tabId)] = Array.from(map.entries());
+          serialized[String(tabId)] = Array.from(map.entries()).map(([k, v]) => {
+            if (!v.probing) return [k, v];
+            const { probing: _ignored, ...rest } = v;
+            return [k, rest];
+          });
         }
       }
       session
@@ -248,9 +261,9 @@ function persistTabMediaStreams(): Promise<void> {
 }
 
 function addStreamToTabMap(
-  tabMap: Map<string, MediaManifestSummary>,
+  tabMap: Map<string, ExtensionMediaSummary>,
   url: string,
-  summary: MediaManifestSummary
+  summary: ExtensionMediaSummary
 ) {
   tabMap.set(url, summary);
   while (tabMap.size > MAX_STREAMS_PER_TAB) {
@@ -386,6 +399,12 @@ async function handleObservedMediaResponse(
       mediaStreamsByTab.set(details.tabId, tabMap);
     }
     if (tabMap.has(details.url)) return;
+    if (
+      streamKind === "progressive" &&
+      Array.from(tabMap.values()).some((s) => s.stream_type === "extractor")
+    ) {
+      return;
+    }
 
     if (contentType) {
       mediaMimeByUrl.set(details.url, { mime: contentType, tabId: details.tabId });
@@ -415,10 +434,26 @@ async function handleObservedMediaResponse(
 
     await hydrateExtensionSessionState();
     const headerEntry = getTabRequestHeaders(details.tabId, details.url);
-    const cookies = await collectCookiesForUrl(details.url, tab);
+    const cookies = await collectCookiesWithTabFallback(details.url, tab);
 
-    let summary: MediaManifestSummary;
+    let summary: ExtensionMediaSummary;
     if ((streamKind === "hls" || streamKind === "dash") && !isDesktopOfflineCooldownActive()) {
+      const probingSummary: ExtensionMediaSummary = {
+        ...buildFallbackManifestSummary(
+          details.url,
+          streamKind,
+          tab.title,
+          effectiveLength,
+          tab.url
+        ),
+        probing: true,
+      };
+      if (tab.incognito) {
+        incognitoTabIds.add(details.tabId);
+      }
+      addStreamToTabMap(tabMap, details.url, probingSummary);
+      await updateTabBadge(details.tabId);
+      await notifyTabMediaStreams(details.tabId);
       try {
         summary = await nativeHost.reportMediaStream({
           tab_id: details.tabId,
@@ -433,10 +468,22 @@ async function handleObservedMediaResponse(
           ephemeral_session: Boolean(tab.incognito),
         });
       } catch {
-        summary = buildFallbackManifestSummary(details.url, streamKind, tab.title, effectiveLength);
+        summary = buildFallbackManifestSummary(
+          details.url,
+          streamKind,
+          tab.title,
+          effectiveLength,
+          tab.url
+        );
       }
     } else {
-      summary = buildFallbackManifestSummary(details.url, streamKind, tab.title, effectiveLength);
+      summary = buildFallbackManifestSummary(
+        details.url,
+        streamKind,
+        tab.title,
+        effectiveLength,
+        tab.url
+      );
     }
 
     if (tab.incognito) {
@@ -470,13 +517,126 @@ if (browser.webRequest?.onHeadersReceived) {
   );
 }
 
+function isInstagramPostUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return isInstagramHost(u.hostname) && /^\/(?:[^/]+\/)?p\//i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isInstagramWatchUrl(rawUrl: string): boolean {
+  try {
+    return isInstagramHost(new URL(rawUrl).hostname) && isExtractorWatchUrl(rawUrl);
+  } catch {
+    return false;
+  }
+}
+
+function isFallbackInstagramTitle(title?: string | null): boolean {
+  const t = (title ?? "").trim();
+  return isGenericMediaTitle(t) || /^Instagram - [A-Za-z0-9_-]+$/i.test(t);
+}
+
+function recordCaptionHint(tabId: number, normalizedUrl: string, titleHint?: string | null): string | null {
+  const clean = titleHint && !isGenericMediaTitle(titleHint) ? titleHint.trim() : null;
+  const key = `${tabId}:${normalizedUrl}`;
+  if (clean) {
+    captionHintsByTabUrl.set(key, clean);
+    return clean;
+  }
+  return captionHintsByTabUrl.get(key) ?? null;
+}
+
+async function seedOptimisticExtractorStream(
+  tabId: number,
+  rawUrl: string,
+  titleHint?: string | null,
+  hasVideo?: boolean
+): Promise<boolean> {
+  if (tabId < 0 || !isExtractorWatchUrl(rawUrl)) return false;
+  // On Instagram /p/ posts (which may be photos), wait for an observed <video> or yt-dlp result.
+  if (isInstagramPostUrl(rawUrl) && hasVideo !== true) return false;
+
+  const normalizedUrl = normalizeExtractorWatchUrl(rawUrl);
+  const cleanHint = recordCaptionHint(tabId, normalizedUrl, titleHint);
+  await hydrateTabMediaStreams();
+  const config = await loadConfig();
+  if (!config.enabled) return false;
+  try {
+    if (isHostBypassed(new URL(rawUrl).hostname, config.bypassDomains)) return false;
+  } catch {
+    return false;
+  }
+
+  let tabMap = mediaStreamsByTab.get(tabId);
+  if (!tabMap) {
+    tabMap = new Map<string, ExtensionMediaSummary>();
+    mediaStreamsByTab.set(tabId, tabMap);
+  }
+  const existing = tabMap.get(normalizedUrl);
+  if (existing) {
+    if (cleanHint && isFallbackInstagramTitle(existing.title) && existing.title !== cleanHint) {
+      existing.title = cleanHint;
+      void persistTabMediaStreams();
+      await notifyTabMediaStreams(tabId);
+    }
+    return true;
+  }
+
+  const optimistic = buildFallbackExtractorSummary(normalizedUrl, cleanHint, rawUrl, true);
+  addStreamToTabMap(tabMap, normalizedUrl, optimistic);
+  await updateTabBadge(tabId);
+  await notifyTabMediaStreams(tabId);
+  return true;
+}
+
+function scheduleInstagramExtractorProbe(
+  tabId: number,
+  rawUrl: string,
+  titleHint?: string | null,
+  hasVideo?: boolean
+) {
+  const existingTimer = igProbeTimersByTab.get(tabId);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    igProbeTimersByTab.delete(tabId);
+  }
+  const normalizedUrl = normalizeExtractorWatchUrl(rawUrl);
+  const timer = setTimeout(() => {
+    igProbeTimersByTab.delete(tabId);
+    if (activeExtractorTargetByTab.get(tabId) !== normalizedUrl) return;
+    const latestHint = captionHintsByTabUrl.get(`${tabId}:${normalizedUrl}`) ?? titleHint ?? null;
+    void probeExtractorWatchPage(tabId, rawUrl, latestHint, hasVideo);
+  }, INSTAGRAM_PROBE_DEBOUNCE_MS);
+  igProbeTimersByTab.set(tabId, timer);
+}
+
+async function triggerExtractorWatchDetection(
+  tabId: number,
+  rawUrl: string,
+  titleHint?: string | null,
+  hasVideo?: boolean
+) {
+  await seedOptimisticExtractorStream(tabId, rawUrl, titleHint, hasVideo);
+  if (isInstagramWatchUrl(rawUrl)) {
+    scheduleInstagramExtractorProbe(tabId, rawUrl, titleHint, hasVideo);
+  } else {
+    void probeExtractorWatchPage(tabId, rawUrl, titleHint, hasVideo);
+  }
+}
+
 async function probeExtractorWatchPage(
   tabId: number,
   rawUrl: string,
-  titleHint?: string | null
+  titleHint?: string | null,
+  hasVideo?: boolean
 ) {
   if (tabId < 0 || !isExtractorWatchUrl(rawUrl)) return;
   const normalizedUrl = normalizeExtractorWatchUrl(rawUrl);
+  activeExtractorTargetByTab.set(tabId, normalizedUrl);
+  const seededHint = recordCaptionHint(tabId, normalizedUrl, titleHint);
 
   const flightKey = `${tabId}:extractor:${normalizedUrl}`;
   if (inFlightMediaKeys.has(flightKey)) return;
@@ -484,9 +644,17 @@ async function probeExtractorWatchPage(
 
   try {
     await Promise.all([hydrateTabMediaStreams(), hydrateExtensionSessionState()]);
-    if (isDesktopOfflineCooldownActive()) return;
     let tabMap = mediaStreamsByTab.get(tabId);
-    if (tabMap?.has(normalizedUrl)) {
+    const existingEntry = tabMap?.get(normalizedUrl);
+    if (
+      existingEntry &&
+      !existingEntry.probing &&
+      !(existingEntry.video_variants.length === 1 && existingEntry.video_variants[0]?.variant_id === "")
+    ) {
+      if (seededHint && isFallbackInstagramTitle(existingEntry.title)) {
+        existingEntry.title = seededHint;
+        void persistTabMediaStreams();
+      }
       await notifyTabMediaStreams(tabId);
       return;
     }
@@ -513,24 +681,61 @@ async function probeExtractorWatchPage(
       Referer: rawUrl,
       "User-Agent": navigator.userAgent,
     };
+    const rawPageTitle = seededHint ?? tab.title ?? null;
+    const effectiveTitleHint =
+      rawPageTitle && !isGenericMediaTitle(rawPageTitle) ? rawPageTitle : null;
 
-    const summary = await nativeHost.reportMediaStream({
-      tab_id: tabId,
-      tab_url: rawUrl,
-      page_title: titleHint ?? tab.title ?? null,
-      manifest_url: normalizedUrl,
-      stream_type: "extractor",
-      mime_type: null,
-      content_length: null,
-      headers,
-      cookies,
-      ephemeral_session: Boolean(tab.incognito),
-    });
+    let summary: ExtensionMediaSummary;
+    try {
+      summary = await nativeHost.reportMediaStream({
+        tab_id: tabId,
+        tab_url: rawUrl,
+        page_title: effectiveTitleHint,
+        manifest_url: normalizedUrl,
+        stream_type: "extractor",
+        mime_type: null,
+        content_length: null,
+        headers,
+        cookies,
+        ephemeral_session: Boolean(tab.incognito),
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (
+        /there is no video|no video formats|no video in this post/i.test(errMsg) ||
+        (isInstagramPostUrl(rawUrl) && hasVideo === false)
+      ) {
+        const currentMap = mediaStreamsByTab.get(tabId);
+        if (currentMap?.delete(normalizedUrl)) {
+          await updateTabBadge(tabId);
+          await notifyTabMediaStreams(tabId);
+        }
+        return;
+      }
+      const latestHint =
+        captionHintsByTabUrl.get(`${tabId}:${normalizedUrl}`) ?? effectiveTitleHint;
+      summary = buildFallbackExtractorSummary(normalizedUrl, latestHint, rawUrl, false);
+    }
 
-    // Guard against stale results if the user navigated to a different video while yt-dlp probed.
+    // Prefer a late-arrived DOM caption hint over a generic/shortcode fallback title.
+    const latestHintAfterProbe =
+      captionHintsByTabUrl.get(`${tabId}:${normalizedUrl}`) ?? effectiveTitleHint;
+    if (latestHintAfterProbe && isFallbackInstagramTitle(summary.title)) {
+      summary = { ...summary, title: latestHintAfterProbe };
+    }
+
+    // Guard against stale results if the user navigated or scrolled to a different video while yt-dlp probed.
     try {
       const latestTab = await browser.tabs.get(tabId);
-      if (latestTab.url && normalizeExtractorWatchUrl(latestTab.url) !== normalizedUrl) {
+      const expectedTarget = activeExtractorTargetByTab.get(tabId);
+      if (expectedTarget && expectedTarget !== normalizedUrl) {
+        return;
+      }
+      if (
+        latestTab.url &&
+        isExtractorWatchUrl(latestTab.url) &&
+        normalizeExtractorWatchUrl(latestTab.url) !== normalizedUrl
+      ) {
         return;
       }
     } catch {
@@ -542,6 +747,12 @@ async function probeExtractorWatchPage(
       tabMap = new Map<string, MediaManifestSummary>();
       mediaStreamsByTab.set(tabId, tabMap);
     }
+    // Suppress/prune raw CDN progressive noise once an extractor stream is resolved for this tab.
+    for (const [k, existing] of tabMap.entries()) {
+      if (existing.stream_type === "progressive") {
+        tabMap.delete(k);
+      }
+    }
     if (tab.incognito) {
       incognitoTabIds.add(tabId);
     }
@@ -551,13 +762,22 @@ async function probeExtractorWatchPage(
     await updateTabBadge(tabId);
     await notifyTabMediaStreams(tabId);
   } catch {
-    // Desktop disconnected or yt-dlp unavailable — fail silently so the user isn't shown broken pills.
+    // Ignore unexpected browser tab/storage errors cleanly
   } finally {
     inFlightMediaKeys.delete(flightKey);
   }
 }
 
 function purgeTabTransientCaches(tabId: number) {
+  const igTimer = igProbeTimersByTab.get(tabId);
+  if (igTimer !== undefined) {
+    clearTimeout(igTimer);
+    igProbeTimersByTab.delete(tabId);
+  }
+  const prefix = `${tabId}:`;
+  for (const k of captionHintsByTabUrl.keys()) {
+    if (k.startsWith(prefix)) captionHintsByTabUrl.delete(k);
+  }
   for (const [url, entry] of recentHeaders.entries()) {
     if (entry.tabId === tabId) recentHeaders.delete(url);
   }
@@ -574,6 +794,7 @@ browser.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await hydrateTabMediaStreams();
     mediaStreamsByTab.delete(tabId);
+    activeExtractorTargetByTab.delete(tabId);
     incognitoTabIds.delete(tabId);
     normalTabIds.delete(tabId);
     modifierHeldByTab.delete(tabId);
@@ -586,14 +807,41 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   updateTabIncognitoCache(tab);
   if (changeInfo.url) {
     const nextUrl = changeInfo.url;
+    const normNext = normalizeExtractorWatchUrl(nextUrl);
+    if (isExtractorWatchUrl(nextUrl)) {
+      activeExtractorTargetByTab.set(tabId, normNext);
+    } else {
+      activeExtractorTargetByTab.delete(tabId);
+    }
     void (async () => {
       await hydrateTabMediaStreams();
-      mediaStreamsByTab.delete(tabId);
-      await persistTabMediaStreams();
-      await updateTabBadge(tabId);
-      await notifyTabMediaStreams(tabId);
-      if (isExtractorWatchUrl(nextUrl)) {
-        void probeExtractorWatchPage(tabId, nextUrl, tab?.title ?? null);
+      const existing = mediaStreamsByTab.get(tabId);
+      const isExtractor = isExtractorWatchUrl(nextUrl);
+      if (!existing?.has(normNext)) {
+        mediaStreamsByTab.delete(tabId);
+        if (!isExtractor) {
+          await persistTabMediaStreams();
+          await updateTabBadge(tabId);
+          await notifyTabMediaStreams(tabId);
+        }
+      } else {
+        await notifyTabMediaStreams(tabId);
+      }
+      if (isExtractor) {
+        const titleHint =
+          tab?.title && !isGenericMediaTitle(tab.title) ? tab.title : null;
+        await triggerExtractorWatchDetection(tabId, nextUrl, titleHint);
+      }
+    })();
+  } else if (changeInfo.status === "complete" && tab?.url && isExtractorWatchUrl(tab.url)) {
+    const tabUrl = tab.url;
+    const normUrl = normalizeExtractorWatchUrl(tabUrl);
+    void (async () => {
+      await hydrateTabMediaStreams();
+      if (!mediaStreamsByTab.get(tabId)?.has(normUrl)) {
+        const titleHint =
+          tab.title && !isGenericMediaTitle(tab.title) ? tab.title : null;
+        await triggerExtractorWatchDetection(tabId, tabUrl, titleHint);
       }
     })();
   }
@@ -754,6 +1002,25 @@ async function collectCookiesForUrl(
   } catch {
     return [];
   }
+}
+
+async function collectCookiesWithTabFallback(
+  url: string,
+  tab?: Tabs.Tab | null
+): Promise<CookieSpec[]> {
+  const direct = await collectCookiesForUrl(url, tab);
+  if (direct.length > 0 || !tab?.url || tab.url === url) {
+    return direct;
+  }
+  try {
+    const host = new URL(url).hostname;
+    if (isInstagramCdnHost(host)) {
+      return await collectCookiesForUrl(tab.url, tab);
+    }
+  } catch {
+    // Ignore malformed URL
+  }
+  return direct;
 }
 
 async function resolveActiveTab(): Promise<Tabs.Tab | null> {
@@ -991,8 +1258,6 @@ browser.runtime.onStartup.addListener(() => {
 
 const CHROME_BEFORE_SEND_TYPES: chrome.webRequest.ResourceType[] = [
   "main_frame",
-  "sub_frame",
-  "xmlhttprequest",
   "media",
   "other",
 ];
@@ -1163,6 +1428,23 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         persistExtensionSessionState();
         const mediaStreams =
           tab?.id != null ? Array.from(mediaStreamsByTab.get(tab.id)?.values() ?? []) : [];
+        if (
+          connectionState === "connected" &&
+          tab?.id != null &&
+          tab?.url &&
+          isExtractorWatchUrl(tab.url) &&
+          (mediaStreams.length === 0 ||
+            mediaStreams.every(
+              (s) =>
+                s.stream_type === "extractor" &&
+                s.video_variants.length === 1 &&
+                s.video_variants[0]?.variant_id === ""
+            ))
+        ) {
+          const titleHint =
+            tab.title && !isGenericMediaTitle(tab.title) ? tab.title : null;
+          void probeExtractorWatchPage(tab.id, tab.url, titleHint);
+        }
         const state: PopupState = {
           config,
           currentHost: host,
@@ -1292,16 +1574,28 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         const tabId = sender.tab?.id;
         if (tabId == null) return { ok: false };
         await hydrateTabMediaStreams();
+        const targetUrl = msg.resolvedUrl ?? msg.url;
         const existing = mediaStreamsByTab.get(tabId);
-        const normNext = normalizeExtractorWatchUrl(msg.url);
+        const normNext = normalizeExtractorWatchUrl(targetUrl);
+        if (isExtractorWatchUrl(targetUrl)) {
+          activeExtractorTargetByTab.set(tabId, normNext);
+        } else {
+          activeExtractorTargetByTab.delete(tabId);
+        }
+        const isExtractor = isExtractorWatchUrl(targetUrl);
         if (!existing?.has(normNext)) {
           mediaStreamsByTab.delete(tabId);
-          await persistTabMediaStreams();
-          await updateTabBadge(tabId);
-          await notifyTabMediaStreams(tabId);
+          if (!isExtractor) {
+            await persistTabMediaStreams();
+            await updateTabBadge(tabId);
+            await notifyTabMediaStreams(tabId);
+          }
         }
-        if (isExtractorWatchUrl(msg.url)) {
-          void probeExtractorWatchPage(tabId, msg.url, msg.title ?? sender.tab?.title ?? null);
+        if (isExtractor) {
+          const rawTitle = msg.title ?? sender.tab?.title ?? null;
+          const titleHint =
+            rawTitle && !isGenericMediaTitle(rawTitle) ? rawTitle : null;
+          await triggerExtractorWatchDetection(tabId, targetUrl, titleHint, msg.hasVideo);
         }
         return { ok: true };
       }
@@ -1310,19 +1604,27 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         await Promise.all([hydrateTabMediaStreams(), hydrateExtensionSessionState()]);
         const tabId = sender.tab?.id;
         const config = await loadConfig();
+        const targetUrl = msg.resolvedUrl ?? sender.tab?.url;
+        if (
+          tabId != null &&
+          targetUrl &&
+          isExtractorWatchUrl(targetUrl)
+        ) {
+          activeExtractorTargetByTab.set(tabId, normalizeExtractorWatchUrl(targetUrl));
+          const rawTitle = msg.title ?? sender.tab?.title ?? null;
+          const titleHint =
+            rawTitle && !isGenericMediaTitle(rawTitle) ? rawTitle : null;
+          const existingCount = mediaStreamsByTab.get(tabId)?.size ?? 0;
+          if (existingCount === 0) {
+            await triggerExtractorWatchDetection(tabId, targetUrl, titleHint, msg.hasVideo);
+          } else if (titleHint) {
+            await seedOptimisticExtractorStream(tabId, targetUrl, titleHint, msg.hasVideo);
+          }
+        }
         const streams =
           tabId != null && config.showMediaPill
             ? Array.from(mediaStreamsByTab.get(tabId)?.values() ?? [])
             : [];
-        if (
-          tabId != null &&
-          streams.length === 0 &&
-          sender.tab?.url &&
-          isExtractorWatchUrl(sender.tab.url) &&
-          !isDesktopOfflineCooldownActive()
-        ) {
-          void probeExtractorWatchPage(tabId, sender.tab.url, sender.tab.title ?? null);
-        }
         return {
           streams,
           showMediaPill: config.showMediaPill,
@@ -1345,7 +1647,7 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
             return { ok: false, error: "requested media URL is not registered for this tab" };
           }
         }
-        const cookies = await collectCookiesForUrl(msg.url, tab);
+        const cookies = await collectCookiesWithTabFallback(msg.url, tab);
         const headerEntry = getTabRequestHeaders(tab?.id, msg.url);
         const headers: Record<string, string> = { ...(headerEntry?.headers ?? {}) };
         if (tab?.url && !Object.keys(headers).some((k) => k.toLowerCase() === "referer")) {

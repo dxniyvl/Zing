@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,7 @@ pub struct TorrentRuntime {
     pub meta_dir: PathBuf,
     handles: Mutex<HashMap<Uuid, ManagedTorrentHandle>>,
     ephemeral_ids: Mutex<HashSet<Uuid>>,
+    active_ephemeral_previews: AtomicUsize,
     active_seeders: Mutex<HashMap<Uuid, ActiveSeederEntry>>,
     seeding_monitor_running: AtomicBool,
     seeding_wake: Arc<Notify>,
@@ -265,6 +266,7 @@ impl TorrentRuntime {
             meta_dir,
             handles: Mutex::new(HashMap::new()),
             ephemeral_ids: Mutex::new(HashSet::new()),
+            active_ephemeral_previews: AtomicUsize::new(0),
             active_seeders: Mutex::new(HashMap::new()),
             seeding_monitor_running: AtomicBool::new(false),
             seeding_wake: Arc::new(Notify::new()),
@@ -343,6 +345,51 @@ impl TorrentRuntime {
             self.ephemeral_session().await
         } else {
             Ok(self.session.clone())
+        }
+    }
+
+    pub fn begin_ephemeral_preview(self: &Arc<Self>) -> EphemeralPreviewGuard {
+        EphemeralPreviewGuard::acquire(self.clone())
+    }
+
+    pub fn active_ephemeral_preview_count(&self) -> usize {
+        self.active_ephemeral_previews.load(Ordering::Acquire)
+    }
+
+    fn has_active_ephemeral_torrents_or_seeders(&self) -> bool {
+        let has_handle = self
+            .ephemeral_ids
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if has_handle {
+            return true;
+        }
+        self.active_seeders
+            .lock()
+            .map(|g| g.values().any(|e| e.ephemeral_session))
+            .unwrap_or(false)
+    }
+
+    /// Shuts down and clears the idle ephemeral `librqbit::Session` ONLY when zero ephemeral
+    /// magnet previews AND zero active incognito torrents/seeders remain.
+    pub async fn maybe_teardown_idle_ephemeral_session(&self) {
+        if self.active_ephemeral_previews.load(Ordering::Acquire) != 0
+            || self.has_active_ephemeral_torrents_or_seeders()
+        {
+            return;
+        }
+        let to_stop = {
+            let mut guard = self.ephemeral_session.lock().await;
+            if self.active_ephemeral_previews.load(Ordering::Acquire) != 0
+                || self.has_active_ephemeral_torrents_or_seeders()
+            {
+                return;
+            }
+            guard.take()
+        };
+        if let Some(eph) = to_stop {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), eph.stop()).await;
         }
     }
 
@@ -837,6 +884,61 @@ impl TorrentRuntime {
             let _ = tokio::time::timeout(Duration::from_millis(1500), eph.stop()).await;
         }
         let _ = tokio::time::timeout(Duration::from_millis(3000), self.session.stop()).await;
+    }
+}
+
+/// Race-safe RAII guard for concurrent ephemeral magnet previews.
+///
+/// Guarantees `active_ephemeral_previews` decrements strictly once:
+/// - `async fn finish(mut self)` disarms the Drop fallback, decrements once, and `.await`s
+///   `maybe_teardown_idle_ephemeral_session()` when `prev == 1`.
+/// - `impl Drop` ONLY runs on cancellation/panic/early return (`!self.disarmed`), decrementing
+///   once and spawning async teardown via `Handle::try_current()`.
+pub struct EphemeralPreviewGuard {
+    runtime: Arc<TorrentRuntime>,
+    disarmed: bool,
+}
+
+impl EphemeralPreviewGuard {
+    pub fn acquire(runtime: Arc<TorrentRuntime>) -> Self {
+        runtime
+            .active_ephemeral_previews
+            .fetch_add(1, Ordering::AcqRel);
+        Self {
+            runtime,
+            disarmed: false,
+        }
+    }
+
+    pub async fn finish(mut self) {
+        self.disarmed = true;
+        let prev = self
+            .runtime
+            .active_ephemeral_previews
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.runtime.maybe_teardown_idle_ephemeral_session().await;
+        }
+    }
+}
+
+impl Drop for EphemeralPreviewGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            let prev = self
+                .runtime
+                .active_ephemeral_previews
+                .fetch_sub(1, Ordering::AcqRel);
+            if prev == 1
+                && let Ok(h) = tokio::runtime::Handle::try_current()
+            {
+                let rt = self.runtime.clone();
+                h.spawn(async move {
+                    rt.maybe_teardown_idle_ephemeral_session().await;
+                });
+            }
+        }
     }
 }
 

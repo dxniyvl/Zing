@@ -155,6 +155,19 @@ async function hydrate() {
     launchBtn.classList.add("hidden");
   }
 
+  // Check whether <all_urls> host permission is granted (Firefox MV3 treats it as opt-in)
+  const permBanner = $("perm-banner");
+  try {
+    if (browser.permissions?.contains) {
+      const hasAllSites = await browser.permissions.contains({ origins: ["<all_urls>"] });
+      permBanner.classList.toggle("hidden", hasAllSites);
+    } else {
+      permBanner.classList.add("hidden");
+    }
+  } catch {
+    permBanner.classList.add("hidden");
+  }
+
   // Active link-refresh watchers banner
   const refreshBanner = $("refresh-banner");
   if (res.refreshWatchers.length > 0) {
@@ -179,7 +192,11 @@ async function hydrate() {
       row.className = "link-row";
       const title = document.createElement("span");
       title.className = "link-name";
-      const badgeTag = s.stream_type === "extractor" ? "VIDEO" : s.stream_type.toUpperCase();
+      const badgeTag = s.probing
+        ? "PROBING"
+        : s.stream_type === "extractor"
+          ? "VIDEO"
+          : s.stream_type.toUpperCase();
       title.textContent = `[${badgeTag}] ${s.title}`;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -254,6 +271,23 @@ async function hydrate() {
 
 document.addEventListener("DOMContentLoaded", () => {
   hydrate().catch(() => {});
+
+  $("grant-perm-btn").addEventListener("click", async () => {
+    try {
+      const granted = await browser.permissions.request({ origins: ["<all_urls>"] });
+      if (granted) {
+        $("perm-banner").classList.add("hidden");
+        showToast("Website access granted — reloading tab");
+        if (state?.currentTabId != null) {
+          await browser.tabs.reload(state.currentTabId).catch(() => {});
+        }
+      } else {
+        showToast("Permission was not granted");
+      }
+    } catch {
+      showToast("Grant access in Firefox Add-ons -> Zing -> Permissions");
+    }
+  });
 
   $("launch-zing-btn").addEventListener("click", async () => {
     const btn = $("launch-zing-btn") as HTMLButtonElement;
