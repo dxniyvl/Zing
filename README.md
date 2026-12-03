@@ -97,7 +97,7 @@
 | :--- | :---: | :---: | :---: | :---: |
 | **License & Cost** | **MIT (Free & Open Source)** | Paid (Closed) | Free (Closed) | Free (Adware installer) |
 | **Tech Stack** | **Rust + Tauri v2 + WebView2** | Legacy Win32 C++ | C++ / Qt | Heavy Java JVM |
-| **Disk Footprint (Full Media Setup)** | **~60–70 MB** *(incl. FFmpeg, QuickJS, yt-dlp)* | ~30 MB *(no BitTorrent)* | ~100+ MB | ~250+ MB *(JVM + plugins)* |
+| **Disk Footprint (Full Media Setup)** | **~40 MB** *(incl. FFmpeg, QuickJS, yt-dlp)* | ~30 MB *(no BitTorrent)* | ~100+ MB | ~250+ MB *(JVM + plugins)* |
 | **Windows UI & Scaling** | **Win11 Mica/Acrylic, Win10 Solid, 80%–150% Zoom, RTL** | Legacy Win32 | Modern Qt | Legacy Java Swing |
 | **Multi-Threaded Engine** | **Up to 32 (Zero-Merge Overlapped I/O + Work Stealing)** | Up to 32 *(merges temp files)* | Yes | Yes |
 | **BitTorrent & Magnet** | **Built-in (`librqbit` v9.1, DHT/PEX, Selective Files)** | No | Yes | No |
