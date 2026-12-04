@@ -331,7 +331,7 @@ pnpm package:windows
 pnpm package:portable
 ```
 
-Deep-dive docs: [Architecture](docs/ARCHITECTURE.md) &middot; [IPC Protocol](docs/PROTOCOL.md) &middot; [Design System](docs/DESIGN_SYSTEM.md) &middot; [Feature Checklist](docs/FEATURE_CHECKLIST.md) &middot; [Release Notes](docs/RELEASE_NOTES.md)
+Deep-dive docs: [Architecture](docs/ARCHITECTURE.md) &middot; [IPC Protocol](docs/PROTOCOL.md) &middot; [Design System](docs/DESIGN_SYSTEM.md) &middot; [Feature Checklist](docs/FEATURE_CHECKLIST.md) &middot; [Release Notes](docs/RELEASE_NOTES.md) &middot; [Privacy Policy](PRIVACY.md)
 
 ---
 
