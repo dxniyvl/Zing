@@ -88,9 +88,13 @@ jobs:
           DEPS_PREFIX="$(realpath work/deps)"
           git clone --depth 1 --branch "${LIBVPX_VERSION}" https://github.com/webmproject/libvpx.git work/src/libvpx
           cd work/src/libvpx
+          # Force native Win32 threads (SRWLOCK/CONDITION_VARIABLE) instead of
+          # winpthreads so libvpx links cleanly without -lpthread or libwinpthread-1.dll.
+          sed -i 's/check_header pthread\.h/false/g' configure build/make/configure.sh
           CROSS=x86_64-w64-mingw32- ./configure \
             --target=x86_64-win64-gcc \
             --prefix="${DEPS_PREFIX}" \
+            --extra-cflags="-D_WIN32_WINNT=0x0601" \
             --disable-shared \
             --enable-static \
             --enable-vp8 \
@@ -99,8 +103,10 @@ jobs:
             --disable-tools \
             --disable-docs \
             --disable-unit-tests
+          grep -Eq '^#define HAVE_PTHREAD_H 0$' vpx_config.h
           make -j"$(nproc)"
           make install
+          ! x86_64-w64-mingw32-nm -u "${DEPS_PREFIX}/lib/libvpx.a" | grep -q 'pthread_'
 
       - name: Cross-compile static BSD dav1d (AV1)
         run: |
@@ -294,6 +300,7 @@ jobs:
             fi
           done
           if [ "${missing}" -ne 0 ]; then
+            tail -n 80 ffbuild/config.log || true
             exit 1
           fi
 
