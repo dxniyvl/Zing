@@ -23,6 +23,8 @@ jobs:
       LAME_VERSION: "3.100"
       LAME_URL: "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
       LAME_SHA256: "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+      LIBVPX_VERSION: "v1.17.0"
+      DAV1D_VERSION: "1.5.5"
       QJS_VERSION: "v0.18.0"
       QJS_URL: "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe"
 
@@ -34,6 +36,9 @@ jobs:
             build-essential \
             curl \
             ca-certificates \
+            git \
+            meson \
+            ninja-build \
             xz-utils \
             tar \
             zip \
@@ -78,11 +83,60 @@ jobs:
           make -j"$(nproc)"
           make install
 
+      - name: Cross-compile static BSD libvpx (VP8/VP9)
+        run: |
+          DEPS_PREFIX="$(realpath work/deps)"
+          git clone --depth 1 --branch "${LIBVPX_VERSION}" https://github.com/webmproject/libvpx.git work/src/libvpx
+          cd work/src/libvpx
+          CROSS=x86_64-w64-mingw32- ./configure \
+            --target=x86_64-win64-gcc \
+            --prefix="${DEPS_PREFIX}" \
+            --disable-shared \
+            --enable-static \
+            --enable-vp8 \
+            --enable-vp9 \
+            --disable-examples \
+            --disable-tools \
+            --disable-docs \
+            --disable-unit-tests
+          make -j"$(nproc)"
+          make install
+
+      - name: Cross-compile static BSD dav1d (AV1)
+        run: |
+          DEPS_PREFIX="$(realpath work/deps)"
+          git clone --depth 1 --branch "${DAV1D_VERSION}" https://code.videolan.org/videolan/dav1d.git work/src/dav1d
+          cat > work/src/dav1d-mingw64.txt << 'EOF'
+          [binaries]
+          c = 'x86_64-w64-mingw32-gcc'
+          ar = 'x86_64-w64-mingw32-ar'
+          strip = 'x86_64-w64-mingw32-strip'
+          windres = 'x86_64-w64-mingw32-windres'
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          EOF
+          meson setup work/src/dav1d/build work/src/dav1d \
+            --cross-file work/src/dav1d-mingw64.txt \
+            --prefix="${DEPS_PREFIX}" \
+            --libdir=lib \
+            --default-library=static \
+            --buildtype=release \
+            -Denable_tools=false \
+            -Denable_tests=false \
+            -Denable_examples=false
+          ninja -C work/src/dav1d/build -j"$(nproc)"
+          ninja -C work/src/dav1d/build install
+
       - name: Configure and verify FFmpeg 9.1 LGPL components
         run: |
           DEPS_PREFIX="$(realpath work/deps)"
           FFMPEG_PREFIX="$(realpath work/ffmpeg-prefix)"
           PKG_DIR="$(realpath work/pkg)"
+          export PKG_CONFIG_LIBDIR="${DEPS_PREFIX}/lib/pkgconfig"
           tar -xJf "work/out/ffmpeg-${FFMPEG_VERSION}.tar.xz" -C work/src
           cd "work/src/ffmpeg-${FFMPEG_VERSION}"
 
@@ -103,9 +157,11 @@ jobs:
             "--disable-debug"
             "--disable-doc"
             "--disable-ffplay"
-            "--disable-swscale"
+            "--enable-swscale"
             "--disable-avdevice"
-            "--disable-network"
+            "--enable-network"
+            "--enable-schannel"
+            "--enable-mediafoundation"
             "--disable-autodetect"
             "--disable-pthreads"
             "--enable-w32threads"
@@ -113,14 +169,16 @@ jobs:
             "--enable-ffmpeg"
             "--enable-ffprobe"
             "--enable-libmp3lame"
-            "--enable-protocol=file,pipe,concat"
-            "--enable-demuxer=mov,matroska,mpegts,concat,flv,ogg,mp3,aac,flac,wav,ac3,eac3,srt,webvtt,ass"
+            "--enable-libvpx"
+            "--enable-libdav1d"
+            "--enable-protocol=file,pipe,concat,http,https,tls,tcp,crypto"
+            "--enable-demuxer=mov,matroska,mpegts,concat,flv,ogg,mp3,aac,flac,wav,ac3,eac3,srt,webvtt,ass,hls"
             "--enable-muxer=mp4,matroska,webm,ipod,mp3,adts,ogg,opus,flac,wav,mpegts,srt,webvtt,ass"
             "--enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,opus,vorbis,mpegaudio,flac,ac3"
             "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata"
-            "--enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,movtext,text"
-            "--enable-encoder=aac,libmp3lame,movtext,subrip,srt,webvtt,ass,text"
-            "--enable-filter=aformat,aresample,anull"
+            "--enable-decoder=h264,hevc,vp8,vp9,mpeg4,mjpeg,libdav1d,aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,movtext,text"
+            "--enable-encoder=h264_mf,hevc_mf,libvpx_vp8,libvpx_vp9,mpeg4,aac,ac3,opus,libmp3lame,movtext,subrip,srt,webvtt,ass,text"
+            "--enable-filter=format,scale,null,setpts,trim,atrim,asetpts,fps,aformat,aresample,anull"
           )
 
           printf '%s\n' "${CONFIGURE_FLAGS[@]}" > "${PKG_DIR}/CONFIGURE_FLAGS.txt"
@@ -150,6 +208,10 @@ jobs:
             CONFIG_FILE_PROTOCOL
             CONFIG_PIPE_PROTOCOL
             CONFIG_CONCAT_PROTOCOL
+            CONFIG_HTTP_PROTOCOL
+            CONFIG_HTTPS_PROTOCOL
+            CONFIG_TLS_PROTOCOL
+            CONFIG_SCHANNEL
             CONFIG_MOV_DEMUXER
             CONFIG_MATROSKA_DEMUXER
             CONFIG_MPEGTS_DEMUXER
@@ -163,6 +225,7 @@ jobs:
             CONFIG_SRT_DEMUXER
             CONFIG_WEBVTT_DEMUXER
             CONFIG_ASS_DEMUXER
+            CONFIG_HLS_DEMUXER
             CONFIG_MP4_MUXER
             CONFIG_MATROSKA_MUXER
             CONFIG_WEBM_MUXER
@@ -191,6 +254,9 @@ jobs:
             CONFIG_HEVC_MP4TOANNEXB_BSF
             CONFIG_VP9_SUPERFRAME_BSF
             CONFIG_EXTRACT_EXTRADATA_BSF
+            CONFIG_H264_DECODER
+            CONFIG_VP9_DECODER
+            CONFIG_LIBDAV1D_DECODER
             CONFIG_AAC_DECODER
             CONFIG_AAC_LATM_DECODER
             CONFIG_OPUS_DECODER
@@ -203,12 +269,18 @@ jobs:
             CONFIG_WEBVTT_DECODER
             CONFIG_ASS_DECODER
             CONFIG_MOVTEXT_DECODER
+            CONFIG_H264_MF_ENCODER
+            CONFIG_LIBVPX_VP9_ENCODER
+            CONFIG_MPEG4_ENCODER
             CONFIG_AAC_ENCODER
+            CONFIG_AC3_ENCODER
             CONFIG_LIBMP3LAME_ENCODER
             CONFIG_MOVTEXT_ENCODER
             CONFIG_SUBRIP_ENCODER
             CONFIG_WEBVTT_ENCODER
             CONFIG_ASS_ENCODER
+            CONFIG_SCALE_FILTER
+            CONFIG_TRIM_FILTER
             CONFIG_AFORMAT_FILTER
             CONFIG_ARESAMPLE_FILTER
             CONFIG_ANULL_FILTER
@@ -263,12 +335,16 @@ jobs:
           cp work/ffmpeg-prefix/bin/*.dll work/pkg/bin/
           cp "work/src/ffmpeg-${FFMPEG_VERSION}/COPYING.LGPLv2.1" work/pkg/COPYING.LGPLv2.1
           cp "work/src/lame-${LAME_VERSION}/COPYING" work/pkg/COPYING
+          cp "work/src/libvpx/LICENSE" work/pkg/COPYING.libvpx
+          cp "work/src/dav1d/COPYING" work/pkg/COPYING.dav1d
 
           {
             echo "FFmpeg version: ${FFMPEG_VERSION} (LGPL v2.1+)"
             echo "LAME version: ${LAME_VERSION} (LGPL v2+, statically linked)"
-            echo "Target: x86_64-w64-mingw32"
+            echo "libvpx version: ${LIBVPX_VERSION} (BSD-3-Clause, statically linked)"
+            echo "dav1d version: ${DAV1D_VERSION} (BSD-2-Clause, statically linked)"
             echo "QuickJS-NG version: ${QJS_VERSION}"
+            echo "Target: x86_64-w64-mingw32"
             echo "Built at (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo ""
             echo "./configure flags:"
@@ -284,6 +360,8 @@ jobs:
               bin/*.dll \
               COPYING.LGPLv2.1 \
               COPYING \
+              COPYING.libvpx \
+              COPYING.dav1d \
               BUILD_INFO.txt
           )
 
