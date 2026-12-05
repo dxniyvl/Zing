@@ -28,7 +28,7 @@
 
 <br />
 
-<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; ~40-50 MB full disk footprint &nbsp;&middot;&nbsp; Browser extensions &amp; <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/Zing/releases/latest">Latest Release</a> page.</sub>
+<sub>Windows 10 / 11 (64-bit) &nbsp;&middot;&nbsp; ~50 MB full disk footprint &nbsp;&middot;&nbsp; Browser extensions &amp; <code>SHA256SUMS.txt</code> on the <a href="https://github.com/dxniyvl/Zing/releases/latest">Latest Release</a> page.</sub>
 
 </div>
 
@@ -36,7 +36,7 @@
 
 ## Features
 
-- **Tiny ~40–50 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (keeping lossless muxing, MP3/M4A extraction, and subtitles) paired with **QuickJS-NG** (`~1.8 MB`) and on-demand `yt-dlp` (`~23 MB`).
+- **Tiny ~50 MB full disk footprint:** Cross-compiled and stripped **FFmpeg** down from ~200 MB to **~4.8 MB** (keeping lossless muxing, MP3/M4A extraction, and subtitles) paired with **QuickJS-NG** (`~1.8 MB`) and on-demand `yt-dlp` (`~23 MB`).
 - **Zero-merge 32-connection engine:** Writes directly to offsets in sparse `.zingpart` files via Windows `FILE_FLAG_OVERLAPPED` I/O and `256 KiB` write slabs—eliminating 99% merge stalls and 2&times; disk spikes.
 - **Dynamic work-stealing & dual HTTP stack:** Uses dedicated HTTP/1.1 connections per segment plus a 60s DNS cache and automatically bisects stalled (`>= 2 s`) ranges on `4 KiB` boundaries so slow TCP tails never bottleneck downloads.
 - **Crash-safe resume & expired-link refresh:** Checkpoints segment offsets to SQLite WAL every second, validates `If-Range` / `ETag`, and recovers expired `401`/`403`/`410` links with a mandatory 64-byte canary integrity check.
@@ -97,7 +97,7 @@
 | :--- | :---: | :---: | :---: | :---: |
 | **License & Cost** | **MIT (Free & Open Source)** | Paid (Closed) | Free (Closed) | Free (Adware installer) |
 | **Tech Stack** | **Rust + Tauri v2 + WebView2** | Legacy Win32 C++ | C++ / Qt | Heavy Java JVM |
-| **Disk Footprint (Full Media Setup)** | **~40 MB** *(incl. FFmpeg, QuickJS, yt-dlp)* | ~30 MB *(no BitTorrent)* | ~100+ MB | ~250+ MB *(JVM + plugins)* |
+| **Disk Footprint (Full Media Setup)** | **~50 MB** *(incl. FFmpeg, QuickJS, yt-dlp)* | ~30 MB *(no BitTorrent)* | ~100+ MB | ~250+ MB *(JVM + plugins)* |
 | **Windows UI & Scaling** | **Win11 Mica/Acrylic, Win10 Solid, 80%–150% Zoom, RTL** | Legacy Win32 | Modern Qt | Legacy Java Swing |
 | **Multi-Threaded Engine** | **Up to 32 (Zero-Merge Overlapped I/O + Work Stealing)** | Up to 32 *(merges temp files)* | Yes | Yes |
 | **BitTorrent & Magnet** | **Built-in (`librqbit` v9.1, DHT/PEX, Selective Files)** | No | Yes | No |
