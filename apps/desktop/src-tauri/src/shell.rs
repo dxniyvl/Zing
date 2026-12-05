@@ -46,6 +46,24 @@ pub fn resolve_portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` when running inside a Windows MSIX / Microsoft Store package.
+pub fn is_msix_packaged() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+        use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+
+        let mut len: u32 = 0;
+        // SAFETY: Passing a zero-length buffer queries whether the current process has a package identity.
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+        rc == ERROR_INSUFFICIENT_BUFFER || rc == ERROR_SUCCESS
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Returns `true` when the desktop binary is running in portable mode (`portable.marker`
 /// present next to the executable).
 pub fn is_portable_mode() -> bool {

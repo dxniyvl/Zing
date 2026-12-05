@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, initial-scale=1.0" />
+<title>Zing — 1:1 Store Box Art (2160x2160)</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1080px;
+    height: 1080px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+  .box {
+    position: relative;
+    width: 1080px;
+    height: 1080px;
+    background:
+      radial-gradient(660px 520px at 50% 24%, rgba(99, 102, 241, 0.28), transparent 72%),
+      radial-gradient(520px 420px at 22% 72%, rgba(56, 189, 248, 0.14), transparent 72%),
+      radial-gradient(520px 420px at 80% 74%, rgba(52, 211, 153, 0.12), transparent 72%),
+      #08080B;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 58px 54px 48px;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.09) 1px, transparent 1px);
+    background-size: 24px 24px;
+    -webkit-mask-image: radial-gradient(ellipse 84% 80% at 50% 42%, rgba(0,0,0,0.92) 15%, transparent 90%);
+    mask-image: radial-gradient(ellipse 84% 80% at 50% 42%, rgba(0,0,0,0.92) 15%, transparent 90%);
+  }
+  .halo-ring {
+    position: absolute;
+    top: -40px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 760px;
+    height: 760px;
+    border-radius: 50%;
+    border: 1px solid rgba(129, 140, 248, 0.14);
+    box-shadow: 0 0 140px rgba(99, 102, 241, 0.14);
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  /* Top Hero Logo + Title */
+  .brand-hero {
+    position: relative;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .emblem-wrap {
+    width: 152px;
+    height: 152px;
+    border-radius: 36px;
+    padding: 2px;
+    background: linear-gradient(145deg, rgba(255,255,255,0.28), rgba(129,140,248,0.55), rgba(56,189,248,0.35));
+    box-shadow:
+      0 28px 68px rgba(0, 0, 0, 0.85),
+      0 0 70px rgba(99, 102, 241, 0.34);
+  }
+  .emblem-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 34px;
+    overflow: hidden;
+    background: #232329;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .wordmark {
+    margin-top: 24px;
+    font-size: 62px;
+    font-weight: 820;
+    letter-spacing: -0.045em;
+    line-height: 1.0;
+    color: #FAFAFA;
+  }
+  .wordmark-sub {
+    margin-top: 10px;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    background: linear-gradient(90deg, #A5B4FC 0%, #38BDF8 55%, #34D399 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* Layered UI Fan Stage */
+  .ui-stage {
+    position: relative;
+    z-index: 5;
+    width: 100%;
+    flex: 1;
+    margin-top: 34px;
+  }
+  .card-left {
+    position: absolute;
+    left: -18px;
+    top: 42px;
+    width: 520px;
+    height: 310px;
+    border-radius: 14px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.45), rgba(255,255,255,0.10));
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.86);
+    transform: rotate(-3.2deg);
+    z-index: 3;
+  }
+  .card-right {
+    position: absolute;
+    right: -18px;
+    top: 42px;
+    width: 520px;
+    height: 310px;
+    border-radius: 14px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.45), rgba(255,255,255,0.10));
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.86);
+    transform: rotate(3.2deg);
+    z-index: 3;
+  }
+  .card-center {
+    position: absolute;
+    left: 50%;
+    top: 0px;
+    transform: translateX(-50%);
+    width: 780px;
+    height: 454px;
+    border-radius: 16px;
+    padding: 1.5px;
+    background: linear-gradient(155deg, rgba(255,255,255,0.28), rgba(129, 140, 248, 0.58), rgba(56, 189, 248, 0.35));
+    box-shadow: 0 36px 96px rgba(0, 0, 0, 0.92), 0 0 70px rgba(99, 102, 241, 0.20);
+    z-index: 6;
+  }
+  .card-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 14.5px;
+    overflow: hidden;
+    background: #0C0C0E;
+  }
+  .card-left .card-inner, .card-right .card-inner {
+    border-radius: 12.5px;
+  }
+  .card-left .card-inner img {
+    width: 128%;
+    height: auto;
+    margin-left: -14%;
+    margin-top: -12%;
+    display: block;
+  }
+  .card-right .card-inner img {
+    width: 102%;
+    height: auto;
+    margin-left: -1%;
+    margin-top: -20%;
+    display: block;
+  }
+  .card-center .card-inner img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* Bottom Pill Strip */
+  .bottom-bar {
+    position: relative;
+    z-index: 8;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: nowrap;
+  }
+  .b-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    border-radius: 12px;
+    background: rgba(18, 18, 24, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.72);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: #E4E4E7;
+  }
+  .b-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+  .b-dot.indigo { background: #818CF8; box-shadow: 0 0 8px #818CF8; }
+  .b-dot.green { background: #34D399; box-shadow: 0 0 8px #34D399; }
+  .b-dot.cyan { background: #38BDF8; box-shadow: 0 0 8px #38BDF8; }
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="dot-grid"></div>
+  <div class="halo-ring"></div>
+
+  <div class="brand-hero">
+    <div class="emblem-wrap">
+      <div class="emblem-inner">
+        <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" style="width:100%;height:100%;object-fit:cover;display:block;" />
+      </div>
+    </div>
+    <h1 class="wordmark">Zing</h1>
+    <div class="wordmark-sub">Download Manager</div>
+  </div>
+
+  <div class="ui-stage">
+    <div class="card-left">
+      <div class="card-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-zip-preview.png" alt="Remote ZIP64 Preview" />
+      </div>
+    </div>
+
+    <div class="card-right">
+      <div class="card-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-torrent-inspector.png" alt="BitTorrent Pieces Inspector" />
+      </div>
+    </div>
+
+    <div class="card-center">
+      <div class="card-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-inspector-8seg.png" alt="Zing Multi-Segment Engine" />
+      </div>
+    </div>
+  </div>
+
+  <div class="bottom-bar">
+    <div class="b-chip"><span class="b-dot indigo"></span>32&times; Zero-Merge I/O</div>
+    <div class="b-chip"><span class="b-dot green"></span>BitTorrent &amp; Magnets</div>
+    <div class="b-chip"><span class="b-dot cyan"></span>4K Video &amp; ZIP64</div>
+    <div class="b-chip"><span class="b-dot indigo"></span>Windows 10/11</div>
+  </div>
+</div>
+</body>
+</html>

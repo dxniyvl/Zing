@@ -1,0 +1,47 @@
+FFmpeg version: 9.1 (LGPL v2.1+)
+LAME version: 3.100 (LGPL v2+, statically linked)
+libvpx version: v1.17.0 (BSD-3-Clause, statically linked)
+dav1d version: 1.5.5 (BSD-2-Clause, statically linked)
+QuickJS-NG version: v0.18.0
+Target: x86_64-w64-mingw32
+Built at (UTC): 2026-12-05T03:50:59Z
+
+./configure flags:
+--arch=x86_64
+--target-os=mingw32
+--cross-prefix=x86_64-w64-mingw32-
+--pkg-config=pkg-config
+--prefix=/home/runner/work/Zing/Zing/work/ffmpeg-prefix
+--extra-cflags=-I/home/runner/work/Zing/Zing/work/deps/include
+--extra-ldflags=-L/home/runner/work/Zing/Zing/work/deps/lib -static-libgcc
+--extra-ldsoflags=-L/home/runner/work/Zing/Zing/work/deps/lib -static-libgcc
+--disable-gpl
+--disable-nonfree
+--disable-static
+--enable-shared
+--enable-small
+--disable-debug
+--disable-doc
+--disable-ffplay
+--enable-swscale
+--disable-avdevice
+--enable-network
+--enable-schannel
+--enable-mediafoundation
+--disable-autodetect
+--disable-pthreads
+--enable-w32threads
+--disable-everything
+--enable-ffmpeg
+--enable-ffprobe
+--enable-libmp3lame
+--enable-libvpx
+--enable-libdav1d
+--enable-protocol=file,pipe,concat,http,https,tls,tcp,crypto
+--enable-demuxer=mov,matroska,mpegts,concat,flv,ogg,mp3,aac,flac,wav,ac3,eac3,srt,webvtt,ass,hls
+--enable-muxer=mp4,matroska,webm,ipod,mp3,adts,ogg,opus,flac,wav,mpegts,srt,webvtt,ass
+--enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,opus,vorbis,mpegaudio,flac,ac3
+--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata
+--enable-decoder=h264,hevc,vp8,vp9,mpeg4,mjpeg,libdav1d,aac,aac_latm,opus,vorbis,mp3,mp3float,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,subrip,srt,webvtt,ass,movtext,text
+--enable-encoder=h264_mf,hevc_mf,libvpx_vp8,libvpx_vp9,mpeg4,aac,ac3,opus,libmp3lame,movtext,subrip,srt,webvtt,ass,text
+--enable-filter=format,scale,null,setpts,trim,atrim,asetpts,fps,aformat,aresample,anull

@@ -14,12 +14,15 @@ import {
   Magnet,
   Music,
   Play,
+  RotateCcw,
+  Scissors,
   Search,
   Subtitles,
   X,
 } from "lucide-react";
 import type {
   AddDownloadParams,
+  AddDownloadPromptPayload,
   CategoryKind,
   ConflictPolicy,
   MediaManifestSummary,
@@ -29,6 +32,12 @@ import type {
   ProbeResult,
   QueueConfig,
 } from "@zing/protocol";
+import {
+  estimateClipBytes,
+  formatClipFilenameSuffix,
+  formatSecondsToTimestamp,
+  validateClipSelection,
+} from "../lib/clipRange";
 import { formatBytes, isTorrentUrlOrMagnet } from "../lib/format";
 import { api, isTauriRuntime } from "../lib/ipc";
 import { looksLikeMediaManifestUrl, looksLikePlaylistUrl } from "../lib/mediaUrl";
@@ -39,6 +48,7 @@ import { ZingSelect } from "./ZingSelect";
 
 interface AddDownloadModalProps {
   initialUrl?: string;
+  initialPrompt?: AddDownloadPromptPayload | null;
   defaultSaveDir: string;
   defaultConnections: number;
   queues: QueueConfig[];
@@ -65,13 +75,16 @@ const CATEGORY_OPTIONS: CategoryKind[] = [
 
 type MediaContainer = "mp4" | "mkv" | "m4a" | "mp3";
 
-function sanitizeMediaFilename(title: string, ext: string): string {
+function sanitizeMediaFilename(title: string, ext: string, clipSuffix?: string | null): string {
   const clean = title
     .replace(/[<>:"/\\|?*]+/g, "_")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 120);
-  return `${clean || "video"}.${ext}`;
+    .replace(/[. ]+$/, "")
+    .slice(0, clipSuffix ? 96 : 120)
+    .replace(/[. ]+$/, "");
+  const stem = clean || "video";
+  return clipSuffix ? `${stem} ${clipSuffix}.${ext}` : `${stem}.${ext}`;
 }
 
 function formatDuration(secs?: number | null): string {
@@ -103,6 +116,7 @@ function formatVariantOption(v: MediaVideoVariant): string {
 
 export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   initialUrl = "",
+  initialPrompt = null,
   defaultSaveDir,
   defaultConnections,
   queues,
@@ -116,8 +130,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   const { t } = useI18n();
   const { silk, exit, reduced } = useZingMotion(reducedMotion);
 
-  const [url, setUrl] = useState(initialUrl);
+  const effectiveInitialUrl = initialPrompt?.url ?? initialUrl;
+  const [url, setUrl] = useState(effectiveInitialUrl);
   const [filename, setFilename] = useState("");
+  const [filenameManuallyEdited, setFilenameManuallyEdited] = useState(false);
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
   const [category, setCategory] = useState<CategoryKind>("general");
   const [queueId, setQueueId] = useState(queues[0]?.id ?? "main");
@@ -134,17 +150,93 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   const [selectedAudioId, setSelectedAudioId] = useState<string>("");
   const [selectedSubtitles, setSelectedSubtitles] = useState<string[]>([]);
   const [mediaContainer, setMediaContainer] = useState<MediaContainer>("mp4");
+  const [trimEnabled, setTrimEnabled] = useState<boolean>(Boolean(initialPrompt?.focus_trim));
+  const [trimStartInput, setTrimStartInput] = useState<string>("0:00");
+  const [trimEndInput, setTrimEndInput] = useState<string>("");
+  const [exactCut, setExactCut] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const isAudioOnly = mediaContainer === "mp3" || mediaContainer === "m4a";
+  const canTrimMedia =
+    mediaManifest != null &&
+    mediaManifest.stream_type === "extractor" &&
+    !mediaManifest.is_live &&
+    !mediaManifest.drm_protected;
+
+  const clipValidation = React.useMemo(() => {
+    if (!canTrimMedia || !trimEnabled) return null;
+    return validateClipSelection(trimStartInput, trimEndInput, mediaManifest?.duration_seconds);
+  }, [canTrimMedia, trimEnabled, trimStartInput, trimEndInput, mediaManifest?.duration_seconds]);
+
+  const activeClipSuffix = React.useMemo(() => {
+    if (!clipValidation || !clipValidation.valid || !clipValidation.isPartial) return null;
+    return formatClipFilenameSuffix(clipValidation.startSecs ?? 0, clipValidation.endSecs);
+  }, [clipValidation]);
+
+  const selectedVariant = React.useMemo(
+    () => mediaManifest?.video_variants.find((v) => v.variant_id === selectedVariantId) ?? null,
+    [mediaManifest, selectedVariantId]
+  );
+
+  const estimatedClipBytes = React.useMemo(() => {
+    if (!clipValidation || !clipValidation.valid || !clipValidation.clipDurationSecs) return null;
+    const baseBytes = isAudioOnly
+      ? (() => {
+          const track = mediaManifest?.audio_tracks.find((a) => a.track_id === selectedAudioId);
+          const dur = mediaManifest?.duration_seconds;
+          return track && dur && track.bandwidth_bps > 0
+            ? Math.round((dur * track.bandwidth_bps) / 8)
+            : null;
+        })()
+      : selectedVariant?.estimated_bytes;
+    return estimateClipBytes(
+      baseBytes,
+      clipValidation.clipDurationSecs,
+      mediaManifest?.duration_seconds
+    );
+  }, [
+    clipValidation,
+    isAudioOnly,
+    mediaManifest,
+    selectedAudioId,
+    selectedVariant,
+  ]);
+
+  const applyManifest = (manifest: MediaManifestSummary, expandTrim: boolean) => {
+    setMediaManifest(manifest);
+    const defaultContainer: MediaContainer =
+      manifest.video_variants.length > 0 ? "mp4" : "m4a";
+    setMediaContainer(defaultContainer);
+    setSelectedVariantId(manifest.video_variants[0]?.variant_id ?? "");
+    setSelectedAudioId(manifest.audio_tracks[0]?.track_id ?? "");
+    setSelectedSubtitles([]);
+    setFilenameManuallyEdited(false);
+    setFilename(sanitizeMediaFilename(manifest.title, defaultContainer));
+    setCategory(defaultContainer === "m4a" ? "music" : "video");
+    const allowTrim =
+      manifest.stream_type === "extractor" && !manifest.is_live && !manifest.drm_protected;
+    setTrimEnabled(allowTrim && expandTrim);
+    setTrimStartInput("0:00");
+    setTrimEndInput(
+      manifest.duration_seconds != null && manifest.duration_seconds > 0
+        ? formatSecondsToTimestamp(manifest.duration_seconds)
+        : ""
+    );
+    setExactCut(true);
+  };
+
+  useEffect(() => {
+    if (!mediaManifest || filenameManuallyEdited) return;
+    setFilename(sanitizeMediaFilename(mediaManifest.title, mediaContainer, activeClipSuffix));
+  }, [mediaManifest, mediaContainer, activeClipSuffix, filenameManuallyEdited]);
 
   const handleContainerChange = (next: MediaContainer) => {
     setMediaContainer(next);
     const audioOnly = next === "mp3" || next === "m4a";
     setCategory(audioOnly ? "music" : "video");
-    if (mediaManifest) {
-      setFilename(sanitizeMediaFilename(mediaManifest.title, next));
+    if (mediaManifest && !filenameManuallyEdited) {
+      setFilename(sanitizeMediaFilename(mediaManifest.title, next, activeClipSuffix));
     }
   };
 
@@ -156,7 +248,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
 
   const probeSeqRef = React.useRef(0);
 
-  const runProbe = async (targetUrl: string) => {
+  const runProbe = async (
+    targetUrl: string,
+    opts?: { focusTrim?: boolean; sessionToken?: string | null }
+  ) => {
     const trimmed = targetUrl.trim();
     if (!trimmed) return;
     if (isTorrentUrlOrMagnet(trimmed)) {
@@ -179,21 +274,18 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         setSelectedPlaylistIndices(new Set(pl.entries.map((e) => e.index)));
         setCategory("video");
       } else if (looksLikeMediaManifestUrl(trimmed)) {
-        const manifest = await api.probeMediaManifest(trimmed);
+        const manifest = await api.probeMediaManifest(
+          trimmed,
+          undefined,
+          opts?.sessionToken ?? null
+        );
         if (seq !== probeSeqRef.current) return;
-        setMediaManifest(manifest);
-        const defaultContainer: MediaContainer =
-          manifest.video_variants.length > 0 ? "mp4" : "m4a";
-        setMediaContainer(defaultContainer);
-        setSelectedVariantId(manifest.video_variants[0]?.variant_id ?? "");
-        setSelectedAudioId(manifest.audio_tracks[0]?.track_id ?? "");
-        setSelectedSubtitles([]);
-        setFilename(sanitizeMediaFilename(manifest.title, defaultContainer));
-        setCategory(defaultContainer === "m4a" ? "music" : "video");
+        applyManifest(manifest, Boolean(opts?.focusTrim));
       } else {
         const res = await api.probeDownload(trimmed);
         if (seq !== probeSeqRef.current) return;
         setProbe(res);
+        setFilenameManuallyEdited(false);
         if (res.filename) setFilename(res.filename);
         setCategory(res.category);
       }
@@ -212,11 +304,26 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   };
 
   useEffect(() => {
-    if (initialUrl.trim()) {
-      runProbe(initialUrl);
+    const target = initialPrompt?.url ?? initialUrl;
+    setUrl(target);
+    const preManifest = initialPrompt?.manifest ?? null;
+    if (
+      preManifest &&
+      preManifest.manifest_url &&
+      (preManifest.video_variants.some((v) => v.variant_id !== "") ||
+        preManifest.audio_tracks.length > 0)
+    ) {
+      applyManifest(preManifest, Boolean(initialPrompt?.focus_trim));
+      return;
+    }
+    if (target.trim()) {
+      runProbe(target, {
+        focusTrim: Boolean(initialPrompt?.focus_trim),
+        sessionToken: initialPrompt?.session_token ?? null,
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialUrl]);
+  }, [initialUrl, initialPrompt]);
 
   const browseFolder = async () => {
     if (!isTauriRuntime()) return;
@@ -243,6 +350,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     }
     if (mediaManifest?.drm_protected) {
       setError("[DRM Protected - Unsupported]");
+      return;
+    }
+    if (canTrimMedia && trimEnabled && clipValidation && !clipValidation.valid) {
+      setError(clipValidation.error ?? "Invalid start/end time range.");
       return;
     }
 
@@ -290,6 +401,13 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         return;
       }
 
+      const shouldApplyClip =
+        canTrimMedia &&
+        trimEnabled &&
+        clipValidation != null &&
+        clipValidation.valid &&
+        clipValidation.isPartial;
+
       const mediaSelection: MediaSelection | null = mediaManifest
         ? {
             stream_key: mediaManifest.stream_key,
@@ -297,11 +415,22 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
             audio_track_id: selectedAudioId || null,
             subtitle_track_ids: isAudioOnly ? [] : selectedSubtitles,
             container: mediaContainer,
+            ...(shouldApplyClip
+              ? {
+                  clip_start_secs: clipValidation.startSecs,
+                  clip_end_secs: clipValidation.endSecs,
+                  force_keyframes_at_cuts: exactCut,
+                }
+              : {}),
           }
         : null;
 
+      const matchesInitialPrompt =
+        initialPrompt != null && trimmed === initialPrompt.url.trim();
+
       const params: AddDownloadParams = {
         url: trimmed,
+        source_page_url: matchesInitialPrompt ? (initialPrompt.source_page_url ?? null) : null,
         filename_override: filename.trim() || null,
         save_dir_override:
           saveDir.trim() && saveDir.trim() !== defaultSaveDir.trim() ? saveDir.trim() : null,
@@ -314,6 +443,8 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
           ? { algo: checksumAlgo, hex: checksumHex.trim() }
           : null,
         media_selection: mediaSelection,
+        ephemeral_session: matchesInitialPrompt ? Boolean(initialPrompt.ephemeral_session) : false,
+        session_token: matchesInitialPrompt ? (initialPrompt.session_token ?? null) : null,
       };
       await onSubmitted(params);
       onClose();
@@ -337,6 +468,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     submitting ||
     !url.trim() ||
     Boolean(mediaManifest?.drm_protected) ||
+    Boolean(canTrimMedia && trimEnabled && clipValidation && !clipValidation.valid) ||
     (playlist != null && selectedPlaylistIndices.size === 0);
 
   return (
@@ -599,6 +731,186 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {canTrimMedia && (
+                    <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-[var(--text-primary)]">
+                          <input
+                            type="checkbox"
+                            checked={trimEnabled}
+                            onChange={(e) => setTrimEnabled(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-[var(--accent)]"
+                          />
+                          <Scissors className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.6} />
+                          <span>{t("addModal.trimToggle")}</span>
+                        </label>
+                        {trimEnabled && (
+                          <div className="flex items-center gap-2">
+                            {clipValidation?.valid && clipValidation.clipDurationSecs != null && (
+                              <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                                {t("addModal.trimDuration", {
+                                  duration: formatSecondsToTimestamp(clipValidation.clipDurationSecs),
+                                })}
+                                {estimatedClipBytes != null
+                                  ? ` · ~${formatBytes(estimatedClipBytes)}`
+                                  : ""}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTrimStartInput("0:00");
+                                setTrimEndInput(
+                                  mediaManifest.duration_seconds != null &&
+                                    mediaManifest.duration_seconds > 0
+                                    ? formatSecondsToTimestamp(mediaManifest.duration_seconds)
+                                    : ""
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>{t("addModal.trimReset")}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {trimEnabled && (
+                        <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)]/60 p-2.5">
+                          {mediaManifest.duration_seconds != null &&
+                            mediaManifest.duration_seconds > 0 && (() => {
+                              const totalDur = Math.max(1, Math.round(mediaManifest.duration_seconds));
+                              const curStart = Math.min(
+                                totalDur - 1,
+                                Math.max(0, Math.round(clipValidation?.startSecs ?? 0))
+                              );
+                              const curEnd = Math.min(
+                                totalDur,
+                                Math.max(
+                                  curStart + 1,
+                                  Math.round(clipValidation?.endSecs ?? totalDur)
+                                )
+                              );
+                              const leftPct = (curStart / totalDur) * 100;
+                              const rightPct = (curEnd / totalDur) * 100;
+                              return (
+                                <div className="px-0.5 pt-1">
+                                  <div className="relative h-5 flex items-center">
+                                    <div className="h-1.5 w-full rounded-full bg-[var(--border-strong)]" />
+                                    <div
+                                      className="absolute h-1.5 rounded-full bg-[var(--accent)]"
+                                      style={{
+                                        left: `${leftPct}%`,
+                                        width: `${Math.max(0, rightPct - leftPct)}%`,
+                                      }}
+                                    />
+                                    <input
+                                      type="range"
+                                      aria-label={t("addModal.trimStart")}
+                                      min={0}
+                                      max={totalDur}
+                                      step={1}
+                                      value={curStart}
+                                      onChange={(e) => {
+                                        const next = Math.min(Number(e.target.value), curEnd - 1);
+                                        setTrimStartInput(
+                                          formatSecondsToTimestamp(Math.max(0, next), totalDur >= 3600)
+                                        );
+                                      }}
+                                      className="zing-trim-range absolute inset-0 w-full"
+                                    />
+                                    <input
+                                      type="range"
+                                      aria-label={t("addModal.trimEnd")}
+                                      min={0}
+                                      max={totalDur}
+                                      step={1}
+                                      value={curEnd}
+                                      onChange={(e) => {
+                                        const next = Math.max(Number(e.target.value), curStart + 1);
+                                        setTrimEndInput(
+                                          formatSecondsToTimestamp(Math.min(totalDur, next), totalDur >= 3600)
+                                        );
+                                      }}
+                                      className="zing-trim-range absolute inset-0 w-full"
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="mb-1 block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                {t("addModal.trimStart")}
+                              </label>
+                              <input
+                                type="text"
+                                value={trimStartInput}
+                                onChange={(e) => setTrimStartInput(e.target.value)}
+                                onBlur={() => {
+                                  if (clipValidation?.startSecs != null) {
+                                    const showHrs =
+                                      (mediaManifest.duration_seconds ?? 0) >= 3600 ||
+                                      clipValidation.startSecs >= 3600;
+                                    setTrimStartInput(
+                                      formatSecondsToTimestamp(clipValidation.startSecs, showHrs)
+                                    );
+                                  }
+                                }}
+                                placeholder="0:00"
+                                className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                {t("addModal.trimEnd")}
+                              </label>
+                              <input
+                                type="text"
+                                value={trimEndInput}
+                                onChange={(e) => setTrimEndInput(e.target.value)}
+                                onBlur={() => {
+                                  if (trimEndInput.trim() && clipValidation?.endSecs != null) {
+                                    const showHrs =
+                                      (mediaManifest.duration_seconds ?? 0) >= 3600 ||
+                                      clipValidation.endSecs >= 3600;
+                                    setTrimEndInput(
+                                      formatSecondsToTimestamp(clipValidation.endSecs, showHrs)
+                                    );
+                                  }
+                                }}
+                                placeholder={
+                                  mediaManifest.duration_seconds != null
+                                    ? formatSecondsToTimestamp(mediaManifest.duration_seconds)
+                                    : "End of video"
+                                }
+                                className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
+                              />
+                            </div>
+                          </div>
+
+                          <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={exactCut}
+                              onChange={(e) => setExactCut(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[var(--accent)]"
+                            />
+                            <span>{t("addModal.trimExactCut")}</span>
+                          </label>
+
+                          {clipValidation && !clipValidation.valid && clipValidation.error && (
+                            <div className="text-[11px] text-[var(--state-error)]">
+                              {clipValidation.error}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -702,7 +1014,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 <input
                   type="text"
                   value={filename}
-                  onChange={(e) => setFilename(e.target.value)}
+                  onChange={(e) => {
+                    setFilename(e.target.value);
+                    setFilenameManuallyEdited(true);
+                  }}
                   placeholder="Auto-detected"
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-input)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
                 />

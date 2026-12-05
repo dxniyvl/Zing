@@ -1,6 +1,6 @@
 {
   "name": "zing-monorepo",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "author": "dxniyvl",
   "repository": "https://github.com/dxniyvl/Zing",
   "private": true,
@@ -20,6 +20,7 @@
     "typecheck": "npm --prefix packages/protocol run typecheck && npm --prefix apps/desktop run typecheck && npm --prefix apps/extension run typecheck",
     "package:windows": "powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
     "package:portable": "powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -PortableOnly",
+    "package:msix": "powershell -ExecutionPolicy Bypass -File scripts/package-msix.ps1",
     "lint": "pnpm -r lint"
   },
   "devDependencies": {

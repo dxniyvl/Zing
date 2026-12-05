@@ -156,9 +156,44 @@ pub fn discover_nmh_binary_in_dir(exe_dir: &Path) -> PathBuf {
     }
 }
 
+fn is_msix_packaged() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+        use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+
+        let mut len: u32 = 0;
+        // SAFETY: Passing a zero-length buffer queries whether the current process has a package identity.
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+        rc == ERROR_INSUFFICIENT_BUFFER || rc == ERROR_SUCCESS
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn host_binary_exists(path: &Path) -> bool {
+    // Windows MSIX AppExecutionAlias entries use `IO_REPARSE_TAG_APPEXECLINK`, where `is_file()`
+    // can return false; `symlink_metadata` inspects the alias stub itself without resolving it.
+    path.is_file() || std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_dir())
+}
+
 /// Locates `zing-nmh.exe` alongside the current executable or in its
-/// `bin/` subdirectory (NSIS/WiX/Portable packaged layouts).
+/// `bin/` subdirectory (NSIS/WiX/Portable packaged layouts), preferring the
+/// stable `WindowsApps` execution alias when running as an MSIX package.
 pub fn discover_nmh_binary_path() -> PathBuf {
+    if is_msix_packaged()
+        && let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+    {
+        let alias = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("zing-nmh.exe");
+        if host_binary_exists(&alias) {
+            return alias;
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -258,7 +293,7 @@ pub fn repair_legacy_nmh_manifests() -> usize {
 pub fn install_native_messaging_hosts(
     opts: &NmhInstallOptions,
 ) -> Result<BrowserIntegrationStatus, CoreError> {
-    if !opts.dry_run && !opts.host_binary_path.is_file() {
+    if !opts.dry_run && !host_binary_exists(&opts.host_binary_path) {
         return Err(CoreError::Internal(format!(
             "Native Messaging host binary not found at '{}'",
             opts.host_binary_path.display()
@@ -266,7 +301,7 @@ pub fn install_native_messaging_hosts(
     }
     std::fs::create_dir_all(&opts.manifest_dir)?;
 
-    let host_exists = opts.host_binary_path.is_file();
+    let host_exists = host_binary_exists(&opts.host_binary_path);
     let host_path_str = opts.host_binary_path.to_string_lossy().to_string();
     let mut statuses = Vec::with_capacity(opts.browsers.len());
     for &browser in &opts.browsers {
@@ -352,7 +387,19 @@ pub fn uninstall_native_messaging_hosts(
 fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
+        _ => {
+            #[cfg(windows)]
+            {
+                host_binary_exists(a)
+                    && host_binary_exists(b)
+                    && a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
     }
 }
 
@@ -440,7 +487,7 @@ fn validate_manifest_file(
         return (None, false, Some("Manifest missing 'path'".to_string()));
     };
     let host_path = Path::new(host_str);
-    if !host_path.is_file() {
+    if !host_binary_exists(host_path) {
         return (
             registered_host,
             false,
@@ -471,7 +518,7 @@ pub fn inspect_browser_integration(
         BrowserTarget::Firefox,
     ];
 
-    let host_exists = host_binary_path.is_file();
+    let host_exists = host_binary_exists(host_binary_path);
     let mut statuses = Vec::with_capacity(browsers.len());
     for browser in browsers {
         let manifest_path = manifest_path_for(manifest_dir, browser);

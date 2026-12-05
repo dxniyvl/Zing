@@ -25,6 +25,7 @@ import type { CategoryKind, DownloadState, DownloadSummary, QueueConfig } from "
 import {
   extractDomain,
   formatBytes,
+  formatEstimatedBytes,
   formatEta,
   formatPercent,
   formatRatio,
@@ -142,17 +143,22 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     const conn = isActive ? (live?.conn ?? item.active_connections) : 0;
     const peers = isActive || isSeeding ? (live?.peers ?? item.torrent?.peers ?? 0) : 0;
 
+    const hasStagePct =
+      live?.stagePct != null &&
+      (item.state === "downloading" || item.state === "merging" || item.state === "scanning");
+
     const baseRatio =
       item.state === "completed"
         ? 1
-        : live?.stagePct != null && (item.state === "merging" || item.state === "scanning")
-        ? Math.max(0, Math.min(1, live.stagePct / 100))
+        : hasStagePct
+        ? Math.max(0, Math.min(1, live.stagePct! / 100))
         : totalBytes && totalBytes > 0
         ? Math.max(0, Math.min(1, dlBytes / totalBytes))
         : 0;
 
     const isIndeterminate =
-      item.state === "probing" || (item.state === "downloading" && totalBytes == null);
+      item.state === "probing" ||
+      (item.state === "downloading" && totalBytes == null && !hasStagePct);
 
     // Register GPU scaleX progress bar node whenever the determinate bar mounts;
     // updates happen in rAF with zero React re-renders.
@@ -370,7 +376,11 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
         {/* Size */}
         <div className="font-telemetry text-right text-[12px] text-[var(--text-secondary)]">
-          {totalBytes != null ? formatBytes(totalBytes) : formatBytes(dlBytes)}
+          {totalBytes != null
+            ? isActive && live?.totalEstimated
+              ? formatEstimatedBytes(totalBytes)
+              : formatBytes(totalBytes)
+            : formatBytes(dlBytes)}
         </div>
 
         {/* Status / % */}
@@ -421,8 +431,8 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                   : t(stateLabelKey(item.state))}
               </span>
               <span className="font-telemetry min-w-[42px] text-right text-[12px] font-medium text-[var(--text-primary)]">
-                {live?.stagePct != null && (item.state === "merging" || item.state === "scanning")
-                  ? `${live.stagePct.toFixed(1)}%`
+                {hasStagePct
+                  ? `${live.stagePct!.toFixed(1)}%`
                   : formatPercent(dlBytes, totalBytes)}
               </span>
             </span>

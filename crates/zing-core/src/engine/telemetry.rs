@@ -50,11 +50,17 @@ pub struct ActiveTelemetry {
     pub id: Uuid,
     pub total_bytes: AtomicU64,
     pub has_total: AtomicBool,
+    /// When `true`, `total_bytes` is a smoothed estimate (e.g. `yt-dlp` / `ffmpeg` clip estimate)
+    /// rather than an exact Content-Length.
+    pub total_is_estimated: AtomicBool,
     pub downloaded_bytes: AtomicU64,
     /// Bytes restored from local resume cache (excluded from network EWMA speed calculation).
     pub cached_bytes: AtomicU64,
     pub active_connections: AtomicU32,
     pub speed_bps: AtomicU64,
+    /// When `true`, `TelemetryAggregator` preserves `speed_bps` and `eta_seconds` written by the
+    /// active downloader (e.g. `ffmpeg` clip encoding) instead of overwriting them with byte-EWMA.
+    pub external_rate_eta: AtomicBool,
     pub is_torrent: AtomicBool,
     pub upload_bps: AtomicU64,
     pub uploaded_bytes: AtomicU64,
@@ -73,10 +79,12 @@ impl ActiveTelemetry {
             id,
             total_bytes: AtomicU64::new(total_bytes.unwrap_or(0)),
             has_total: AtomicBool::new(total_bytes.is_some()),
+            total_is_estimated: AtomicBool::new(false),
             downloaded_bytes: AtomicU64::new(downloaded_bytes),
             cached_bytes: AtomicU64::new(0),
             active_connections: AtomicU32::new(0),
             speed_bps: AtomicU64::new(0),
+            external_rate_eta: AtomicBool::new(false),
             is_torrent: AtomicBool::new(false),
             upload_bps: AtomicU64::new(0),
             uploaded_bytes: AtomicU64::new(0),
@@ -407,6 +415,7 @@ impl TelemetryController {
                     eta_s: entry.eta_seconds(),
                     conn: entry.active_connections.load(Ordering::Relaxed),
                     stage_pct: entry.stage_pct(),
+                    total_estimated: entry.total_is_estimated.load(Ordering::Relaxed).then_some(true),
                     up_bps: is_torrent.then(|| entry.upload_bps.load(Ordering::Relaxed)),
                     peers: is_torrent.then(|| entry.peers.load(Ordering::Relaxed)),
                     seeds: is_torrent.then(|| entry.seeds.load(Ordering::Relaxed)),
@@ -553,7 +562,9 @@ async fn run_telemetry_loop(
             }
 
             let is_torrent = entry.is_torrent.load(Ordering::Relaxed);
-            let (bps, eta_s) = if is_torrent {
+            let use_external_rate_eta =
+                is_torrent || entry.external_rate_eta.load(Ordering::Relaxed);
+            let (bps, eta_s) = if use_external_rate_eta {
                 (
                     entry.speed_bps.load(Ordering::Relaxed),
                     entry.eta_seconds(),
@@ -643,6 +654,7 @@ async fn run_telemetry_loop(
                     eta_s,
                     conn,
                     stage_pct,
+                    total_estimated: entry.total_is_estimated.load(Ordering::Relaxed).then_some(true),
                     up_bps,
                     peers,
                     seeds,

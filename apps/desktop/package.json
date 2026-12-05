@@ -1,6 +1,6 @@
 {
   "name": "@zing/desktop",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "private": true,
   "type": "module",
   "description": "Zing Windows desktop UI and floating Drop Basket (Tauri v2 + React + Tailwind + Motion)",

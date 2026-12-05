@@ -135,6 +135,7 @@ describe("ZingMediaPill under YouTube Trusted Types CSP (P0-1)", () => {
       documentElement: docEl,
       fullscreenElement: null,
       createElement: (tag: string) => new TrustedTypesElement(tag),
+      createElementNS: (_ns: string, tag: string) => new TrustedTypesElement(tag),
       contains: (node: TrustedTypesElement | null) => docEl.contains(node),
       querySelectorAll: () => [],
       querySelector: () => null,
@@ -219,6 +220,7 @@ describe("ZingMediaPill under YouTube Trusted Types CSP (P0-1)", () => {
     expect(texts).toContain("1080p60 MP4");
     expect(texts).toContain("Audio Only (M4A)");
     expect(texts).toContain("Audio Only (MP3)");
+    expect(texts).toContain("Trim / Download Clip…");
 
     pill.destroy();
     expect(body.children.length).toBe(0);

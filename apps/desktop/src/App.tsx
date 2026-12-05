@@ -1,10 +1,10 @@
 import React, { Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { enable as enableAutostart, disable as disableAutostart } from "@tauri-apps/plugin-autostart";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
   AddDownloadParams,
+  AddDownloadPromptPayload,
   AppSettings,
   BackdropMode,
   BrowserIntegrationStatus,
@@ -295,7 +295,7 @@ export const App: React.FC = () => {
   }, [sidebarCollapsed, sidebarFilter, statusFilter, sortCol, sortDir, inspectedId]);
 
   // Modals & Overlays
-  const [addModalUrl, setAddModalUrl] = useState<string | null>(null);
+  const [addModalPrompt, setAddModalPrompt] = useState<AddDownloadPromptPayload | null>(null);
   const [torrentPrompt, setTorrentPrompt] = useState<TorrentPromptRequest | null>(null);
   const [zipPreviewUrl, setZipPreviewUrl] = useState<string | null>(null);
   const [refreshItem, setRefreshItem] = useState<DownloadSummary | null>(null);
@@ -685,6 +685,13 @@ export const App: React.FC = () => {
         })
       );
       await register(
+        listen<AddDownloadPromptPayload>("zing://open-add-download-prompt", (ev) => {
+          if (ev.payload?.url) {
+            setAddModalPrompt(ev.payload);
+          }
+        })
+      );
+      await register(
         listen<string[]>("zing://clipboard-urls", (ev) => {
           const torrents = ev.payload.filter(isTorrentUrlOrMagnet);
           const regular = ev.payload.filter((u) => !isTorrentUrlOrMagnet(u));
@@ -692,7 +699,7 @@ export const App: React.FC = () => {
             setTorrentPrompt({ input: torrents[0] });
           }
           if (regular.length === 1 && torrents.length === 0) {
-            setAddModalUrl(regular[0]);
+            setAddModalPrompt({ url: regular[0] });
           } else if (regular.length > (torrents.length > 0 ? 0 : 1)) {
             api
               .addBatch(
@@ -711,7 +718,7 @@ export const App: React.FC = () => {
             setTorrentPrompt({ input: torrents[0] });
           }
           if (regular.length === 1 && torrents.length === 0) {
-            setAddModalUrl(regular[0]);
+            setAddModalPrompt({ url: regular[0] });
           } else if (regular.length > (torrents.length > 0 ? 0 : 1)) {
             // Multiple dropped URLs -> enqueue batch cleanly
             api
@@ -725,7 +732,7 @@ export const App: React.FC = () => {
       );
       await register(
         listen<string>("zing://ui-action", (ev) => {
-          if (ev.payload === "add_url") setAddModalUrl("");
+          if (ev.payload === "add_url") setAddModalPrompt({ url: "" });
         })
       );
       await register(
@@ -811,13 +818,6 @@ export const App: React.FC = () => {
             await api.setBasketVisible(persisted.show_drop_basket).catch(() => {});
             setBasketVisible(persisted.show_drop_basket);
           }
-
-          if (patch.launch_on_startup !== undefined) {
-            try {
-              if (persisted.launch_on_startup) await enableAutostart();
-              else await disableAutostart();
-            } catch {}
-          }
           return;
         } catch (err) {
           console.error("Failed to save settings:", err);
@@ -878,6 +878,11 @@ export const App: React.FC = () => {
       await api.installAppUpdate((prog) => {
         setUpdateProgress(prog);
       });
+      if (availableUpdate.is_portable) {
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+        setAvailableUpdate(null);
+      }
     } catch (err) {
       setUpdateError(String(err));
       setUpdateInstalling(false);
@@ -968,7 +973,7 @@ export const App: React.FC = () => {
       if (isTorrentUrlOrMagnet(prefill)) {
         setTorrentPrompt({ input: prefill });
       } else {
-        setAddModalUrl(prefill);
+        setAddModalPrompt({ url: prefill });
       }
       return;
     }
@@ -990,11 +995,11 @@ export const App: React.FC = () => {
         }
       } catch {}
     }
-    setAddModalUrl(clipUrl);
+    setAddModalPrompt({ url: clipUrl });
   }, []);
 
   const hasOpenModal =
-    addModalUrl !== null ||
+    addModalPrompt !== null ||
     torrentPrompt !== null ||
     zipPreviewUrl !== null ||
     refreshItem !== null ||
@@ -1023,7 +1028,7 @@ export const App: React.FC = () => {
           }
           return;
         }
-        setAddModalUrl(null);
+        setAddModalPrompt(null);
         setTorrentPrompt(null);
         setZipPreviewUrl(null);
         setRefreshItem(null);
@@ -1214,7 +1219,7 @@ export const App: React.FC = () => {
         if (isTorrentUrlOrMagnet(m[0])) {
           setTorrentPrompt({ input: m[0] });
         } else {
-          setAddModalUrl(m[0]);
+          setAddModalPrompt({ url: m[0] });
         }
       }
     }
@@ -1641,15 +1646,16 @@ export const App: React.FC = () => {
         {/* Modals */}
         <Suspense fallback={null}>
           <AnimatePresence>
-          {addModalUrl !== null && (
+          {addModalPrompt !== null && (
             <AddDownloadModal
               key="add-download-modal"
-              initialUrl={addModalUrl}
+              initialUrl={addModalPrompt.url}
+              initialPrompt={addModalPrompt}
               defaultSaveDir={settings.default_save_dir}
               defaultConnections={settings.default_connections}
               queues={queues}
               reducedMotion={settings.reduced_motion}
-              onClose={() => setAddModalUrl(null)}
+              onClose={() => setAddModalPrompt(null)}
               onSubmitted={async (params: AddDownloadParams) => {
                 await api.addDownload(params);
               }}

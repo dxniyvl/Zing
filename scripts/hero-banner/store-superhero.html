@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>Zing — 16:9 Store Super Hero Art (3840x2160)</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+  .hero {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    background:
+      radial-gradient(960px 620px at 68% 36%, rgba(99, 102, 241, 0.22), transparent 72%),
+      radial-gradient(640px 480px at 18% 24%, rgba(129, 140, 248, 0.14), transparent 72%),
+      radial-gradient(620px 520px at 84% 82%, rgba(56, 189, 248, 0.14), transparent 72%),
+      radial-gradient(520px 440px at 42% 86%, rgba(52, 211, 153, 0.10), transparent 72%),
+      #08080B;
+    display: grid;
+    grid-template-columns: 740px 1fr;
+    align-items: center;
+    padding: 68px 80px;
+    gap: 56px;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
+    background-size: 28px 28px;
+    -webkit-mask-image: radial-gradient(ellipse 84% 78% at 58% 48%, rgba(0,0,0,0.92) 15%, transparent 90%);
+    mask-image: radial-gradient(ellipse 84% 78% at 58% 48%, rgba(0,0,0,0.92) 15%, transparent 90%);
+  }
+
+  /* Left Editorial Column */
+  .left-col {
+    position: relative;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .brand-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 18px 8px 10px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+  .brand-title {
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: -0.015em;
+    color: #FAFAFA;
+  }
+  .brand-sep {
+    width: 1px;
+    height: 14px;
+    background: rgba(255, 255, 255, 0.16);
+  }
+  .brand-sub {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    color: #A1A1AA;
+  }
+  .headline {
+    margin-top: 30px;
+    font-size: 76px;
+    font-weight: 790;
+    letter-spacing: -0.042em;
+    line-height: 1.03;
+    color: #FAFAFA;
+  }
+  .headline-accent {
+    display: block;
+    background: linear-gradient(92deg, #E4E4E7 0%, #A5B4FC 32%, #38BDF8 68%, #34D399 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .subtitle {
+    margin-top: 22px;
+    font-size: 20px;
+    line-height: 1.5;
+    color: #A1A1AA;
+    max-width: 650px;
+    font-weight: 420;
+  }
+
+  .feat-grid {
+    margin-top: 38px;
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .feat-item {
+    border-radius: 15px;
+    background: rgba(18, 18, 24, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fi-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .fi-title {
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: -0.015em;
+    color: #FAFAFA;
+  }
+  .fi-badge {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(129, 140, 248, 0.16);
+    color: #C7D2FE;
+    border: 1px solid rgba(129, 140, 248, 0.32);
+  }
+  .fi-badge.green {
+    background: rgba(52, 211, 153, 0.14);
+    color: #6EE7B7;
+    border-color: rgba(52, 211, 153, 0.30);
+  }
+  .fi-badge.cyan {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7DD3FC;
+    border-color: rgba(56, 189, 248, 0.30);
+  }
+  .fi-desc {
+    font-size: 13.5px;
+    line-height: 1.42;
+    color: #A1A1AA;
+  }
+
+  /* Right Visual Stage */
+  .right-stage {
+    position: relative;
+    z-index: 5;
+    width: 100%;
+    height: 920px;
+  }
+  .win-main {
+    position: absolute;
+    left: 0px;
+    top: 10px;
+    width: 930px;
+    height: 550px;
+    border-radius: 16px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(129, 140, 248, 0.62), rgba(255,255,255,0.16));
+    box-shadow: 0 36px 90px rgba(0, 0, 0, 0.88), 0 0 80px rgba(99, 102, 241, 0.16);
+    z-index: 4;
+  }
+  .win-torrent {
+    position: absolute;
+    right: -6px;
+    bottom: 64px;
+    width: 640px;
+    height: 366px;
+    border-radius: 16px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.48), rgba(56, 189, 248, 0.38));
+    box-shadow: -28px 34px 90px rgba(0, 0, 0, 0.92), 0 0 60px rgba(52, 211, 153, 0.12);
+    z-index: 6;
+  }
+  .win-light {
+    position: absolute;
+    left: -20px;
+    bottom: 18px;
+    width: 416px;
+    height: 234px;
+    border-radius: 14px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.65), rgba(161, 161, 170, 0.28));
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.88);
+    z-index: 7;
+  }
+  .win-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 14.5px;
+    overflow: hidden;
+    background: #0C0C0E;
+  }
+  .win-light .win-inner {
+    border-radius: 12.5px;
+  }
+  .win-main .win-inner img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .win-torrent .win-inner img {
+    width: 118%;
+    height: auto;
+    margin-left: -18%;
+    margin-top: -31%;
+    display: block;
+  }
+  .win-light .win-inner img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* Satellites */
+  .sat-basket {
+    position: absolute;
+    right: 22px;
+    top: 4px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 20px 15px;
+    border-radius: 16px;
+    background: rgba(18, 18, 24, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.85), 0 0 36px rgba(99, 102, 241, 0.22);
+    overflow: hidden;
+  }
+  .sb-speed {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 22px;
+    font-weight: 700;
+    color: #FAFAFA;
+  }
+  .sb-sub {
+    font-size: 12.5px;
+    color: #A1A1AA;
+  }
+  .sb-bar {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 4px;
+    background: linear-gradient(90deg, #6366F1, #38BDF8, #34D399);
+  }
+
+  .sat-pill {
+    position: absolute;
+    right: 24px;
+    bottom: 10px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 20px;
+    border-radius: 15px;
+    background: rgba(18, 18, 24, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.85);
+  }
+  .sp-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #34D399;
+    box-shadow: 0 0 12px #34D399;
+  }
+  .sp-title {
+    font-size: 14.5px;
+    font-weight: 660;
+    color: #FAFAFA;
+  }
+  .sp-meta {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    color: #7DD3FC;
+  }
+</style>
+</head>
+<body>
+<div class="hero">
+  <div class="dot-grid"></div>
+
+  <div class="left-col">
+    <div class="brand-pill">
+      <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" style="width:30px;height:30px;border-radius:7px;display:block;" />
+      <span class="brand-title">Zing Download Manager</span>
+      <span class="brand-sep"></span>
+      <span class="brand-sub">Windows 10/11 &middot; Rust</span>
+    </div>
+
+    <h1 class="headline">
+      Download at
+      <span class="headline-accent">full throttle.</span>
+    </h1>
+
+    <p class="subtitle">
+      A modern, open-source Windows download manager powered by zero-merge overlapped I/O, built-in BitTorrent, 4K media grabbing, and smart automation.
+    </p>
+
+    <div class="feat-grid">
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">Zero-Merge Engine</span>
+          <span class="fi-badge">32&times;</span>
+        </div>
+        <div class="fi-desc">Overlapped sparse writes &amp; 4 KiB work-stealing—zero 99% merge stalls.</div>
+      </div>
+
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">BitTorrent &amp; Magnets</span>
+          <span class="fi-badge green">librqbit</span>
+        </div>
+        <div class="fi-desc">Selective file picking, piece map, DHT/PEX &amp; custom seeding rules.</div>
+      </div>
+
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">4K Video &amp; HLS/DASH</span>
+          <span class="fi-badge cyan">FFmpeg</span>
+        </div>
+        <div class="fi-desc">Floating Video Pill, playlists, subtitles &amp; MP3/M4A in ~65 MB total.</div>
+      </div>
+
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">Remote ZIP64 Preview</span>
+          <span class="fi-badge cyan">&lt; 5%</span>
+        </div>
+        <div class="fi-desc">Inspect remote archives over HTTP Range and extract only what you need.</div>
+      </div>
+
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">Browser &amp; Drop Basket</span>
+          <span class="fi-badge">&lt; 5 ms</span>
+        </div>
+        <div class="fi-desc">Chrome, Edge, Brave &amp; Firefox capture with RAM-only Incognito mode.</div>
+      </div>
+
+      <div class="feat-item">
+        <div class="fi-hdr">
+          <span class="fi-title">Queues &amp; Site Grabber</span>
+          <span class="fi-badge green">Win11 Mica</span>
+        </div>
+        <div class="fi-desc">Scheduled queues, sleep/shutdown actions, offline mirror &amp; ETag sync.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="right-stage">
+    <div class="win-main">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-inspector-8seg.png" alt="Zing 8-Segment Inspector" />
+      </div>
+    </div>
+
+    <div class="win-torrent">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-torrent-inspector.png" alt="Zing Torrent Pieces Inspector" />
+      </div>
+    </div>
+
+    <div class="win-light">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-light-clean.png" alt="Zing Light Mica Theme" />
+      </div>
+    </div>
+
+    <div class="sat-basket">
+      <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" style="width:38px;height:38px;border-radius:9px;display:block;" />
+      <div>
+        <div class="sb-speed">75.0 MB/s</div>
+        <div class="sb-sub">Floating Drop Basket &middot; 2 active</div>
+      </div>
+      <div class="sb-bar"></div>
+    </div>
+
+    <div class="sat-pill">
+      <span class="sp-dot"></span>
+      <div>
+        <div class="sp-title">0 ms Merge &middot; 80%–150% UI Scale</div>
+        <div class="sp-meta">mimalloc &middot; SQLite WAL &middot; WebView2 Tray Reclaim</div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

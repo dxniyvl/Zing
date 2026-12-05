@@ -105,6 +105,12 @@
   "addModal.mediaQuality": "ویڈیو کوالٹی",
   "addModal.mediaAudio": "آڈیو ٹریک",
   "addModal.mediaSubtitles": "سب ٹائٹلز شامل کریں",
+  "addModal.trimToggle": "ویڈیو کا مخصوص حصہ ڈاؤن لوڈ کریں (کلپ)",
+  "addModal.trimStart": "شروع کا وقت",
+  "addModal.trimEnd": "اختتام کا وقت",
+  "addModal.trimReset": "ری سیٹ",
+  "addModal.trimExactCut": "درست آغاز اور اختتام (کٹ پر ری انکوڈ)",
+  "addModal.trimDuration": "کلپ: {duration}",
   "addModal.playlistSelectOne": "کم از کم ایک پلے لسٹ آئٹم منتخب کریں۔",
 
   "inspector.title": "ڈاؤن لوڈ پیشرفت",
@@ -370,6 +376,7 @@
   "update.downloading": "Zing v{latest} ڈاؤن لوڈ ہو رہا ہے…",
   "update.verifying": "SHA-256 تصدیق…",
   "update.launching": "انسٹالر شروع ہو رہا ہے…",
+  "update.opening": "ڈاؤن لوڈ شدہ پیکج کھولا جا رہا ہے…",
   "update.openReleasePage": "ریلیز صفحہ کھولیں",
 
   "addModal.openTorrentFile": ".torrent کھولیں",

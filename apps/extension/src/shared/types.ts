@@ -74,6 +74,11 @@ export type ExtensionMessage =
       mediaSelection?: MediaSelection | null;
       filename?: string;
     }
+  | {
+      type: "open_media_trim_dialog";
+      url: string;
+      stream?: ExtensionMediaSummary | null;
+    }
   | { type: "dismiss_media_pill_site"; host: string }
   | {
       type: "page_url_changed";

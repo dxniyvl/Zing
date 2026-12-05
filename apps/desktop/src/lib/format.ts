@@ -18,6 +18,20 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${(bytes / TB).toFixed(2)} TB`;
 }
 
+/**
+ * Formats an estimated total size with a `~` prefix and coarse rounding (e.g. `~140 MB`)
+ * so partial clip or HLS/DASH estimates look clean and steady while downloading.
+ */
+export function formatEstimatedBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "--";
+  if (bytes < KB) return `~${Math.round(bytes)} B`;
+  if (bytes < MB) return `~${Math.round(bytes / KB)} KB`;
+  if (bytes < 10 * MB) return `~${(bytes / MB).toFixed(1)} MB`;
+  if (bytes < GB) return `~${Math.round(bytes / MB)} MB`;
+  if (bytes < TB) return `~${(bytes / GB).toFixed(1)} GB`;
+  return `~${(bytes / TB).toFixed(1)} TB`;
+}
+
 export function formatSpeed(bps: number | null | undefined): string {
   if (bps == null || !Number.isFinite(bps) || bps <= 0) return "0 KB/s";
   if (bps < KB) return `${Math.round(bps)} B/s`;

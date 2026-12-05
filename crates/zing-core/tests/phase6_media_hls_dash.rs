@@ -359,6 +359,7 @@ async fn hls_multivariant_aes128_and_dash_mux_pass_ffprobe() {
         audio_track_id: None,
         subtitle_track_ids: Vec::new(),
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let hls_item = engine.add_download_async(hls_add).await.expect("add HLS");
     let hls_done = engine
@@ -410,6 +411,7 @@ async fn hls_multivariant_aes128_and_dash_mux_pass_ffprobe() {
         audio_track_id: Some(dash_summary.audio_tracks[0].track_id.clone()),
         subtitle_track_ids: Vec::new(),
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let dash_item = engine.add_download_async(dash_add).await.expect("add DASH");
     let dash_done = engine
@@ -850,6 +852,7 @@ async fn engine_conflict_policy_audio_only_extensionless_dash_and_scratch_cleanu
         audio_track_id: None,
         subtitle_track_ids: Vec::new(),
         container: "m4a".to_string(),
+        ..Default::default()
     });
     let item_audio = engine.add_download_async(add_audio).await.unwrap();
     let done_audio = engine
@@ -874,6 +877,7 @@ async fn engine_conflict_policy_audio_only_extensionless_dash_and_scratch_cleanu
         audio_track_id: None,
         subtitle_track_ids: Vec::new(),
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let item_extless = engine.add_download_async(add_extless).await.unwrap();
     let done_extless = engine
@@ -1180,6 +1184,7 @@ async fn hls_strict_iv_empty_playlist_opus_m4a_and_subtitles() {
         audio_track_id: None,
         subtitle_track_ids: vec![sub_summary.subtitle_tracks[0].track_id.clone()],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let item_sub = engine.add_download_async(add_sub).await.unwrap();
     let done_sub = engine
@@ -1490,6 +1495,7 @@ async fn p2_hls_drm_cleanup_clearkey_and_proxy_failover() {
         audio_track_id: None,
         subtitle_track_ids: vec![],
         container: "M4A".to_string(),
+        ..Default::default()
     });
     let fo_item = engine.add_download_async(failover_add).await.unwrap();
     let fo_done = engine.wait_for_terminal(fo_item.id, Duration::from_secs(20)).await.unwrap();
@@ -1687,6 +1693,7 @@ async fn p1_1_multitrack_hls_resume_skips_completed_video_track() {
         audio_track_id: None,
         subtitle_track_ids: vec![],
         container: "mp4".to_string(),
+        ..Default::default()
     });
 
     let item = engine.add_download_async(add).await.unwrap();

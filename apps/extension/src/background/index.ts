@@ -1677,6 +1677,54 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         return { ok: true };
       }
 
+      case "open_media_trim_dialog": {
+        const tab = sender.tab ?? (await resolveActiveTab());
+        let registeredStream: ExtensionMediaSummary | null = null;
+        if (sender.tab?.id != null) {
+          await hydrateTabMediaStreams();
+          const tabStreams = mediaStreamsByTab.get(sender.tab.id);
+          registeredStream =
+            tabStreams != null
+              ? (Array.from(tabStreams.values()).find((s) => s.manifest_url === msg.url) ?? null)
+              : null;
+          if (!registeredStream) {
+            return { ok: false, error: "requested media URL is not registered for this tab" };
+          }
+        }
+        const cookies = await collectCookiesWithTabFallback(msg.url, tab);
+        const headerEntry = getTabRequestHeaders(tab?.id, msg.url);
+        const headers: Record<string, string> = { ...(headerEntry?.headers ?? {}) };
+        if (tab?.url && !Object.keys(headers).some((k) => k.toLowerCase() === "referer")) {
+          headers["Referer"] = tab.url;
+        }
+        if (!Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) {
+          headers["User-Agent"] = navigator.userAgent;
+        }
+        const candidate = registeredStream ?? msg.stream ?? null;
+        const hasRealManifest =
+          candidate != null &&
+          !candidate.probing &&
+          !(
+            candidate.video_variants.length === 1 &&
+            candidate.video_variants[0]?.variant_id === ""
+          );
+        let manifest: MediaManifestSummary | null = null;
+        if (hasRealManifest && candidate) {
+          const { probing: _ignored, ...cleanManifest } = candidate;
+          manifest = cleanManifest;
+        }
+        await nativeHost.openAddDialog({
+          url: msg.url,
+          source_page_url: tab?.url ?? null,
+          manifest,
+          focus_trim: true,
+          headers,
+          cookies,
+          ephemeral_session: Boolean(tab?.incognito),
+        });
+        return { ok: true };
+      }
+
       case "dismiss_media_pill_site": {
         let hostToDismiss = msg.host;
         if (sender.tab?.url) {

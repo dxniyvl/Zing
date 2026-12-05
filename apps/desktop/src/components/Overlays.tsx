@@ -334,6 +334,8 @@ export const UpdateAvailableBanner: React.FC<{
     switch (progress?.stage) {
       case "verifying":
         return t("update.verifying");
+      case "opening":
+        return t("update.opening");
       case "launching":
         return t("update.launching");
       default:
@@ -403,6 +405,8 @@ export const UpdateAvailableBanner: React.FC<{
             >
               {error
                 ? t("update.openReleasePage")
+                : update.is_portable
+                ? t("update.download")
                 : update.can_auto_install
                 ? t("update.updateNow")
                 : t("update.download")}

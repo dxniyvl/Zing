@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -28,8 +28,8 @@ use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
 use crate::media::downloader::compute_stream_key;
 use crate::media::ffmpeg::{
-    JobObjectGuard, resolve_ffmpeg_binary_with_resources, spawn_in_kill_on_close_job,
-    wait_with_bounded_output,
+    JobObjectGuard, resolve_ffmpeg_binary_with_resources, resolve_ffmpeg_for_clip,
+    spawn_in_kill_on_close_job, wait_with_bounded_output,
 };
 use crate::media::tools_manager::{
     default_managed_tools_dir, managed_ytdlp_path, resolve_quickjs_binary_with_resources,
@@ -2260,19 +2260,174 @@ pub fn parse_ytdlp_playlist_json(
     })
 }
 
-/// Parsed live progress sample from `yt-dlp --newline --progress-template`.
+/// Parsed live progress sample from `yt-dlp --newline --progress-template` or `ffmpeg` stderr
+/// status lines during `--download-sections` partial clip downloads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum YtDlpProgressLine {
     Download {
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
+        total_is_estimated: bool,
         speed_bps: u64,
         eta_seconds: Option<u64>,
+    },
+    ClipProgress {
+        out_time_secs: f64,
+        size_bytes: Option<u64>,
+        bitrate_bps: Option<u64>,
+        speed_x: Option<f64>,
     },
     PostProcess {
         status: String,
     },
     FinalPath(PathBuf),
+}
+
+/// Maximum allowed clip timestamp (7 days in seconds).
+pub const MAX_CLIP_TIMESTAMP_SECS: f64 = 7.0 * 86_400.0;
+
+/// Validated partial video/audio time range for `yt-dlp --download-sections`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValidatedClipRange {
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+    pub force_keyframes_at_cuts: bool,
+}
+
+impl ValidatedClipRange {
+    /// Formats strictly as a numeric `yt-dlp --download-sections` time-range spec (`*START-END`).
+    pub fn to_ytdlp_section_arg(&self) -> String {
+        let start = self.start_secs.unwrap_or(0.0);
+        match self.end_secs {
+            Some(end) => format!("*{start:.3}-{end:.3}"),
+            None => format!("*{start:.3}-inf"),
+        }
+    }
+
+    /// Returns the expected clipped duration in seconds when an end bound is set.
+    pub fn duration_secs(&self) -> Option<f64> {
+        let end = self.end_secs?;
+        let start = self.start_secs.unwrap_or(0.0);
+        let dur = end - start;
+        (dur.is_finite() && dur > 0.0).then_some(dur)
+    }
+}
+
+/// Validates optional `clip_start_secs` / `clip_end_secs` on `MediaSelection`.
+/// Returns `Ok(None)` when no partial clip range is requested (or full `0..inf`).
+pub fn validate_clip_range(sel: &MediaSelection) -> Result<Option<ValidatedClipRange>, CoreError> {
+    let start = sel.clip_start_secs;
+    let end = sel.clip_end_secs;
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(s) = start
+        && (!s.is_finite() || s < 0.0 || s > MAX_CLIP_TIMESTAMP_SECS)
+    {
+        return Err(CoreError::InvalidUrl(format!(
+            "invalid clip_start_secs '{s}': must be finite and within 0..={MAX_CLIP_TIMESTAMP_SECS}"
+        )));
+    }
+    if let Some(e) = end
+        && (!e.is_finite() || e <= 0.0 || e > MAX_CLIP_TIMESTAMP_SECS)
+    {
+        return Err(CoreError::InvalidUrl(format!(
+            "invalid clip_end_secs '{e}': must be finite and > 0"
+        )));
+    }
+    if let (Some(s), Some(e)) = (start, end)
+        && e - s < 0.1
+    {
+        return Err(CoreError::InvalidUrl(format!(
+            "clip_end_secs ({e}) must be greater than clip_start_secs ({s})"
+        )));
+    }
+
+    // `start = 0` with no end bound downloads the entire video — use the native fast path.
+    if start.is_some_and(|s| s <= 0.0) && end.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(ValidatedClipRange {
+        start_secs: start,
+        end_secs: end,
+        force_keyframes_at_cuts: sel.force_keyframes_at_cuts.unwrap_or(true),
+    }))
+}
+
+fn parse_ffmpeg_hhmmss(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    (total.is_finite() && total >= 0.0).then_some(total)
+}
+
+fn extract_ffmpeg_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let tok = rest.split_whitespace().next()?;
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn parse_ffmpeg_size_bytes(raw: &str) -> Option<u64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix("kb")) {
+        (n, 1024.0)
+    } else if let Some(n) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix("mb")) {
+        (n, 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix("gb")) {
+        (n, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n, 1.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let val: f64 = num.trim().parse().ok()?;
+    (val.is_finite() && val >= 0.0).then_some((val * mult).round() as u64)
+}
+
+fn parse_ffmpeg_bitrate_bps(raw: &str) -> Option<u64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = lower.strip_suffix("kbits/s") {
+        (n, 1000.0 / 8.0)
+    } else if let Some(n) = lower.strip_suffix("mbits/s") {
+        (n, 1_000_000.0 / 8.0)
+    } else if let Some(n) = lower.strip_suffix("bits/s") {
+        (n, 1.0 / 8.0)
+    } else {
+        return None;
+    };
+    let val: f64 = num.trim().parse().ok()?;
+    (val.is_finite() && val > 0.0).then_some((val * mult).round() as u64)
+}
+
+/// Parses an `ffmpeg` live progress status line emitted on `stderr` during `--download-sections`.
+/// Example: `frame=  120 fps= 45 q=28.0 size=    2048KiB time=00:00:05.00 bitrate=3355.4kbits/s speed=1.85x`
+pub fn parse_ffmpeg_clip_progress_line(line: &str) -> Option<YtDlpProgressLine> {
+    let time_tok = extract_ffmpeg_kv(line, "time=")?;
+    let out_time_secs = parse_ffmpeg_hhmmss(time_tok)?;
+    let size_bytes = extract_ffmpeg_kv(line, "size=").and_then(parse_ffmpeg_size_bytes);
+    let bitrate_bps = extract_ffmpeg_kv(line, "bitrate=").and_then(parse_ffmpeg_bitrate_bps);
+    let speed_x = extract_ffmpeg_kv(line, "speed=")
+        .and_then(|s| s.trim().strip_suffix('x'))
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    Some(YtDlpProgressLine::ClipProgress {
+        out_time_secs,
+        size_bytes,
+        bitrate_bps,
+        speed_x,
+    })
 }
 
 fn validate_ytdlp_selector_id(raw: &str, field: &str) -> Result<String, CoreError> {
@@ -2365,12 +2520,18 @@ fn parse_ytdlp_line_with_nonce(line: &str, final_nonce: Option<&str>) -> Option<
         let parts: Vec<&str> = rest.split('|').collect();
         if parts.len() >= 5 {
             let downloaded_bytes = parse_opt_u64(parts[0]).unwrap_or(0);
-            let total_bytes = parse_opt_u64(parts[1]).or_else(|| parse_opt_u64(parts[2]));
+            let exact_total = parse_opt_u64(parts[1]);
+            let est_total = parse_opt_u64(parts[2]);
+            let (total_bytes, total_is_estimated) = match exact_total {
+                Some(t) => (Some(t), false),
+                None => (est_total, est_total.is_some()),
+            };
             let speed_bps = parse_opt_u64(parts[3]).unwrap_or(0);
             let eta_seconds = parse_opt_u64(parts[4]);
             return Some(YtDlpProgressLine::Download {
                 downloaded_bytes,
                 total_bytes,
+                total_is_estimated,
                 speed_bps,
                 eta_seconds,
             });
@@ -2405,6 +2566,102 @@ pub fn parse_ytdlp_stdout_line(line: &str) -> Option<YtDlpProgressLine> {
         }
     }
     None
+}
+
+/// Rounds an estimated byte total to a human-friendly bucket (e.g. nearest 5 MiB in the
+/// 50–500 MiB range so a 135–145 MiB estimate displays steadily as `~140 MB`).
+pub fn round_estimated_size_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    let step = if bytes < 200 * KIB {
+        10 * KIB
+    } else if bytes < MIB {
+        50 * KIB
+    } else if bytes < 10 * MIB {
+        512 * KIB
+    } else if bytes < 50 * MIB {
+        MIB
+    } else if bytes < 500 * MIB {
+        5 * MIB
+    } else if bytes < GIB {
+        10 * MIB
+    } else {
+        GIB / 10
+    };
+    let rounded = ((bytes + step / 2) / step) * step;
+    rounded.max(step)
+}
+
+#[derive(Debug, Default)]
+struct EstimatedSizeStabilizer {
+    ewma_bytes: Option<f64>,
+    published_bytes: Option<u64>,
+    last_published_at: Option<Instant>,
+}
+
+impl EstimatedSizeStabilizer {
+    fn update(&mut self, raw_est: u64, min_floor_bytes: u64, now: Instant) -> Option<u64> {
+        if raw_est == 0 {
+            return None;
+        }
+        let ewma = match self.ewma_bytes {
+            Some(prev) => prev * 0.85 + (raw_est as f64) * 0.15,
+            None => raw_est as f64,
+        };
+        self.ewma_bytes = Some(ewma);
+        let snapped = round_estimated_size_bytes(ewma.round().max(0.0) as u64);
+
+        match self.published_bytes {
+            None => {
+                let initial = snapped
+                    .max(round_estimated_size_bytes(min_floor_bytes))
+                    .max(min_floor_bytes);
+                self.published_bytes = Some(initial);
+                self.last_published_at = Some(now);
+                Some(initial)
+            }
+            Some(pub_b) if min_floor_bytes > pub_b => {
+                let bumped = round_estimated_size_bytes(min_floor_bytes.max(snapped))
+                    .max(min_floor_bytes);
+                self.published_bytes = Some(bumped);
+                self.last_published_at = Some(now);
+                Some(bumped)
+            }
+            Some(pub_b) => {
+                let drift = (ewma - pub_b as f64).abs() / (pub_b as f64).max(1.0);
+                let elapsed_ok = self
+                    .last_published_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(4));
+                if drift >= 0.15 && elapsed_ok && snapped != pub_b {
+                    let next = snapped.max(min_floor_bytes);
+                    self.published_bytes = Some(next);
+                    self.last_published_at = Some(now);
+                    Some(next)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn scratch_dir_active_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(to_windows_extended_path(dir)) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            sum = sum.saturating_add(meta.len());
+        }
+    }
+    sum
 }
 
 /// Executes a `yt-dlp` media download inside `<save_dir>/.zing_<id>` with live progress streaming,
@@ -2500,19 +2757,43 @@ pub async fn run_ytdlp_download(
         }
     }
 
-    // Both audio extraction (`-x`), subtitle embedding (`--embed-subs`), and container normalization
-    // (`--merge-output-format` + `--remux-video`) rely on `ffmpeg`; fail early with `FfmpegMissing`.
-    let needs_ffmpeg = is_audio_only || !validated_sub_langs.is_empty() || !is_audio_only;
-    let resolved_ffmpeg = check_ytdlp_ffmpeg_requirement(
-        needs_ffmpeg,
-        resolve_ffmpeg_binary_with_resources(ffmpeg_path_cfg, managed_dir, resource_dir)
-            .map(|(p, _)| p),
-    )?;
+    let validated_clip_range = media_selection
+        .map(validate_clip_range)
+        .transpose()?
+        .flatten();
+    let clip_duration_secs = validated_clip_range.and_then(|r| r.duration_secs());
+
+    // Audio extraction (`-x`), subtitle embedding (`--embed-subs`), container normalization
+    // (`--merge-output-format` + `--remux-video`), and partial clips (`--download-sections`)
+    // all rely on `ffmpeg`; fail early with `FfmpegMissing` or resolve a clip-capable FFmpeg
+    // (HTTPS + video encoders when exact cuts are requested, falling back past a stripped bundled build).
+    let needs_ffmpeg =
+        is_audio_only || !validated_sub_langs.is_empty() || validated_clip_range.is_some() || !is_audio_only;
+    let resolved_ffmpeg = if let Some(clip) = validated_clip_range {
+        let require_video_enc = clip.force_keyframes_at_cuts && !is_audio_only;
+        let (clip_ffmpeg, _caps) = resolve_ffmpeg_for_clip(
+            ffmpeg_path_cfg,
+            managed_dir,
+            resource_dir,
+            require_video_enc,
+        )
+        .await?;
+        Some(clip_ffmpeg)
+    } else {
+        check_ytdlp_ffmpeg_requirement(
+            needs_ffmpeg,
+            resolve_ffmpeg_binary_with_resources(ffmpeg_path_cfg, managed_dir, resource_dir)
+                .map(|(p, _)| p),
+        )?
+    };
 
     let mut final_output_path: Option<PathBuf>;
     let mut current_state = DownloadState::Downloading;
     let mut last_checkpoint = Instant::now();
     let checkpoint_dur = Duration::from_millis(checkpoint_interval_ms.max(200));
+    telemetry
+        .external_rate_eta
+        .store(validated_clip_range.is_some(), Ordering::Relaxed);
     let final_nonce = generate_ytdlp_final_nonce();
     let final_print_tpl = format!("after_move:ZING_FINAL_{final_nonce}|%(filepath)s");
     let info_cache_key = ytdlp_info_cache_key(parsed_url.as_str(), proxy, headers, cookies);
@@ -2530,17 +2811,40 @@ pub async fn run_ytdlp_download(
         let frag_conns = max_connections_live.load(Ordering::Relaxed).clamp(1, 8);
         telemetry.active_connections.store(frag_conns, Ordering::Relaxed);
 
+        // Partial clip downloads run via yt-dlp's external ffmpeg downloader, where `--continue`
+        // is unsupported and stale partial files from a prior failed attempt can corrupt output.
+        if validated_clip_range.is_some()
+            && let Ok(mut entries) = tokio::fs::read_dir(to_windows_extended_path(&scratch_dir)).await
+        {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let p = entry.path();
+                if let Ok(ft) = entry.file_type().await
+                    && ft.is_file()
+                {
+                    let _ = tokio::fs::remove_file(to_windows_extended_path(&p)).await;
+                }
+            }
+        }
+
         let mut cmd = Command::new(&ytdlp_bin);
         cmd.args([
             "--ignore-config",
             "--no-playlist",
             "--progress",
             "--newline",
-            "--continue",
-            "--concurrent-fragments",
-            &frag_conns.to_string(),
-            "--http-chunk-size",
-            YTDLP_HTTP_CHUNK_SIZE,
+        ]);
+        if validated_clip_range.is_none() {
+            cmd.args([
+                "--continue",
+                "--concurrent-fragments",
+                &frag_conns.to_string(),
+                "--http-chunk-size",
+                YTDLP_HTTP_CHUNK_SIZE,
+            ]);
+        } else {
+            cmd.args(["--concurrent-fragments", &frag_conns.to_string()]);
+        }
+        cmd.args([
             "--progress-template",
             "download:ZING_DL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
             "--progress-template",
@@ -2548,6 +2852,18 @@ pub async fn run_ytdlp_download(
             "--print",
             final_print_tpl.as_str(),
         ]);
+
+        if let Some(clip) = validated_clip_range {
+            cmd.args([
+                "--download-sections",
+                &clip.to_ytdlp_section_arg(),
+                "--downloader-args",
+                "ffmpeg:-loglevel warning -stats",
+            ]);
+            if clip.force_keyframes_at_cuts {
+                cmd.arg("--force-keyframes-at-cuts");
+            }
+        }
 
         if let Some(limit) = spawned_limit_bps
             && limit > 0
@@ -2639,51 +2955,76 @@ pub async fn run_ytdlp_download(
         // Real `yt-dlp` routes `postprocess:ZING_PP|...` (and some progress/status templates when
         // combined with `--print`) to `stderr`, so parse structured `ZING_*` lines from `stderr`
         // while still retaining the bounded rolling stderr tail for diagnostics.
+        let is_clip_run = validated_clip_range.is_some();
         let (stderr_progress_tx, mut stderr_progress_rx) =
             tokio::sync::mpsc::channel::<YtDlpProgressLine>(64);
         let stderr_task = tokio::spawn(async move {
-            let Some(err_io) = stderr else {
+            let Some(mut err_io) = stderr else {
                 return String::new();
             };
-            let mut reader = BufReader::new(err_io);
-            let mut raw = Vec::with_capacity(256);
+            let mut chunk = [0u8; 4096];
+            let mut line_buf = Vec::with_capacity(256);
             let mut tail_lines: std::collections::VecDeque<String> =
                 std::collections::VecDeque::new();
             let mut total_bytes = 0usize;
+
+            let mut flush_line = |raw_bytes: &mut Vec<u8>, is_cr: bool| {
+                if raw_bytes.is_empty() {
+                    return;
+                }
+                let mut line = String::from_utf8_lossy(raw_bytes).into_owned();
+                raw_bytes.clear();
+                // Never parse `ZING_FINAL` from `stderr` — only progress/postprocess lines.
+                if let Some(parsed) = parse_ytdlp_line_with_nonce(&line, None) {
+                    let _ = stderr_progress_tx.try_send(parsed);
+                    return;
+                }
+                if is_clip_run
+                    && let Some(parsed) = parse_ffmpeg_clip_progress_line(&line)
+                {
+                    let _ = stderr_progress_tx.try_send(parsed);
+                    return;
+                }
+                if !is_cr && !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                if line.len() > MAX_YTDLP_STDERR_BYTES {
+                    let mut start = line.len().saturating_sub(MAX_YTDLP_STDERR_BYTES);
+                    while start < line.len() && !line.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    line = line[start..].to_string();
+                }
+                total_bytes = total_bytes.saturating_add(line.len());
+                tail_lines.push_back(line);
+                while total_bytes > MAX_YTDLP_STDERR_BYTES && tail_lines.len() > 1 {
+                    if let Some(front) = tail_lines.pop_front() {
+                        total_bytes = total_bytes.saturating_sub(front.len());
+                    } else {
+                        break;
+                    }
+                }
+            };
+
             loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw).await {
+                match err_io.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let mut line = String::from_utf8_lossy(&raw).into_owned();
-                        // Never parse `ZING_FINAL` from `stderr` — only progress/postprocess lines.
-                        if let Some(parsed) = parse_ytdlp_line_with_nonce(&line, None) {
-                            let _ = stderr_progress_tx.try_send(parsed);
-                            continue;
-                        }
-                        if line.len() > MAX_YTDLP_STDERR_BYTES {
-                            // Keep trailing end of an oversized single line without wiping diagnostics.
-                            let mut start = line.len().saturating_sub(MAX_YTDLP_STDERR_BYTES);
-                            while start < line.len() && !line.is_char_boundary(start) {
-                                start += 1;
-                            }
-                            line = line[start..].to_string();
-                        }
-                        total_bytes = total_bytes.saturating_add(line.len());
-                        tail_lines.push_back(line);
-                        while total_bytes > MAX_YTDLP_STDERR_BYTES && tail_lines.len() > 1 {
-                            if let Some(front) = tail_lines.pop_front() {
-                                total_bytes = total_bytes.saturating_sub(front.len());
+                    Ok(n) => {
+                        for &b in &chunk[..n] {
+                            if b == b'\n' || b == b'\r' {
+                                flush_line(&mut line_buf, b == b'\r');
                             } else {
-                                break;
+                                if line_buf.len() >= 16 * 1024 {
+                                    flush_line(&mut line_buf, false);
+                                }
+                                line_buf.push(b);
                             }
-                        }
-                        if raw.capacity() > 16 * 1024 {
-                            raw = Vec::with_capacity(256);
                         }
                     }
                 }
             }
+            flush_line(&mut line_buf, false);
+
             let mut out = String::with_capacity(total_bytes.min(MAX_YTDLP_STDERR_BYTES));
             for line in tail_lines {
                 out.push_str(&line);
@@ -2705,6 +3046,11 @@ pub async fn run_ytdlp_download(
         let mut completed_streams_total = 0u64;
         let mut stream_dl = 0u64;
         let mut stream_total: Option<u64> = None;
+        let clip_started_at = Instant::now();
+        let mut prev_clip_dl = 0u64;
+        let mut prev_clip_sample_at: Option<Instant> = None;
+        let mut clip_size_stabilizer = EstimatedSizeStabilizer::default();
+        let mut dl_est_stabilizer = EstimatedSizeStabilizer::default();
 
         while !stdout_done || !stderr_done {
             let parsed_event: Option<YtDlpProgressLine> = tokio::select! {
@@ -2716,9 +3062,12 @@ pub async fn run_ytdlp_download(
                     }
                     stderr_task.abort();
                     telemetry.active_connections.store(0, Ordering::Relaxed);
+    telemetry.external_rate_eta.store(false, Ordering::Relaxed);
+    telemetry.total_is_estimated.store(false, Ordering::Relaxed);
+    telemetry.set_stage_pct(None);
                     return Err(CoreError::Cancelled);
                 }
-                _ = rate_tick.tick(), if current_state == DownloadState::Downloading => {
+                _ = rate_tick.tick(), if current_state == DownloadState::Downloading && validated_clip_range.is_none() => {
                     let cur_limit = rate_budget.effective_limit_bps();
                     if cur_limit == spawned_limit_bps {
                         pending_rate_change = None;
@@ -2778,13 +3127,15 @@ pub async fn run_ytdlp_download(
                 Some(YtDlpProgressLine::Download {
                     downloaded_bytes,
                     total_bytes,
+                    total_is_estimated,
                     speed_bps,
                     eta_seconds,
                 }) => {
                     // Detect multi-stream boundary (e.g. video finished -> audio started)
                     // so `downloaded_bytes` and `total_bytes` remain monotonically cumulative.
                     let stream_switched = downloaded_bytes < stream_dl
-                        || (stream_total.is_some()
+                        || (!total_is_estimated
+                            && stream_total.is_some()
                             && total_bytes.is_some()
                             && stream_total != total_bytes
                             && stream_dl >= stream_total.unwrap_or(u64::MAX));
@@ -2794,10 +3145,21 @@ pub async fn run_ytdlp_download(
                             .saturating_add(stream_total.unwrap_or(stream_dl));
                         stream_dl = 0;
                         stream_total = None;
+                        dl_est_stabilizer = EstimatedSizeStabilizer::default();
                     }
                     stream_dl = stream_dl.max(downloaded_bytes);
                     if let Some(tot) = total_bytes {
-                        stream_total = Some(tot);
+                        if total_is_estimated {
+                            if let Some(stable) =
+                                dl_est_stabilizer.update(tot, stream_dl, Instant::now())
+                            {
+                                stream_total = Some(stable);
+                                telemetry.total_is_estimated.store(true, Ordering::Relaxed);
+                            }
+                        } else {
+                            stream_total = Some(tot);
+                            telemetry.total_is_estimated.store(false, Ordering::Relaxed);
+                        }
                     }
                     let agg_dl = completed_streams_dl
                         .saturating_add(stream_dl)
@@ -2819,6 +3181,97 @@ pub async fn run_ytdlp_download(
                         last_checkpoint = Instant::now();
                         let _ = db
                             .checkpoint_segments_async(summary.id, agg_dl, Vec::new())
+                            .await;
+                    }
+                }
+                Some(YtDlpProgressLine::ClipProgress {
+                    out_time_secs,
+                    size_bytes,
+                    bitrate_bps,
+                    speed_x,
+                }) => {
+                    let measured_dl = size_bytes.filter(|&b| b > 0).unwrap_or_else(|| {
+                        let fs_bytes = scratch_dir_active_bytes(&scratch_dir);
+                        if fs_bytes > 0 { fs_bytes } else { 0 }
+                    });
+                    if measured_dl > 0 {
+                        let agg_dl = measured_dl.max(summary.downloaded_bytes);
+                        summary.downloaded_bytes = agg_dl;
+                        telemetry.set_downloaded_bytes(agg_dl);
+                    }
+
+                    let elapsed_secs = clip_started_at.elapsed().as_secs_f64();
+                    let effective_speed_x = speed_x.or_else(|| {
+                        (out_time_secs > 0.0 && elapsed_secs >= 0.5)
+                            .then(|| out_time_secs / elapsed_secs)
+                    });
+
+                    if let Some(clip_dur) = clip_duration_secs
+                        && clip_dur > 0.0
+                    {
+                        let frac = (out_time_secs / clip_dur).clamp(0.0, 0.995);
+                        telemetry.set_stage_pct(Some((frac * 100.0) as f32));
+                        if summary.downloaded_bytes > 0
+                            && (frac >= 0.05 || (frac >= 0.02 && elapsed_secs >= 1.5))
+                        {
+                            let raw_est =
+                                ((summary.downloaded_bytes as f64) / frac).round() as u64;
+                            if let Some(stable_est) = clip_size_stabilizer.update(
+                                raw_est,
+                                summary.downloaded_bytes,
+                                Instant::now(),
+                            ) {
+                                summary.total_bytes = Some(stable_est);
+                                telemetry.set_total_bytes(Some(stable_est));
+                                telemetry.total_is_estimated.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(sx) = effective_speed_x
+                            && sx > 0.0
+                        {
+                            let rem = (clip_dur - out_time_secs).max(0.0);
+                            telemetry.set_eta_seconds(Some((rem / sx).ceil() as u64));
+                        }
+                    }
+
+                    let computed_bps = match (bitrate_bps, effective_speed_x) {
+                        (Some(br), Some(sx)) if br > 0 && sx > 0.0 => {
+                            Some(((br as f64) * sx).round() as u64)
+                        }
+                        _ => {
+                            let now = Instant::now();
+                            if summary.downloaded_bytes > prev_clip_dl {
+                                let bps = prev_clip_sample_at.and_then(|prev_t| {
+                                    let dt = now.duration_since(prev_t).as_secs_f64();
+                                    (dt >= 0.25).then(|| {
+                                        ((summary.downloaded_bytes - prev_clip_dl) as f64 / dt)
+                                            .round() as u64
+                                    })
+                                });
+                                prev_clip_dl = summary.downloaded_bytes;
+                                prev_clip_sample_at = Some(now);
+                                bps
+                            } else {
+                                if prev_clip_sample_at.is_none() {
+                                    prev_clip_sample_at = Some(now);
+                                }
+                                None
+                            }
+                        }
+                    };
+                    if let Some(bps) = computed_bps
+                        && bps > 0
+                    {
+                        telemetry.speed_bps.store(bps, Ordering::Relaxed);
+                    }
+                    if last_checkpoint.elapsed() >= checkpoint_dur {
+                        last_checkpoint = Instant::now();
+                        let _ = db
+                            .checkpoint_segments_async(
+                                summary.id,
+                                summary.downloaded_bytes,
+                                Vec::new(),
+                            )
                             .await;
                     }
                 }
@@ -2859,6 +3312,9 @@ pub async fn run_ytdlp_download(
                 }
                 stderr_task.abort();
                 telemetry.active_connections.store(0, Ordering::Relaxed);
+    telemetry.external_rate_eta.store(false, Ordering::Relaxed);
+    telemetry.total_is_estimated.store(false, Ordering::Relaxed);
+    telemetry.set_stage_pct(None);
                 return Err(CoreError::Cancelled);
             }
             res = child.wait() => res.map_err(|e| CoreError::Media(format!("yt-dlp wait error: {e}")))?,
@@ -2881,6 +3337,9 @@ pub async fn run_ytdlp_download(
         break (status, stderr_text);
     };
     telemetry.active_connections.store(0, Ordering::Relaxed);
+    telemetry.external_rate_eta.store(false, Ordering::Relaxed);
+    telemetry.total_is_estimated.store(false, Ordering::Relaxed);
+    telemetry.set_stage_pct(None);
 
     if !status.success() {
         if stderr_indicates_drm(&stderr_text) {
@@ -3049,8 +3508,21 @@ mod tests {
             Some(YtDlpProgressLine::Download {
                 downloaded_bytes: 524_288,
                 total_bytes: Some(1_048_576),
+                total_is_estimated: false,
                 speed_bps: 262_145,
                 eta_seconds: Some(2),
+            })
+        );
+
+        let dl_est = parse_ytdlp_stdout_line("ZING_DL|524288|NA|~146800640|262144|5");
+        assert_eq!(
+            dl_est,
+            Some(YtDlpProgressLine::Download {
+                downloaded_bytes: 524_288,
+                total_bytes: Some(146_800_640),
+                total_is_estimated: true,
+                speed_bps: 262_144,
+                eta_seconds: Some(5),
             })
         );
 
@@ -3068,6 +3540,45 @@ mod tests {
             Some(YtDlpProgressLine::FinalPath(PathBuf::from(
                 r"C:\Downloads\.zing_1\output.mp4"
             )))
+        );
+    }
+
+    #[test]
+    fn estimated_size_stabilizer_prevents_jitter_and_snaps_cleanly() {
+        const MIB: u64 = 1024 * 1024;
+        let t0 = Instant::now();
+        let mut stab = EstimatedSizeStabilizer::default();
+
+        // Initial estimate at 140 MiB locks to 140 MiB
+        assert_eq!(stab.update(140 * MIB, 5 * MIB, t0), Some(140 * MIB));
+
+        // Fluctuations between 135 MiB and 145 MiB (< 15% drift) must NOT shift the displayed size
+        for (i, mb) in [135, 145, 136, 144, 138, 142].iter().enumerate() {
+            let t = t0 + Duration::from_secs(i as u64 + 1);
+            assert_eq!(stab.update(mb * MIB, 20 * MIB, t), None);
+        }
+
+        // Large drift (>15%) before 4s cooldown must wait, then update once >= 4s has passed
+        let mut stab2 = EstimatedSizeStabilizer::default();
+        assert_eq!(stab2.update(100 * MIB, 5 * MIB, t0), Some(100 * MIB));
+        assert_eq!(
+            stab2.update(160 * MIB, 10 * MIB, t0 + Duration::from_secs(2)),
+            None
+        );
+        // Feed 160 MiB repeatedly after 4s until EWMA crosses 15% drift
+        let mut updated = None;
+        for step in 5..20 {
+            if let Some(v) = stab2.update(160 * MIB, 10 * MIB, t0 + Duration::from_secs(step)) {
+                updated = Some(v);
+                break;
+            }
+        }
+        assert!(updated.is_some_and(|v| v > 100 * MIB));
+
+        // If actual downloaded bytes exceed published estimate, it bumps at least to `min_floor_bytes`
+        assert_eq!(
+            stab.update(138 * MIB, 142 * MIB, t0 + Duration::from_secs(2)),
+            Some(142 * MIB)
         );
     }
 

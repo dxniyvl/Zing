@@ -280,6 +280,49 @@ const PILL_STYLES = `
   color: var(--zing-text-sec);
 }
 
+.zing-clip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--zing-border);
+  background: var(--zing-accent-soft);
+  color: var(--zing-text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.zing-clip-row:hover {
+  border-style: solid;
+  border-color: var(--zing-accent);
+  background: var(--zing-surface-hover);
+}
+
+.zing-clip-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.zing-clip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.zing-clip-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--zing-accent);
+}
+
 .zing-footer {
   display: flex;
   justify-content: flex-end;
@@ -740,6 +783,11 @@ export class ZingMediaPill {
         }
       }
 
+      if (stream.stream_type === "extractor" && !stream.is_live) {
+        const clipRow = this.createClipActionRow(stream);
+        list.appendChild(clipRow);
+      }
+
       pop.appendChild(list);
     }
 
@@ -795,6 +843,91 @@ export class ZingMediaPill {
       }
     });
     return row;
+  }
+
+  private createClipActionRow(stream: ExtensionMediaSummary): HTMLButtonElement {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "zing-clip-row";
+    row.title = "Open in Zing to select start and end time";
+
+    const lbl = document.createElement("span");
+    lbl.className = "zing-clip-label";
+
+    // Build scissors SVG via createElementNS so YouTube's Trusted Types CSP never triggers.
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("zing-clip-icon");
+
+    const c1 = document.createElementNS(svgNS, "circle");
+    c1.setAttribute("cx", "6");
+    c1.setAttribute("cy", "6");
+    c1.setAttribute("r", "3");
+    const c2 = document.createElementNS(svgNS, "circle");
+    c2.setAttribute("cx", "6");
+    c2.setAttribute("cy", "18");
+    c2.setAttribute("r", "3");
+    const p1 = document.createElementNS(svgNS, "line");
+    p1.setAttribute("x1", "20");
+    p1.setAttribute("y1", "4");
+    p1.setAttribute("x2", "8.12");
+    p1.setAttribute("y2", "15.88");
+    const p2 = document.createElementNS(svgNS, "line");
+    p2.setAttribute("x1", "14.47");
+    p2.setAttribute("y1", "14.48");
+    p2.setAttribute("x2", "20");
+    p2.setAttribute("y2", "20");
+    const p3 = document.createElementNS(svgNS, "line");
+    p3.setAttribute("x1", "8.12");
+    p3.setAttribute("y1", "8.12");
+    p3.setAttribute("x2", "12");
+    p3.setAttribute("y2", "12");
+    svg.append(c1, c2, p1, p2, p3);
+
+    const text = document.createElement("span");
+    text.textContent = "Trim / Download Clip…";
+    lbl.append(svg, text);
+
+    const meta = document.createElement("span");
+    meta.className = "zing-variant-meta";
+    meta.textContent = "Range";
+
+    row.append(lbl, meta);
+    row.addEventListener("click", async (ev) => {
+      if (!ev.isTrusted) return;
+      row.disabled = true;
+      meta.textContent = "Opening…";
+      try {
+        await this.triggerOpenTrimDialog(stream);
+        meta.textContent = "Opened";
+        setTimeout(() => {
+          meta.textContent = "Range";
+          row.disabled = false;
+        }, 1800);
+      } catch {
+        meta.textContent = "Failed";
+        row.disabled = false;
+      }
+    });
+    return row;
+  }
+
+  private async triggerOpenTrimDialog(stream: ExtensionMediaSummary) {
+    const res = (await sendRuntimeMessage({
+      type: "open_media_trim_dialog",
+      url: stream.manifest_url,
+      stream,
+    } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+    if (!res?.ok) {
+      throw new Error(res?.error || "Failed to open Zing clip dialog");
+    }
   }
 
   private async triggerDownload(stream: ExtensionMediaSummary, selection: MediaSelection) {

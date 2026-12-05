@@ -588,6 +588,7 @@ fn ipc_torrent_contracts_error_mapping_and_redaction() {
         eta_s: Some(2),
         conn: 4,
         stage_pct: None,
+        total_estimated: None,
         up_bps: None,
         peers: None,
         seeds: None,

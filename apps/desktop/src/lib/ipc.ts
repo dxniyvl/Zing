@@ -42,6 +42,14 @@ export interface PickedTorrentFile {
   base64: string;
 }
 
+export interface AutostartStatus {
+  supported: boolean;
+  registered: boolean;
+  matches_current_exe: boolean;
+  disabled_by_task_manager: boolean;
+  command: string | null;
+}
+
 export interface AppUpdateInfo {
   current_version: string;
   latest_version: string;
@@ -106,10 +114,15 @@ export const api = {
 
   probeDownload: (url: string) => rpcCall<ProbeResult>("download.probe", { url }),
 
-  probeMediaManifest: (url: string, stream_type?: MediaStreamKind) =>
+  probeMediaManifest: (
+    url: string,
+    stream_type?: MediaStreamKind,
+    session_token?: string | null
+  ) =>
     rpcCall<MediaManifestSummary>("media.probe_manifest", {
       url,
       ...(stream_type ? { stream_type } : {}),
+      ...(session_token ? { session_token } : {}),
     }),
 
   probeMediaPlaylist: (url: string) =>
@@ -324,6 +337,11 @@ export const api = {
 
   unregisterTorrentAssociations: () =>
     invoke<TorrentAssociationStatus>("unregister_torrent_associations"),
+
+  getAutostartStatus: () => invoke<AutostartStatus>("get_autostart_status"),
+
+  setAutostartEnabled: (enabled: boolean) =>
+    invoke<AutostartStatus>("set_autostart_enabled", { enabled }),
 
   getBrowserIntegrationStatus: () =>
     invoke<BrowserIntegrationStatus>("get_browser_integration_status"),

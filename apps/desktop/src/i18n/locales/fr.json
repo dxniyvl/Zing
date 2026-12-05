@@ -105,6 +105,12 @@
   "addModal.mediaQuality": "Qualité Vidéo",
   "addModal.mediaAudio": "Piste Audio",
   "addModal.mediaSubtitles": "Intégrer les Sous-titres",
+  "addModal.trimToggle": "Télécharger un extrait spécifique (Clip)",
+  "addModal.trimStart": "Début",
+  "addModal.trimEnd": "Fin",
+  "addModal.trimReset": "Réinitialiser",
+  "addModal.trimExactCut": "Horodatages exacts de début et fin (réencodage)",
+  "addModal.trimDuration": "Extrait : {duration}",
   "addModal.playlistSelectOne": "Sélectionnez au moins un élément de la playlist.",
 
   "inspector.title": "Progression du Téléchargement",
@@ -370,6 +376,7 @@
   "update.downloading": "Téléchargement de Zing v{latest}…",
   "update.verifying": "Vérification SHA-256…",
   "update.launching": "Lancement de l'installateur…",
+  "update.opening": "Ouverture du paquet téléchargé…",
   "update.openReleasePage": "Ouvrir la page de version",
 
   "addModal.openTorrentFile": "Ouvrir .torrent",

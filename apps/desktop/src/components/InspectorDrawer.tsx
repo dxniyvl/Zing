@@ -30,6 +30,7 @@ import type {
 import {
   computeLerpAlpha,
   formatBytes,
+  formatEstimatedBytes,
   formatEta,
   formatInfoHashShort,
   formatPercent,
@@ -815,7 +816,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           <SpeedSparkline itemId={item.id} />
           <div className="font-telemetry text-right">
             <div className="text-[16px] font-semibold leading-tight text-[var(--text-primary)]">
-              {isSeeding ? t("status.seeding") : formatPercent(dlBytes, totalBytes)}
+              {isSeeding
+                ? t("status.seeding")
+                : isActive && liveMetrics?.stagePct != null
+                ? `${liveMetrics.stagePct.toFixed(1)}%`
+                : formatPercent(dlBytes, totalBytes)}
             </div>
             <div className="text-[11px] text-[var(--text-secondary)]">
               {isTorrent ? (
@@ -832,7 +837,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             <div className="text-[10.5px] text-[var(--text-muted)]">
               {isTorrent
                 ? `${formatBytes(dlBytes)} / ${formatBytes(totalBytes)} · ${peerCount}p (${seedCount}s) · ${formatRatio(shareRatioPercent)}`
-                : `${formatBytes(dlBytes)} / ${formatBytes(totalBytes)} · ${activeConns}/${maxConns}`}
+                : `${formatBytes(dlBytes)} / ${
+                    isActive && liveMetrics?.totalEstimated && totalBytes != null
+                      ? formatEstimatedBytes(totalBytes)
+                      : formatBytes(totalBytes)
+                  } · ${activeConns}/${maxConns}`}
             </div>
           </div>
 

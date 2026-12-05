@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=720, initial-scale=1.0" />
+<title>Zing — 9:16 Store Poster Art (1440x2160)</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('file:///F:/Zing/apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 720px;
+    height: 1080px;
+    overflow: hidden;
+    background: #08080B;
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: #FAFAFA;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+  .poster {
+    position: relative;
+    width: 720px;
+    height: 1080px;
+    background:
+      radial-gradient(520px 420px at 50% 15%, rgba(99, 102, 241, 0.24), transparent 72%),
+      radial-gradient(380px 360px at 14% 58%, rgba(52, 211, 153, 0.13), transparent 72%),
+      radial-gradient(400px 360px at 88% 64%, rgba(56, 189, 248, 0.14), transparent 72%),
+      radial-gradient(560px 260px at 50% 96%, rgba(99, 102, 241, 0.14), transparent 72%),
+      #08080B;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 44px 36px 36px;
+  }
+  .dot-grid {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(ellipse 85% 78% at 50% 42%, rgba(0,0,0,0.92) 15%, transparent 90%);
+    mask-image: radial-gradient(ellipse 85% 78% at 50% 42%, rgba(0,0,0,0.92) 15%, transparent 90%);
+  }
+  .ring-glow {
+    position: absolute;
+    top: 230px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 640px;
+    height: 640px;
+    border-radius: 50%;
+    border: 1px solid rgba(129, 140, 248, 0.10);
+    box-shadow: 0 0 120px rgba(99, 102, 241, 0.10);
+    z-index: 1;
+    pointer-events: none;
+  }
+  .header {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .brand-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 15px 6px 8px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+  .brand-name {
+    font-size: 13px;
+    font-weight: 660;
+    letter-spacing: -0.01em;
+    color: #FAFAFA;
+  }
+  .brand-sep {
+    width: 1px;
+    height: 11px;
+    background: rgba(255, 255, 255, 0.15);
+  }
+  .brand-stack {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    color: #A1A1AA;
+  }
+  .headline {
+    margin-top: 22px;
+    font-size: 54px;
+    font-weight: 780;
+    letter-spacing: -0.04em;
+    line-height: 1.05;
+    color: #FAFAFA;
+  }
+  .headline-accent {
+    display: block;
+    background: linear-gradient(95deg, #E4E4E7 0%, #A5B4FC 35%, #38BDF8 70%, #34D399 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .subhead {
+    margin-top: 14px;
+    max-width: 560px;
+    font-size: 15px;
+    line-height: 1.48;
+    color: #A1A1AA;
+    font-weight: 430;
+  }
+
+  /* UI Stage */
+  .stage {
+    position: relative;
+    z-index: 5;
+    width: 100%;
+    height: 510px;
+    margin-top: 28px;
+  }
+  .win-back {
+    position: absolute;
+    left: -10px;
+    top: 10px;
+    width: 576px;
+    height: 324px;
+    border-radius: 14px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(129, 140, 248, 0.55), rgba(255,255,255,0.12));
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.85);
+    z-index: 3;
+  }
+  .win-front {
+    position: absolute;
+    right: -10px;
+    top: 148px;
+    width: 590px;
+    height: 332px;
+    border-radius: 14px;
+    padding: 1.5px;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.50), rgba(99, 102, 241, 0.40), rgba(52, 211, 153, 0.35));
+    box-shadow: -20px 28px 75px rgba(0, 0, 0, 0.90), 0 0 50px rgba(99, 102, 241, 0.14);
+    z-index: 6;
+  }
+  .win-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 12.5px;
+    overflow: hidden;
+    background: #0C0C0E;
+  }
+  .win-back .win-inner img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .win-front .win-inner img {
+    width: 102%;
+    height: auto;
+    margin-left: -1%;
+    margin-top: -15.5%;
+    display: block;
+  }
+
+  /* Floating Satellites */
+  .sat-basket {
+    position: absolute;
+    right: 8px;
+    top: 2px;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 14px 12px;
+    border-radius: 14px;
+    background: rgba(18, 18, 24, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 42px rgba(0,0,0,0.78), 0 0 24px rgba(99,102,241,0.16);
+    overflow: hidden;
+  }
+  .sb-speed {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 16px;
+    font-weight: 700;
+    color: #FAFAFA;
+  }
+  .sb-sub {
+    font-size: 10px;
+    color: #A1A1AA;
+  }
+  .sb-bar {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 3px;
+    background: linear-gradient(90deg, #6366F1, #38BDF8, #34D399);
+  }
+  .sat-pill {
+    position: absolute;
+    left: 6px;
+    bottom: 18px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 14px;
+    border-radius: 13px;
+    background: rgba(18, 18, 24, 0.95);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    box-shadow: 0 18px 42px rgba(0,0,0,0.82);
+  }
+  .sp-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #34D399;
+    box-shadow: 0 0 10px #34D399;
+  }
+  .sp-title {
+    font-size: 11.5px;
+    font-weight: 640;
+    color: #FAFAFA;
+  }
+  .sp-meta {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    color: #6EE7B7;
+  }
+
+  /* Bottom Feature Grid */
+  .feat-grid {
+    position: relative;
+    z-index: 5;
+    width: 100%;
+    margin-top: auto;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .feat-card {
+    border-radius: 14px;
+    background: rgba(18, 18, 24, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 14px 36px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.06);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .fc-title {
+    font-size: 13.5px;
+    font-weight: 680;
+    letter-spacing: -0.015em;
+    color: #FAFAFA;
+  }
+  .fc-tag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(129, 140, 248, 0.16);
+    color: #C7D2FE;
+    border: 1px solid rgba(129, 140, 248, 0.30);
+  }
+  .fc-tag.green {
+    background: rgba(52, 211, 153, 0.14);
+    color: #6EE7B7;
+    border-color: rgba(52, 211, 153, 0.30);
+  }
+  .fc-tag.cyan {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7DD3FC;
+    border-color: rgba(56, 189, 248, 0.30);
+  }
+  .fc-desc {
+    font-size: 11.5px;
+    line-height: 1.42;
+    color: #A1A1AA;
+  }
+</style>
+</head>
+<body>
+<div class="poster">
+  <div class="dot-grid"></div>
+  <div class="ring-glow"></div>
+
+  <div class="header">
+    <div class="brand-pill">
+      <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" style="width:24px;height:24px;border-radius:6px;display:block;" />
+      <span class="brand-name">Zing Download Manager</span>
+      <span class="brand-sep"></span>
+      <span class="brand-stack">Rust &middot; Tauri v2 &middot; SQLite</span>
+    </div>
+
+    <h1 class="headline">
+      Built for
+      <span class="headline-accent">pure speed.</span>
+    </h1>
+    <p class="subhead">
+      Zero-merge 32-stream downloads, built-in BitTorrent, 4K video grabbing, and remote ZIP64 extraction in one lightweight native Windows app.
+    </p>
+  </div>
+
+  <div class="stage">
+    <div class="win-back">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-dark-clean.png" alt="Zing Main Interface" />
+      </div>
+    </div>
+
+    <div class="win-front">
+      <div class="win-inner">
+        <img src="file:///F:/Zing/scripts/hero-banner/captures/app-inspector-8seg.png" alt="Zing 8-Segment Inspector" />
+      </div>
+    </div>
+
+    <div class="sat-basket">
+      <img src="file:///F:/Zing/apps/desktop/src-tauri/icons/128x128@2x.png" alt="Zing" style="width:30px;height:30px;border-radius:7px;display:block;" />
+      <div>
+        <div class="sb-speed">46.4 MB/s</div>
+        <div class="sb-sub">Drop Basket &middot; 8 streams</div>
+      </div>
+      <div class="sb-bar"></div>
+    </div>
+
+    <div class="sat-pill">
+      <span class="sp-dot"></span>
+      <div>
+        <div class="sp-title">2160p60 4K HDR &middot; MP4</div>
+        <div class="sp-meta">yt-dlp + Stripped FFmpeg &middot; 0 ms merge</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="feat-grid">
+    <div class="feat-card">
+      <div class="fc-top">
+        <span class="fc-title">Zero-Merge Overlapped I/O</span>
+        <span class="fc-tag">32&times;</span>
+      </div>
+      <div class="fc-desc">Direct sparse offset writes with dynamic 4 KiB work-stealing—no 99% merge freeze.</div>
+    </div>
+
+    <div class="feat-card">
+      <div class="fc-top">
+        <span class="fc-title">BitTorrent &amp; Magnets</span>
+        <span class="fc-tag green">Built-in</span>
+      </div>
+      <div class="fc-desc">Selective file picking, live piece map, DHT/PEX, and configurable seeding rules.</div>
+    </div>
+
+    <div class="feat-card">
+      <div class="fc-top">
+        <span class="fc-title">4K Media &amp; Remote ZIP64</span>
+        <span class="fc-tag cyan">&lt; 5%</span>
+      </div>
+      <div class="fc-desc">Floating Video Pill for YouTube/HLS/DASH plus HTTP Range selective ZIP extraction.</div>
+    </div>
+
+    <div class="feat-card">
+      <div class="fc-top">
+        <span class="fc-title">Queues, Grabber &amp; Privacy</span>
+        <span class="fc-tag">DPAPI</span>
+      </div>
+      <div class="fc-desc">Smart schedules, offline site mirroring, Defender scan &amp; RAM-only Incognito.</div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

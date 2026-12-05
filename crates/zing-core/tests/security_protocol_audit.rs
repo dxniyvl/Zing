@@ -2625,6 +2625,7 @@ async fn p0_1_incognito_ephemeral_zero_leaks_across_http_hls_torrent_schedule_an
         audio_track_id: None,
         subtitle_track_ids: vec![],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let hls_added = engine.add_download_async(hls_p).await.expect("add eph hls");
     let _hls_done = engine

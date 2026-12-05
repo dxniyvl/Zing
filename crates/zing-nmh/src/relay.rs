@@ -87,6 +87,7 @@ pub fn is_browser_method_allowed(method: &str) -> bool {
             | "ext.get_status"
             | "ext.get_refresh_watchers"
             | "ext.intercept_download"
+            | "ext.open_add_dialog"
             | "ext.report_media_stream"
             | "media.probe_manifest"
             | "media.probe_playlist"
@@ -201,6 +202,7 @@ pub fn is_cold_start_allowed(method: &str) -> bool {
     matches!(
         method,
         "ext.intercept_download"
+            | "ext.open_add_dialog"
             | "download.add"
             | "download.add_batch"
             | "download.refresh_address"
@@ -227,6 +229,7 @@ fn rpc_total_timeout(method: &str, cold_start_timeout: Duration) -> Duration {
             Duration::from_secs(45)
         }
         "ext.intercept_download"
+        | "ext.open_add_dialog"
         | "download.add"
         | "download.add_batch"
         | "download.refresh_address"
@@ -650,6 +653,7 @@ mod tests {
     #[test]
     fn cold_start_restricted_to_active_handoff_rpcs() {
         assert!(is_cold_start_allowed("ext.intercept_download"));
+        assert!(is_cold_start_allowed("ext.open_add_dialog"));
         assert!(is_cold_start_allowed("download.add"));
         assert!(is_cold_start_allowed("download.add_batch"));
         assert!(is_cold_start_allowed("download.refresh_address"));

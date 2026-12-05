@@ -49,7 +49,7 @@ import {
 } from "../lib/appearance";
 import { formatBytes } from "../lib/format";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode } from "../i18n";
-import { api, isTauriRuntime, type AppUpdateInfo } from "../lib/ipc";
+import { api, isTauriRuntime, type AppUpdateInfo, type AutostartStatus } from "../lib/ipc";
 import { useZingMotion } from "../lib/motion";
 import { getMissingTools, TOOL_META } from "./Overlays";
 import { ZingSelect } from "./ZingSelect";
@@ -110,6 +110,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [browserBusy, setBrowserBusy] = useState(false);
   const [browserMsg, setBrowserMsg] = useState<string | null>(null);
   const [torrentAssoc, setTorrentAssoc] = useState<TorrentAssociationStatus | null>(null);
+  const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
   const [assocBusy, setAssocBusy] = useState(false);
   const [assocError, setAssocError] = useState<string | null>(null);
   const [maxPeersInput, setMaxPeersInput] = useState<string>(() =>
@@ -140,6 +141,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .getTorrentAssociationStatus()
       .then((s) => {
         if (!cancelled) setTorrentAssoc(s);
+      })
+      .catch(() => {});
+    api
+      .getAutostartStatus()
+      .then((s) => {
+        if (!cancelled) setAutostartStatus(s);
       })
       .catch(() => {});
     api
@@ -1055,6 +1062,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </label>
                   ))}
+                  {draft.launch_on_startup && autostartStatus?.disabled_by_task_manager && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--state-warning)]/40 bg-[var(--state-warning)]/10 px-2.5 py-1.5 text-[11px] text-[var(--state-warning)]">
+                      <span className="flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>Startup is currently disabled in Windows Task Manager.</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const updated = await api.setAutostartEnabled(true);
+                            setAutostartStatus(updated);
+                          } catch (err) {
+                            setSaveError(String(err));
+                          }
+                        }}
+                        className="shrink-0 rounded-md border border-[var(--state-warning)]/50 px-2 py-0.5 font-semibold hover:bg-[var(--state-warning)]/15"
+                      >
+                        Re-enable
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Browser Integration (Windows Native Messaging Host Registry Installer) */}
@@ -1691,7 +1720,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.2.11"}
+                        v{systemPing?.version ?? "1.2.12"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1704,7 +1733,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.2.11"}
+                      v{systemPing?.version ?? "1.2.12"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">

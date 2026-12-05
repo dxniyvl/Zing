@@ -564,8 +564,8 @@ impl std::fmt::Debug for CookieSpec {
     }
 }
 
-/// Optional HLS/DASH variant selection attached to `AddDownloadParams`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional HLS/DASH/yt-dlp variant and clip-range selection attached to `AddDownloadParams`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaSelection {
     pub stream_key: String,
     #[serde(default)]
@@ -576,6 +576,31 @@ pub struct MediaSelection {
     pub subtitle_track_ids: Vec<String>,
     #[serde(default = "default_media_container")]
     pub container: String,
+    /// Optional start timestamp (seconds from 0) for partial `yt-dlp` clip downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_start_secs: Option<f64>,
+    /// Optional end timestamp (seconds) for partial `yt-dlp` clip downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_end_secs: Option<f64>,
+    /// When `true` (default for trimmed downloads), passes `--force-keyframes-at-cuts` to `yt-dlp`
+    /// so start/end timestamps are exact rather than snapping to keyframes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_keyframes_at_cuts: Option<bool>,
+}
+
+impl Default for MediaSelection {
+    fn default() -> Self {
+        Self {
+            stream_key: String::new(),
+            video_variant_id: None,
+            audio_track_id: None,
+            subtitle_track_ids: Vec::new(),
+            container: default_media_container(),
+            clip_start_secs: None,
+            clip_end_secs: None,
+            force_keyframes_at_cuts: None,
+        }
+    }
 }
 
 fn default_media_container() -> String {
@@ -812,7 +837,7 @@ pub struct TorrentAssociationStatus {
 
 /// Request payload for `download.add`.
 /// Custom `Debug` redacts URL userinfo, sensitive headers, cookies, and proxy credentials.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddDownloadParams {
     pub url: String,
     #[serde(default)]
@@ -853,6 +878,10 @@ pub struct AddDownloadParams {
     /// Optional BitTorrent file selection and seeding options.
     #[serde(default)]
     pub torrent_selection: Option<TorrentSelection>,
+    /// Optional short-lived opaque token referencing browser-supplied headers/cookies stashed in
+    /// engine RAM by `ext.open_add_dialog` so cookies are never exposed to WebView JS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
 }
 
 impl std::fmt::Debug for AddDownloadParams {
@@ -879,6 +908,10 @@ impl std::fmt::Debug for AddDownloadParams {
             .field("ephemeral_session", &self.ephemeral_session)
             .field("media_selection", &self.media_selection)
             .field("torrent_selection", &self.torrent_selection)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -909,6 +942,7 @@ impl AddDownloadParams {
             ephemeral_session: false,
             media_selection: None,
             torrent_selection: None,
+            session_token: None,
         }
     }
 }
@@ -1374,6 +1408,42 @@ impl std::fmt::Debug for ExtReportMediaStreamParams {
             .field("stream_type", &self.stream_type)
             .field("mime_type", &self.mime_type)
             .field("content_length", &self.content_length)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("cookies", &self.cookies)
+            .field("ephemeral_session", &self.ephemeral_session)
+            .finish()
+    }
+}
+
+/// Request payload sent by `@zing/extension` for `ext.open_add_dialog` (e.g., clicking "Trim / Clip"
+/// in the floating video pill to open Zing's Download File Info modal pre-filled).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtOpenAddDialogParams {
+    pub url: String,
+    #[serde(default)]
+    pub source_page_url: Option<String>,
+    #[serde(default)]
+    pub manifest: Option<MediaManifestSummary>,
+    #[serde(default)]
+    pub focus_trim: bool,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub cookies: Vec<CookieSpec>,
+    #[serde(default)]
+    pub ephemeral_session: bool,
+}
+
+impl std::fmt::Debug for ExtOpenAddDialogParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtOpenAddDialogParams")
+            .field("url", &redact_url_userinfo(&self.url))
+            .field(
+                "source_page_url",
+                &self.source_page_url.as_deref().map(redact_url_userinfo),
+            )
+            .field("has_manifest", &self.manifest.is_some())
+            .field("focus_trim", &self.focus_trim)
             .field("headers", &RedactedHeaders(&self.headers))
             .field("cookies", &self.cookies)
             .field("ephemeral_session", &self.ephemeral_session)

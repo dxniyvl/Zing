@@ -105,6 +105,12 @@
   "addModal.mediaQuality": "Video Quality",
   "addModal.mediaAudio": "Audio Track",
   "addModal.mediaSubtitles": "Embed Subtitles",
+  "addModal.trimToggle": "Download specific time range (Clip)",
+  "addModal.trimStart": "Start Time",
+  "addModal.trimEnd": "End Time",
+  "addModal.trimReset": "Reset",
+  "addModal.trimExactCut": "Exact start & end timestamps (re-encode at cuts)",
+  "addModal.trimDuration": "Clip: {duration}",
   "addModal.playlistSelectOne": "Select at least one playlist item.",
 
   "inspector.title": "Download Progress",
@@ -370,6 +376,7 @@
   "update.downloading": "Downloading Zing v{latest}…",
   "update.verifying": "Verifying SHA-256…",
   "update.launching": "Launching installer…",
+  "update.opening": "Opening downloaded package…",
   "update.openReleasePage": "Open Release Page",
 
   "addModal.openTorrentFile": "Open .torrent",

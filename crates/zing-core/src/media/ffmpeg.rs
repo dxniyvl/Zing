@@ -1,6 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -399,6 +401,272 @@ pub fn resolve_ffmpeg_binary_in(
 /// Resolves `ffmpeg` binary path: configured -> managed -> bundled -> `PATH`.
 pub fn resolve_ffmpeg_binary(configured_path: Option<&str>) -> Option<PathBuf> {
     resolve_ffmpeg_binary_in(configured_path, None).map(|(p, _)| p)
+}
+
+/// Capabilities probed from an `ffmpeg` binary (`-protocols` and `-encoders`) for partial clip
+/// downloads (`yt-dlp --download-sections` + `--force-keyframes-at-cuts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FfmpegCapabilities {
+    pub has_https: bool,
+    pub has_video_encoder: bool,
+    pub has_h264_encoder: bool,
+    pub has_vp9_encoder: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FfmpegCapCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+static FFMPEG_CAP_CACHE: LazyLock<Mutex<HashMap<FfmpegCapCacheKey, FfmpegCapabilities>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn ffmpeg_cap_cache_key(bin: &Path) -> FfmpegCapCacheKey {
+    let canon = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let (len, mtime_nanos) = std::fs::metadata(&canon)
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0));
+    FfmpegCapCacheKey {
+        path: canon,
+        len,
+        mtime_nanos,
+    }
+}
+
+/// Parses `ffmpeg -hide_banner -protocols` stdout and returns `true` when `https` is listed
+/// under `Input:` protocols (required for `yt-dlp --download-sections`).
+pub fn parse_ffmpeg_protocols_output(output: &str) -> bool {
+    let mut in_input = false;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.eq_ignore_ascii_case("Input:") {
+            in_input = true;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("Output:") {
+            in_input = false;
+            continue;
+        }
+        if in_input && trimmed.eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` stdout and returns `(has_video_encoder, has_h264_encoder, has_vp9_encoder)`.
+pub fn parse_ffmpeg_video_encoders_output(output: &str) -> (bool, bool, bool) {
+    let mut has_video = false;
+    let mut has_h264 = false;
+    let mut has_vp9 = false;
+    let mut past_sep = false;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if !past_sep {
+            if trimmed.starts_with("------") {
+                past_sep = true;
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !flags.starts_with('V') {
+            continue;
+        }
+        has_video = true;
+        let lower = name.to_ascii_lowercase();
+        if lower == "libx264"
+            || lower == "libx264rgb"
+            || lower == "libopenh264"
+            || lower == "h264_mf"
+            || lower == "h264_nvenc"
+            || lower == "h264_qsv"
+            || lower == "h264_amf"
+        {
+            has_h264 = true;
+        }
+        if lower == "libvpx-vp9" || lower == "libvpx_vp9" || lower == "vp9_qsv" || lower == "vp9_vaapi" {
+            has_vp9 = true;
+        }
+    }
+    (has_video, has_h264, has_vp9)
+}
+
+/// Probes and caches an `ffmpeg` binary's HTTPS input protocol and video encoder capabilities.
+pub async fn probe_ffmpeg_capabilities(bin: &Path) -> FfmpegCapabilities {
+    let key = ffmpeg_cap_cache_key(bin);
+    if let Ok(guard) = FFMPEG_CAP_CACHE.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+
+    let mut caps = FfmpegCapabilities::default();
+
+    let run_query = |arg: &'static str| async move {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-hide_banner", arg])
+            .current_dir(std::env::temp_dir())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok((child, job_guard)) = spawn_in_kill_on_close_job(&mut cmd) else {
+            return None;
+        };
+        let (status, stdout, _) =
+            wait_with_bounded_output(child, job_guard, 256 * 1024, 4096, Duration::from_secs(4), "ffmpeg-probe")
+                .await
+                .ok()?;
+        status
+            .success()
+            .then(|| String::from_utf8_lossy(&stdout).into_owned())
+    };
+
+    if let Some(proto_out) = run_query("-protocols").await {
+        caps.has_https = parse_ffmpeg_protocols_output(&proto_out);
+    }
+    if let Some(enc_out) = run_query("-encoders").await {
+        let (has_video, has_h264, has_vp9) = parse_ffmpeg_video_encoders_output(&enc_out);
+        caps.has_video_encoder = has_video;
+        caps.has_h264_encoder = has_h264;
+        caps.has_vp9_encoder = has_vp9;
+    }
+
+    if let Ok(mut guard) = FFMPEG_CAP_CACHE.lock() {
+        guard.insert(key, caps);
+    }
+    caps
+}
+
+/// Collects all valid unique `ffmpeg` candidates in strict priority order:
+/// `Custom -> Managed -> Bundled -> PATH`.
+pub fn collect_ffmpeg_candidates_in_dirs(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<(PathBuf, MediaToolSource)> {
+    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_if_valid = |candidate: PathBuf, source: MediaToolSource| {
+        if !candidate.is_file() || validate_ffmpeg_executable(&candidate, "ffmpeg").is_err() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen.insert(canon) {
+            out.push((candidate, source));
+        }
+    };
+
+    if let Some(cfg) = configured_path {
+        let trimmed = cfg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let candidate = if p.is_dir() { p.join(exe_name) } else { p };
+            push_if_valid(candidate, MediaToolSource::Custom);
+        }
+    }
+
+    let managed_root = managed_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_managed_tools_dir);
+    push_if_valid(managed_ffmpeg_path(&managed_root), MediaToolSource::Managed);
+
+    if let Some(bundled) = resolve_bundled_ffmpeg_tool(resource_dir, exe_dir, exe_name) {
+        push_if_valid(bundled, MediaToolSource::Bundled);
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            push_if_valid(dir.join(exe_name), MediaToolSource::Path);
+        }
+    }
+
+    out
+}
+
+/// Resolves an `ffmpeg` binary capable of `yt-dlp --download-sections` clipping (requires `https`
+/// input protocol, and a video encoder when `require_video_encoder` is `true`).
+/// Automatically falls back past a stripped bundled `ffmpeg.exe` to a full `ffmpeg.exe` on `PATH`
+/// (or configured/managed) if present, and returns a clear diagnostic error if none is capable.
+pub async fn resolve_ffmpeg_for_clip(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    require_video_encoder: bool,
+) -> Result<(PathBuf, FfmpegCapabilities), CoreError> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    let candidates = collect_ffmpeg_candidates_in_dirs(
+        configured_path,
+        managed_dir,
+        resource_dir,
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+    );
+    if candidates.is_empty() {
+        return Err(CoreError::FfmpegMissing(
+            "ffmpeg.exe not found; required for trimmed/clip downloads.".to_string(),
+        ));
+    }
+
+    let mut saw_missing_https = false;
+    let mut saw_missing_video_enc = false;
+    let mut fallback_match: Option<(PathBuf, FfmpegCapabilities)> = None;
+
+    for (candidate, _source) in candidates {
+        let caps = probe_ffmpeg_capabilities(&candidate).await;
+        if !caps.has_https {
+            saw_missing_https = true;
+            continue;
+        }
+        if require_video_encoder && !caps.has_video_encoder {
+            saw_missing_video_enc = true;
+            continue;
+        }
+        if !require_video_encoder || (caps.has_h264_encoder && caps.has_vp9_encoder) {
+            return Ok((candidate, caps));
+        }
+        if fallback_match.is_none() {
+            fallback_match = Some((candidate, caps));
+        }
+    }
+
+    if let Some(found) = fallback_match {
+        return Ok(found);
+    }
+
+    let detail = if saw_missing_https && require_video_encoder {
+        "the detected FFmpeg build lacks HTTPS networking and video encoders required for exact-timestamp clip downloads"
+    } else if saw_missing_https {
+        "the detected FFmpeg build was compiled without HTTPS network support required for partial clip downloads"
+    } else if saw_missing_video_enc {
+        "the detected FFmpeg build lacks video encoders required for exact-timestamp cuts (re-encoding)"
+    } else {
+        "no FFmpeg binary with clip support was found"
+    };
+
+    Err(CoreError::Media(format!(
+        "Cannot download trimmed clip: {detail}. Install a full FFmpeg build (e.g. 'winget install Gyan.FFmpeg') or configure a full ffmpeg.exe in Settings -> General."
+    )))
 }
 
 /// Resolves `ffprobe` binary path: sibling of configured `ffmpeg` -> managed -> bundled -> `PATH`.
@@ -1213,6 +1481,61 @@ mod tests {
         assert_eq!(
             safe_ffprobe_target("https://example.com/-video.mp4"),
             "https://example.com/-video.mp4"
+        );
+    }
+
+    #[test]
+    fn parses_ffmpeg_protocols_and_video_encoders_for_clip_capability_detection() {
+        let slim_protocols = "\
+Supported file protocols:
+Input:
+  file
+  pipe
+  concat
+Output:
+  file
+  pipe
+";
+        assert!(!super::parse_ffmpeg_protocols_output(slim_protocols));
+
+        let full_protocols = "\
+Supported file protocols:
+Input:
+  crypto
+  file
+  http
+  https
+  tls
+Output:
+  file
+  http
+";
+        assert!(super::parse_ffmpeg_protocols_output(full_protocols));
+
+        let slim_encoders = "\
+Encoders:
+ V..... = Video
+ ------
+ A....D aac
+ A....D libmp3lame
+ S..... mov_text
+";
+        assert_eq!(
+            super::parse_ffmpeg_video_encoders_output(slim_encoders),
+            (false, false, false)
+        );
+
+        let lgpl_clip_encoders = "\
+Encoders:
+ V..... = Video
+ ------
+ V....D h264_mf              H264 via MediaFoundation
+ V....D libvpx-vp9           libvpx VP9
+ A....D aac
+";
+        assert_eq!(
+            super::parse_ffmpeg_video_encoders_output(lgpl_clip_encoders),
+            (true, true, true)
         );
     }
 

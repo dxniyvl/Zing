@@ -566,6 +566,7 @@ async fn dispatch_rpc_covers_all_reconciled_methods_and_telemetry_mode_scoping()
         audio_track_id: Some("en".to_string()),
         subtitle_track_ids: vec!["sub-en".to_string()],
         container: "mp4".to_string(),
+        ..Default::default()
     });
 
     let add_res = dispatch_rpc(

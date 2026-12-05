@@ -4,6 +4,7 @@ import type {
   CookieSpec,
   ExtInterceptParams,
   ExtInterceptResult,
+  ExtOpenAddDialogParams,
   ExtReportMediaStreamParams,
   ExtStatusResult,
   LinkRefreshWatcherInfo,
@@ -309,6 +310,14 @@ class NativeHostClient {
   addDownload(params: AddDownloadParams): Promise<{ item: unknown }> {
     return this.call<{ item: unknown }>(
       "download.add",
+      params as unknown as Record<string, unknown>,
+      11000
+    );
+  }
+
+  openAddDialog(params: ExtOpenAddDialogParams): Promise<{ ok?: boolean }> {
+    return this.call<{ ok?: boolean }>(
+      "ext.open_add_dialog",
       params as unknown as Record<string, unknown>,
       11000
     );

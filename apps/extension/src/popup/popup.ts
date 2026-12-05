@@ -244,6 +244,34 @@ async function hydrate() {
         });
       }
       row.append(title, btn);
+      if (!s.drm_protected && s.stream_type === "extractor" && !s.is_live) {
+        const clipBtn = document.createElement("button");
+        clipBtn.type = "button";
+        clipBtn.className = "btn-ghost";
+        clipBtn.textContent = "Clip…";
+        clipBtn.title = "Open in Zing to select start and end time";
+        clipBtn.addEventListener("click", async () => {
+          clipBtn.disabled = true;
+          clipBtn.textContent = "Opening…";
+          try {
+            const clipRes = (await browser.runtime.sendMessage({
+              type: "open_media_trim_dialog",
+              url: s.manifest_url,
+              stream: s,
+            } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+            if (!clipRes?.ok) {
+              clipBtn.textContent = "Failed";
+              clipBtn.disabled = false;
+              return;
+            }
+            clipBtn.textContent = "Opened";
+          } catch {
+            clipBtn.textContent = "Failed";
+            clipBtn.disabled = false;
+          }
+        });
+        row.append(clipBtn);
+      }
       mediaList.appendChild(row);
     }
   } else {

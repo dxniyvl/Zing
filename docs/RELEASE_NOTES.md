@@ -1,3 +1,47 @@
+# Zing v1.2.12 (`v1.2.12`)
+
+Partial video/clip downloads with exact timestamps, upgraded LGPL **FFmpeg 9.1** (Schannel HTTPS + MediaFoundation + `libvpx` + `dav1d`), stabilized estimated sizes, and reliable Windows startup to system tray for **Zing** (Windows 10/11 x64).
+
+## What's New in v1.2.12
+
+### Partial Video & Clip Downloads
+- **Browser pill & Add URL trimming**: Added a **Trim / Download Clip…** button in the browser extension's floating video pill and toolbar popup for all supported non-live `yt-dlp` sites, plus Start/End time controls with exact keyframe cuts (`--force-keyframes-at-cuts` ON by default) in **Download File Info**.
+- **Live clip progress & stabilized `~` size**: Enabled live `ffmpeg` clip stats (`%`, speed, ETA, and determinate progress bar) and added EWMA + bucketed size stabilization so estimated totals (e.g. `~140 MB`) stay steady during downloads.
+
+### Upgraded Bundled LGPL FFmpeg 9.1
+- **Self-contained clip support**: Built bundled LGPL **FFmpeg 9.1** with Windows Schannel (`https`), MediaFoundation (`h264_mf` / `hevc_mf`), `libvpx` (`vp8` / `vp9`), and `dav1d` (`av1`) so partial clips work out of the box without installing external FFmpeg, with automatic fallback to capable `PATH`/managed FFmpeg builds.
+
+### Windows Startup Fix
+- **Silent system-tray autostart**: Fixed "Launch Zing on Windows startup" to write a properly quoted `"<exe>" --background` entry in `HKCU\...\Run\Zing`, detect and clear Windows `StartupApproved\Run` disabled state, and self-heal on boot.
+
+---
+
+## Which File Should I Download?
+
+| File | Recommended For | Notes |
+| :--- | :--- | :--- |
+| **`Zing_1.2.12_x64-setup.exe`** | **Most users (Recommended)** | Per-user NSIS installer. No admin prompt needed; includes Start Menu shortcut, uninstaller, and bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing_1.2.12_x64_en-US.msi`** | **Enterprise / silent installs** | Standard Windows Installer (`.msi`) package with bundled `tools\` FFmpeg + QuickJS-NG. |
+| **`Zing-v1.2.12-windows-x64-portable.zip`** | **Portable / USB usage** | Unzip and run `zing-desktop.exe`. Includes `tools\` FFmpeg + QuickJS-NG and `portable.marker` (`.\data\`). |
+| **`Zing-Extension-v1.2.12-chrome.zip`** | Chrome / Edge / Brave | Standalone unpacked MV3 extension archive (also included inside all desktop packages under `extension\chrome`). |
+| **`Zing-Extension-v1.2.12-firefox.xpi`** | Firefox 140+ | Standalone Firefox WebExtension package (also included inside all desktop packages under `extension\`). |
+| **`SHA256SUMS.txt`** | Checksum verification | SHA-256 hashes for the installer, portable, and extension release assets. |
+
+---
+
+## Windows SmartScreen & SHA-256 Verification
+
+```powershell
+Get-FileHash .\Zing_1.2.12_x64-setup.exe -Algorithm SHA256
+```
+
+Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.2.11</summary>
+
 # Zing v1.2.11 (`v1.2.11`)
 
 Instagram Reels/Posts/Stories capture & caption-based naming, major binary size, RAM, and disk footprint reductions, and crisp solid-surface UI overlays for **Zing** (Windows 10/11 x64).
@@ -39,6 +83,8 @@ Get-FileHash .\Zing_1.2.11_x64-setup.exe -Algorithm SHA256
 ```
 
 Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+</details>
 
 ---
 

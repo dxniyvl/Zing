@@ -133,6 +133,8 @@ pub struct ProgressDelta {
     pub conn: u32,
     pub stage_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_estimated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<u32>,
@@ -216,6 +218,20 @@ pub enum ServerEvent {
         input: String,
         source: String,
         ephemeral_session: bool,
+    },
+    #[serde(rename = "evt.add_download_prompt_requested")]
+    AddDownloadPromptRequested {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_page_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest: Option<MediaManifestSummary>,
+        #[serde(default)]
+        focus_trim: bool,
+        #[serde(default)]
+        ephemeral_session: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
     },
     #[serde(rename = "evt.progress_tick")]
     ProgressTick(ProgressTick),

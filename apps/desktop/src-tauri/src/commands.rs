@@ -18,7 +18,7 @@ use zing_ipc::{
 
 use crate::dwm::{self, AppearanceState};
 use crate::updater::{AppUpdateCheckResult, AppUpdateProgress};
-use crate::{AppState, PendingMainEvent, associations, clipboard, shell, tray, updater};
+use crate::{AppState, PendingMainEvent, associations, autostart, clipboard, shell, tray, updater};
 
 /// Direct in-process JSON-RPC dispatch into `zing-core`, avoiding Named Pipe loopback overhead.
 #[tauri::command]
@@ -29,6 +29,17 @@ pub async fn rpc_call(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let payload = params.unwrap_or_else(|| Value::Object(Default::default()));
+
+    // Apply Windows startup registry changes BEFORE persisting `launch_on_startup` so SQLite and
+    // HKCU\...\Run never silently diverge if registration fails.
+    if method == "settings.update"
+        && let Some(desired) = payload.get("launch_on_startup").and_then(Value::as_bool)
+    {
+        autostart::set_enabled(desired).map_err(|msg| {
+            RpcError::new(zing_ipc::ErrorCode::InternalError, msg, false)
+        })?;
+    }
+
     let res = dispatch_rpc(
         &state.engine,
         &method,
@@ -608,6 +619,22 @@ pub async fn pick_and_write_ef2_file(app: AppHandle, content: String) -> Result<
     Ok(true)
 }
 
+/// Inspects Windows `HKCU\...\Run\Zing` and Task Manager `StartupApproved\Run` status.
+#[tauri::command]
+pub async fn get_autostart_status() -> Result<autostart::AutostartStatus, String> {
+    tokio::task::spawn_blocking(autostart::get_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Explicitly enables or disables Zing's quoted `HKCU\...\Run\Zing` startup entry.
+#[tauri::command]
+pub async fn set_autostart_enabled(enabled: bool) -> Result<autostart::AutostartStatus, String> {
+    tokio::task::spawn_blocking(move || autostart::set_enabled(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Inspects Windows Registry & manifest status for Chrome, Edge, Brave, and Firefox.
 #[tauri::command]
 pub async fn get_browser_integration_status() -> Result<BrowserIntegrationStatus, String> {
@@ -688,6 +715,13 @@ pub async fn check_app_update(
     force: bool,
 ) -> Result<AppUpdateCheckResult, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    if shell::is_msix_packaged() {
+        return Ok(AppUpdateCheckResult {
+            current_version,
+            update: None,
+            dismissed: false,
+        });
+    }
     let mut cache = state.update_check_cache.lock().await;
 
     if !force && let Some(cached) = cache.as_ref() {
@@ -768,14 +802,21 @@ impl Drop for UpdateInstallGuard {
     }
 }
 
-/// Downloads and SHA-256 verifies the cached NSIS setup binary, launches it directly,
-/// and triggers a graceful exit so the installer can replace files cleanly.
+/// Downloads and SHA-256 verifies the cached release package (NSIS `.exe`, MSI `.msi`, or
+/// Portable `.zip`), opens/launches it directly, and for NSIS/MSI installers triggers a graceful
+/// exit so files can be replaced cleanly.
 #[tauri::command]
 pub async fn install_app_update(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     on_progress: Channel<AppUpdateProgress>,
 ) -> Result<(), String> {
+    if shell::is_msix_packaged() {
+        return Err(
+            "Updates for the Microsoft Store edition are delivered through Microsoft Store."
+                .to_string(),
+        );
+    }
     let cached_info = {
         let cache = state.update_check_cache.lock().await;
         cache.as_ref().and_then(|opt| opt.clone())
@@ -790,16 +831,22 @@ pub async fn install_app_update(
         armed: true,
     };
 
-    let proxy = state
-        .engine
-        .get_settings_async()
-        .await
-        .ok()
-        .and_then(|s| s.default_proxy);
+    let settings = state.engine.get_settings_async().await.ok();
+    let proxy = settings.as_ref().and_then(|s| s.default_proxy.clone());
+    let download_dir = if cached_info.is_portable {
+        settings
+            .as_ref()
+            .map(|s| s.default_save_dir.trim())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(shell::resolve_default_downloads_dir)
+    } else {
+        state.data_dir.join("tmp")
+    };
 
     let installer_path = updater::download_and_verify_installer(
         &cached_info,
-        &state.data_dir,
+        &download_dir,
         proxy.as_ref(),
         |progress| {
             let _ = on_progress.send(progress);
@@ -807,15 +854,42 @@ pub async fn install_app_update(
     )
     .await?;
 
+    if cached_info.is_portable {
+        let _ = on_progress.send(AppUpdateProgress {
+            stage: "opening".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        });
+        if shell::open_downloaded_file(&installer_path).is_err() {
+            shell::reveal_in_explorer(&installer_path)?;
+        }
+        return Ok(());
+    }
+
     let _ = on_progress.send(AppUpdateProgress {
         stage: "launching".to_string(),
         downloaded_bytes: 0,
         total_bytes: None,
     });
 
-    std::process::Command::new(&installer_path)
-        .spawn()
-        .map_err(|e| format!("failed to launch installer: {e}"))?;
+    let is_msi = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+    if is_msi {
+        let msiexec = std::env::var("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("msiexec.exe"))
+            .unwrap_or_else(|_| PathBuf::from("msiexec.exe"));
+        std::process::Command::new(msiexec)
+            .arg("/i")
+            .arg(&installer_path)
+            .spawn()
+            .map_err(|e| format!("failed to launch MSI installer: {e}"))?;
+    } else {
+        std::process::Command::new(&installer_path)
+            .spawn()
+            .map_err(|e| format!("failed to launch installer: {e}"))?;
+    }
 
     install_guard.disarm();
     crate::initiate_graceful_exit(app);

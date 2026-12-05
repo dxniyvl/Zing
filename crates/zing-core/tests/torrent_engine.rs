@@ -238,6 +238,7 @@ fn make_add_params(
         ephemeral_session,
         media_selection: None,
         torrent_selection,
+        session_token: None,
     }
 }
 

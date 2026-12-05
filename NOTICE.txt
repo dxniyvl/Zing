@@ -18,7 +18,7 @@ software components:
      distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
      WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
-2. External Bundled Media Tools (FFmpeg, LAME, QuickJS-NG)
+2. External Bundled Media Tools (FFmpeg, LAME, libvpx, dav1d, QuickJS-NG)
    - External media binaries packaged under `tools/` (`ffmpeg.exe`,
      `ffprobe.exe`, `qjs.exe`, and supporting LGPL DLLs) are documented
      separately in `apps/desktop/src-tauri/resources/tools/NOTICE.txt`

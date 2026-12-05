@@ -100,6 +100,9 @@ export interface MediaSelection {
   audio_track_id?: string | null;
   subtitle_track_ids?: string[];
   container?: string;
+  clip_start_secs?: number | null;
+  clip_end_secs?: number | null;
+  force_keyframes_at_cuts?: boolean | null;
 }
 
 export type SeedingMode = "stop_at100" | "seed_until_ratio" | "seed_until_time" | "unlimited";
@@ -233,6 +236,7 @@ export interface AddDownloadParams {
   ephemeral_session?: boolean;
   media_selection?: MediaSelection | null;
   torrent_selection?: TorrentSelection | null;
+  session_token?: string | null;
 }
 
 export interface DownloadSummary {
@@ -451,6 +455,7 @@ export interface ProgressDelta {
   eta_s: number | null;
   conn: number;
   stage_pct: number | null;
+  total_estimated?: boolean;
   up_bps?: number;
   peers?: number;
   seeds?: number;
@@ -496,7 +501,30 @@ export type ServerEvent =
       topic: "evt.torrent_prompt_requested";
       payload: { input: string; source: string; ephemeral_session: boolean };
     }
+  | {
+      topic: "evt.add_download_prompt_requested";
+      payload: AddDownloadPromptPayload;
+    }
   | { topic: "evt.progress_tick"; payload: ProgressTick };
+
+export interface AddDownloadPromptPayload {
+  url: string;
+  source_page_url?: string | null;
+  manifest?: MediaManifestSummary | null;
+  focus_trim?: boolean;
+  ephemeral_session?: boolean;
+  session_token?: string | null;
+}
+
+export interface ExtOpenAddDialogParams {
+  url: string;
+  source_page_url?: string | null;
+  manifest?: MediaManifestSummary | null;
+  focus_trim?: boolean;
+  headers?: Record<string, string>;
+  cookies?: CookieSpec[];
+  ephemeral_session?: boolean;
+}
 
 export type MediaToolKind = "ytdlp" | "ffmpeg" | "quickjs";
 export type MediaToolSource = "custom" | "managed" | "bundled" | "path" | "missing";

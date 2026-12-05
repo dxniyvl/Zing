@@ -751,6 +751,7 @@ async fn end_to_end_download_progress_conflict_policy_pause_resume_and_ffprobe_v
         audio_track_id: Some("140".to_string()),
         subtitle_track_ids: vec!["en".to_string()],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let added = engine.add_download_async(add_mp4).await.unwrap();
     assert_eq!(added.source_kind, SourceKind::YtDlp);
@@ -848,6 +849,7 @@ async fn end_to_end_download_progress_conflict_policy_pause_resume_and_ffprobe_v
         audio_track_id: Some("140".to_string()),
         subtitle_track_ids: vec![],
         container: "m4a".to_string(),
+        ..Default::default()
     });
     let added_m4a = engine.add_download_async(add_m4a).await.unwrap();
     assert_eq!(added_m4a.category, CategoryKind::Music);
@@ -1048,6 +1050,7 @@ async fn p1_hardening_incognito_redaction_bounded_json_js_hint_utf8_and_live_rat
         audio_track_id: Some("140".to_string()),
         subtitle_track_ids: vec![],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let incog_added = engine.add_download_async(incog).await.unwrap();
     let incog_done = wait_for_terminal(&engine, incog_added.id, Duration::from_secs(15)).await;
@@ -1346,6 +1349,7 @@ async fn p2_ytdlp_selector_allowlist_auto_subs_remux_monotonic_progress_and_ffmp
         audio_track_id: Some("140".to_string()),
         subtitle_track_ids: vec![auto_fr.track_id.clone()],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let mut events_rx = engine.subscribe_events();
     let auto_added = engine.add_download_async(auto_req).await.unwrap();
@@ -1386,6 +1390,7 @@ async fn p2_ytdlp_selector_allowlist_auto_subs_remux_monotonic_progress_and_ffmp
         audio_track_id: Some("140".to_string()),
         subtitle_track_ids: vec![],
         container: "mp4".to_string(),
+        ..Default::default()
     });
     let bad_added = engine.add_download_async(bad_sel).await.unwrap();
     let bad_done = wait_for_terminal(&engine, bad_added.id, Duration::from_secs(10)).await;
@@ -1403,6 +1408,159 @@ async fn p2_ytdlp_selector_allowlist_auto_subs_remux_monotonic_progress_and_ffmp
         noff_done.error.as_ref().map(|e| e.code),
         Some(ErrorCode::FfmpegMissing)
     );
+}
+
+#[tokio::test]
+async fn clip_range_validation_progress_parsing_and_open_add_dialog_prompt() {
+    use zing_core::ipc_server::{dispatch_pipe_rpc, is_nmh_method_allowed};
+    use zing_core::media::ytdlp::{
+        YtDlpProgressLine, parse_ffmpeg_clip_progress_line, validate_clip_range,
+    };
+    use zing_ipc::{ClientKind, ServerEvent};
+
+    // 1. Validate clip range bounds & default exact-cut flag
+    let valid_sel = MediaSelection {
+        stream_key: "clip_1".to_string(),
+        clip_start_secs: Some(75.0),
+        clip_end_secs: Some(220.5),
+        ..Default::default()
+    };
+    let clip = validate_clip_range(&valid_sel)
+        .expect("valid range")
+        .expect("some clip");
+    assert_eq!(clip.to_ytdlp_section_arg(), "*75.000-220.500");
+    assert!(clip.force_keyframes_at_cuts, "exact cuts must default ON");
+    assert_eq!(clip.duration_secs(), Some(145.5));
+
+    let full_sel = MediaSelection {
+        stream_key: "clip_full".to_string(),
+        clip_start_secs: Some(0.0),
+        clip_end_secs: None,
+        ..Default::default()
+    };
+    assert_eq!(validate_clip_range(&full_sel).expect("full range"), None);
+
+    let inverted_sel = MediaSelection {
+        stream_key: "clip_inv".to_string(),
+        clip_start_secs: Some(120.0),
+        clip_end_secs: Some(60.0),
+        ..Default::default()
+    };
+    assert!(validate_clip_range(&inverted_sel).is_err());
+
+    let nan_sel = MediaSelection {
+        stream_key: "clip_nan".to_string(),
+        clip_start_secs: Some(f64::NAN),
+        clip_end_secs: Some(10.0),
+        ..Default::default()
+    };
+    assert!(validate_clip_range(&nan_sel).is_err());
+
+    // 2. Parse ffmpeg stderr clip progress line (standard, N/A early lines, and final Lsize)
+    let parsed = parse_ffmpeg_clip_progress_line(
+        "frame=  240 fps= 60 q=28.0 size=    4096KiB time=00:01:15.50 bitrate=3200.0kbits/s speed=2.0x",
+    );
+    assert_eq!(
+        parsed,
+        Some(YtDlpProgressLine::ClipProgress {
+            out_time_secs: 75.5,
+            size_bytes: Some(4096 * 1024),
+            bitrate_bps: Some(400_000),
+            speed_x: Some(2.0),
+        })
+    );
+    assert_eq!(
+        parse_ffmpeg_clip_progress_line(
+            "frame=   12 fps=0.0 q=0.0 size=N/A time=00:00:00.50 bitrate=N/A speed=1.2x"
+        ),
+        Some(YtDlpProgressLine::ClipProgress {
+            out_time_secs: 0.5,
+            size_bytes: None,
+            bitrate_bps: None,
+            speed_x: Some(1.2),
+        })
+    );
+    assert_eq!(
+        parse_ffmpeg_clip_progress_line(
+            "frame= 1200 fps= 60 q=-1.0 Lsize=    8192KiB time=00:00:20.00 bitrate=3355.4kbits/s speed=2.5x"
+        ),
+        Some(YtDlpProgressLine::ClipProgress {
+            out_time_secs: 20.0,
+            size_bytes: Some(8192 * 1024),
+            bitrate_bps: Some(419_425),
+            speed_x: Some(2.5),
+        })
+    );
+
+    // 3. Verify `ext.open_add_dialog` allowlist, URL scheme enforcement, and prompt event emission
+    assert!(is_nmh_method_allowed("ext.open_add_dialog"));
+    let dir = TempDir::new().unwrap();
+    let engine = new_engine(dir.path());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let started_at = std::time::Instant::now();
+
+    // Non-http(s) URL must be rejected
+    let bad_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "ext.open_add_dialog",
+        serde_json::json!({ "url": "file:///C:/Windows/win.ini", "focus_trim": true }),
+        started_at,
+        &shutdown,
+    )
+    .await
+    .expect_err("file:// must be rejected");
+    assert_eq!(bad_err.code, ErrorCode::InvalidParams);
+
+    let mut ev_rx = engine.subscribe_events();
+    let ok = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "ext.open_add_dialog",
+        serde_json::json!({
+            "url": "https://www.youtube.com/watch?v=qzK2hSTWCZU",
+            "source_page_url": "https://www.youtube.com/watch?v=qzK2hSTWCZU",
+            "focus_trim": true,
+            "headers": { "Referer": "https://www.youtube.com/" },
+            "cookies": [{ "name": "SID", "value": "secret-cookie", "domain": ".youtube.com", "path": "/", "secure": true, "http_only": true }],
+            "ephemeral_session": false
+        }),
+        started_at,
+        &shutdown,
+    )
+    .await
+    .expect("ext.open_add_dialog succeeds");
+    assert_eq!(ok["ok"], serde_json::json!(true));
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .expect("event timeout")
+        .expect("event");
+    match ev {
+        ServerEvent::AddDownloadPromptRequested {
+            url,
+            focus_trim,
+            session_token,
+            ..
+        } => {
+            assert_eq!(url, "https://www.youtube.com/watch?v=qzK2hSTWCZU");
+            assert!(focus_trim);
+            let tok = session_token.expect("session_token must be issued for cookies/headers");
+            // Raw cookie stays in Rust RAM and is peekable only in-process
+            let (hdrs, cookies, _) = engine.peek_prompt_session(&tok).expect("stashed session");
+            assert_eq!(hdrs.get("Referer").map(String::as_str), Some("https://www.youtube.com/"));
+            assert_eq!(cookies.len(), 1);
+            assert_eq!(cookies[0].value, "secret-cookie");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // 4. Verify `download.add` rejects invalid clip ranges early
+    let mut bad_clip = AddDownloadParams::new("https://www.youtube.com/watch?v=qzK2hSTWCZU");
+    bad_clip.media_selection = Some(inverted_sel);
+    assert!(engine.add_download_async(bad_clip).await.is_err());
+
+    engine.shutdown_graceful().await;
 }
 
 #[tokio::test]

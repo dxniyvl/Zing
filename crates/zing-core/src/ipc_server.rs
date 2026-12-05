@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zing_ipc::{
-    AddDownloadParams, CategoryKind, CookieSpec, DownloadState, ErrorCode,
+    AddDownloadParams, CategoryKind, CookieSpec, DownloadState, ErrorCode, ExtOpenAddDialogParams,
     ExtReportMediaStreamParams, FtpMode, MediaStreamKind, ProxyConfig, RpcError, TelemetryMode,
 };
 
@@ -180,6 +180,7 @@ fn pipe_rpc_timeout(client: zing_ipc::ClientKind, method: &str) -> Duration {
                 Duration::from_millis(9000)
             }
             "ext.intercept_download"
+            | "ext.open_add_dialog"
             | "download.add"
             | "download.add_batch"
             | "download.refresh_address"
@@ -358,6 +359,7 @@ pub fn is_nmh_method_allowed(method: &str) -> bool {
             | "ext.get_status"
             | "ext.get_refresh_watchers"
             | "ext.intercept_download"
+            | "ext.open_add_dialog"
             | "ext.report_media_stream"
             | "media.probe_manifest"
             | "media.probe_playlist"
@@ -471,6 +473,13 @@ fn validate_external_add_params(
                 false,
             ));
         }
+        if p.session_token.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "session_token is not permitted over external IPC",
+                false,
+            ));
+        }
         let trimmed = p.url.trim_start();
         let lower_prefix: String = trimmed.chars().take(12).collect::<String>().to_ascii_lowercase();
         if crate::torrent::is_magnet_uri(trimmed)
@@ -538,6 +547,13 @@ pub async fn dispatch_pipe_rpc_with_peer(
                 return Err(RpcError::new(
                     ErrorCode::InvalidParams,
                     "proxy override is not permitted from browser Native Messaging",
+                    false,
+                ));
+            }
+            if params.get("session_token").is_some_and(|v| !v.is_null()) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "session_token is not permitted from browser Native Messaging",
                     false,
                 ));
             }
@@ -905,6 +921,14 @@ pub async fn dispatch_rpc(
             serde_json::to_value(json!({ "watchers": watchers }))
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
+        "ext.open_add_dialog" => {
+            let req: ExtOpenAddDialogParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            engine
+                .open_add_dialog_prompt(req)
+                .map_err(core_err_to_rpc)?;
+            Ok(json!({ "ok": true }))
+        }
         "ext.report_media_stream" => {
             let req: ExtReportMediaStreamParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
@@ -931,9 +955,25 @@ pub async fn dispatch_rpc(
                 proxy: Option<ProxyConfig>,
                 #[serde(default)]
                 ephemeral_session: bool,
+                #[serde(default)]
+                session_token: Option<String>,
             }
-            let req: MediaProbeReq = serde_json::from_value(params)
+            let mut req: MediaProbeReq = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            if let Some(ref token) = req.session_token
+                && let Some((stashed_headers, stashed_cookies, stashed_ephemeral)) =
+                    engine.peek_prompt_session(token.trim())
+            {
+                if req.headers.is_empty() {
+                    req.headers = stashed_headers;
+                }
+                if req.cookies.is_empty() {
+                    req.cookies = stashed_cookies;
+                }
+                if stashed_ephemeral {
+                    req.ephemeral_session = true;
+                }
+            }
             let summary = engine
                 .probe_media_manifest_with_privacy_async(
                     &req.url,

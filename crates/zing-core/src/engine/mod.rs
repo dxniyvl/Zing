@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use reqwest::Client;
@@ -251,6 +251,35 @@ impl Drop for EphemeralSecrets {
     }
 }
 
+const PROMPT_SESSION_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING_PROMPT_SESSIONS: usize = 16;
+
+/// Short-lived RAM-only browser headers & cookies stashed by `ext.open_add_dialog` so
+/// `AddDownloadModal` can submit or re-probe authenticated video pages without exposing raw
+/// browser cookies to WebView JS.
+#[derive(Clone)]
+struct PendingPromptSession {
+    headers: HashMap<String, String>,
+    cookies: Vec<CookieSpec>,
+    ephemeral_session: bool,
+    created_at: Instant,
+}
+
+impl Drop for PendingPromptSession {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (_, mut v) in self.headers.drain() {
+            v.zeroize();
+        }
+        for c in &mut self.cookies {
+            c.name.zeroize();
+            c.value.zeroize();
+            c.domain.zeroize();
+            c.path.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct YtDlpStatusCache {
     probed_path: Option<PathBuf>,
@@ -318,6 +347,8 @@ struct EngineInner {
     post_action_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
     /// RAM-only headers & cookies for `ephemeral_session == true` downloads (never persisted to SQLite).
     ephemeral_secrets: Mutex<HashMap<Uuid, EphemeralSecrets>>,
+    /// Short-lived RAM-only browser sessions keyed by opaque token for `ext.open_add_dialog`.
+    pending_prompt_sessions: Mutex<HashMap<String, PendingPromptSession>>,
     /// Armed expired-link refresh watchers (`download_id -> watcher`).
     refresh_watchers: Mutex<HashMap<Uuid, LinkRefreshWatcherInfo>>,
     /// Active Site Grabber crawl cancellation tokens (`project_id -> (run_id, token)`).
@@ -523,6 +554,7 @@ impl DownloadEngine {
             post_action_seq: AtomicU64::new(0),
             post_action_cancels: Mutex::new(HashMap::new()),
             ephemeral_secrets: Mutex::new(HashMap::new()),
+            pending_prompt_sessions: Mutex::new(HashMap::new()),
             refresh_watchers: Mutex::new(HashMap::new()),
             running_grabbers: Mutex::new(HashMap::new()),
             running_syncs: Mutex::new(std::collections::HashSet::new()),
@@ -952,7 +984,11 @@ impl DownloadEngine {
     }
 
     /// Adds a new download and starts it immediately when `start_mode == Now`.
-    pub fn add_download(&self, params: AddDownloadParams) -> Result<DownloadSummary, CoreError> {
+    pub fn add_download(&self, mut params: AddDownloadParams) -> Result<DownloadSummary, CoreError> {
+        if let Some(ref sel) = params.media_selection {
+            crate::media::validate_clip_range(sel)?;
+        }
+        self.inner.apply_prompt_session_token(&mut params);
         let categories = self.inner.db.list_categories().unwrap_or_default();
         let start_mode = params.start_mode;
         let (rec, vault_entry, ephemeral) = self.inner.prepare_download_record(params, &categories);
@@ -1004,7 +1040,11 @@ impl DownloadEngine {
         let mut recs = Vec::with_capacity(items.len());
         let mut vault_entries = Vec::new();
 
-        for item in items {
+        for mut item in items {
+            if let Some(ref sel) = item.media_selection {
+                crate::media::validate_clip_range(sel)?;
+            }
+            self.inner.apply_prompt_session_token(&mut item);
             let start_mode = item.start_mode;
             let (rec, vault_entry, ephemeral) =
                 self.inner.prepare_download_record(item, &categories);
@@ -1071,7 +1111,11 @@ impl DownloadEngine {
         let mut recs = Vec::with_capacity(items.len());
         let mut vault_entries = Vec::new();
 
-        for item in items {
+        for mut item in items {
+            if let Some(ref sel) = item.media_selection {
+                crate::media::validate_clip_range(sel)?;
+            }
+            self.inner.apply_prompt_session_token(&mut item);
             let start_mode = item.start_mode;
             let (rec, vault_entry, ephemeral) =
                 self.inner.prepare_download_record(item, &categories);
@@ -2459,6 +2503,58 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// Opens Zing's "Download File Info" modal pre-filled from a browser extension action
+    /// (such as clicking "Trim / Clip" in the floating video pill), keeping captured headers and
+    /// cookies strictly in Rust RAM behind a short-lived `session_token`.
+    pub fn open_add_dialog_prompt(
+        &self,
+        params: zing_ipc::ExtOpenAddDialogParams,
+    ) -> Result<(), CoreError> {
+        let trimmed = params.url.trim();
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|e| CoreError::InvalidUrl(format!("invalid URL '{trimmed}': {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidUrl(format!(
+                "only http/https URLs are supported for add-download prompt, got '{}'",
+                parsed.scheme()
+            )));
+        }
+
+        let safe_url = redact_url_userinfo(parsed.as_str());
+        let safe_source_page_url = if params.ephemeral_session {
+            None
+        } else {
+            params.source_page_url.as_deref().map(redact_url_userinfo)
+        };
+        let session_token = self.inner.store_prompt_session(
+            params.headers,
+            params.cookies,
+            params.ephemeral_session,
+        );
+
+        let _ = self
+            .inner
+            .events_tx
+            .send(ServerEvent::AddDownloadPromptRequested {
+                url: safe_url,
+                source_page_url: safe_source_page_url,
+                manifest: params.manifest,
+                focus_trim: params.focus_trim,
+                ephemeral_session: params.ephemeral_session,
+                session_token,
+            });
+        Ok(())
+    }
+
+    /// Peeks at a short-lived browser prompt session (`headers`, `cookies`, `ephemeral_session`)
+    /// for in-process UI re-probing without exposing raw cookies to JavaScript.
+    pub fn peek_prompt_session(
+        &self,
+        token: &str,
+    ) -> Option<(HashMap<String, String>, Vec<CookieSpec>, bool)> {
+        self.inner.peek_prompt_session(token)
+    }
+
     /// Broadcasts forwarded `.torrent` / `magnet:` inputs from a secondary desktop launch
     /// and focuses the main UI window.
     pub fn open_torrent_inputs(
@@ -3617,10 +3713,88 @@ impl EngineInner {
         }
     }
 
+    fn store_prompt_session(
+        &self,
+        headers: HashMap<String, String>,
+        cookies: Vec<CookieSpec>,
+        ephemeral_session: bool,
+    ) -> Option<String> {
+        if headers.is_empty() && cookies.is_empty() && !ephemeral_session {
+            return None;
+        }
+        let Ok(mut guard) = self.pending_prompt_sessions.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        guard.retain(|_, s| now.duration_since(s.created_at) < PROMPT_SESSION_TTL);
+        while guard.len() >= MAX_PENDING_PROMPT_SESSIONS {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        let token = Uuid::now_v7().to_string();
+        guard.insert(
+            token.clone(),
+            PendingPromptSession {
+                headers,
+                cookies,
+                ephemeral_session,
+                created_at: now,
+            },
+        );
+        Some(token)
+    }
+
+    fn peek_prompt_session(
+        &self,
+        token: &str,
+    ) -> Option<(HashMap<String, String>, Vec<CookieSpec>, bool)> {
+        let mut guard = self.pending_prompt_sessions.lock().ok()?;
+        let now = Instant::now();
+        guard.retain(|_, s| now.duration_since(s.created_at) < PROMPT_SESSION_TTL);
+        let s = guard.get(token)?;
+        Some((s.headers.clone(), s.cookies.clone(), s.ephemeral_session))
+    }
+
+    fn apply_prompt_session_token(&self, params: &mut AddDownloadParams) {
+        let Some(token) = params.session_token.take() else {
+            return;
+        };
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.pending_prompt_sessions.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.retain(|_, s| now.duration_since(s.created_at) < PROMPT_SESSION_TTL);
+        if let Some(session) = guard.remove(trimmed) {
+            if params.headers.is_empty() {
+                params.headers = session.headers.clone();
+            }
+            if params.cookies.is_empty() {
+                params.cookies = session.cookies.clone();
+            }
+            if session.ephemeral_session {
+                params.ephemeral_session = true;
+            }
+        }
+    }
+
     async fn add_download_async(
         self: &Arc<Self>,
-        params: AddDownloadParams,
+        mut params: AddDownloadParams,
     ) -> Result<DownloadSummary, CoreError> {
+        if let Some(ref sel) = params.media_selection {
+            crate::media::validate_clip_range(sel)?;
+        }
+        self.apply_prompt_session_token(&mut params);
         let categories = self.db.list_categories_async().await.unwrap_or_default();
         let start_mode = params.start_mode;
         let (rec, vault_entry, ephemeral) = self.prepare_download_record(params, &categories);

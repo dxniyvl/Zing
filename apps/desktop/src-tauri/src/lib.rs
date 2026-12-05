@@ -1,4 +1,5 @@
 pub mod associations;
+pub mod autostart;
 pub mod clipboard;
 pub mod commands;
 pub mod dwm;
@@ -30,6 +31,23 @@ use zing_ipc::{
 
 const MAX_PENDING_MAIN_EVENTS: usize = 64;
 
+/// Payload delivered to the `main` WebView to open the Download File Info modal pre-filled from
+/// the browser extension (e.g., clicking "Trim / Clip" in the floating video pill).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AddDownloadPromptPayload {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<zing_ipc::MediaManifestSummary>,
+    #[serde(default)]
+    pub focus_trim: bool,
+    #[serde(default)]
+    pub ephemeral_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+}
+
 /// Queued `main`-targeted UI events buffered while the `main` WebView2 is destroyed in tray or
 /// still booting after reopen so zero clipboard/Drop-Basket/deep-link actions are ever dropped.
 #[derive(Debug, Clone)]
@@ -38,6 +56,7 @@ pub enum PendingMainEvent {
     ClipboardUrls(Vec<String>),
     OpenTorrentInputs(Vec<String>),
     OpenTorrentFiles(Vec<commands::PickedTorrentFile>),
+    OpenAddDownloadPrompt(AddDownloadPromptPayload),
     UiAction(String),
 }
 
@@ -143,6 +162,9 @@ fn emit_pending_event_now(app: &tauri::AppHandle, ev: PendingMainEvent) {
         }
         PendingMainEvent::OpenTorrentFiles(files) => {
             let _ = app.emit_to("main", "zing://open-torrent-files", &files);
+        }
+        PendingMainEvent::OpenAddDownloadPrompt(prompt) => {
+            let _ = app.emit_to("main", "zing://open-add-download-prompt", &prompt);
         }
         PendingMainEvent::UiAction(act) => {
             let _ = app.emit_to("main", "zing://ui-action", act);
@@ -1076,6 +1098,10 @@ pub fn run() {
             let initial_settings = tauri::async_runtime::block_on(engine.get_settings_async())
                 .unwrap_or_default();
 
+            // Self-heal HKCU\...\Run\Zing on boot so reinstalling/moving Zing or legacy unquoted
+            // registry values never leave `launch_on_startup: true` silently broken.
+            autostart::reconcile_on_boot(initial_settings.launch_on_startup);
+
             let clipboard_enabled = Arc::new(AtomicBool::new(initial_settings.clipboard_watcher));
             let clipboard_wake = Arc::new(Notify::new());
             let clipboard_self_copied: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1108,7 +1134,9 @@ pub fn run() {
                 update_installing: Arc::new(AtomicBool::new(false)),
             });
 
-            updater::cleanup_stale_installers(&app_state.data_dir);
+            if !shell::is_msix_packaged() {
+                updater::cleanup_stale_installers(&app_state.data_dir);
+            }
 
             app.manage(app_state.clone());
 
@@ -1178,6 +1206,32 @@ pub fn run() {
                                         if let Some(st) = handle.try_state::<Arc<AppState>>() {
                                             enqueue_torrent_inputs_for_ui(&handle, &st, vec![input])
                                                 .await;
+                                        }
+                                        tray::restore_main_window(&handle);
+                                    }
+                                    Ok(ServerEvent::AddDownloadPromptRequested {
+                                        url,
+                                        source_page_url,
+                                        manifest,
+                                        focus_trim,
+                                        ephemeral_session,
+                                        session_token,
+                                    }) => {
+                                        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                                            emit_or_queue_main_event(
+                                                &handle,
+                                                &st,
+                                                PendingMainEvent::OpenAddDownloadPrompt(
+                                                    AddDownloadPromptPayload {
+                                                        url,
+                                                        source_page_url,
+                                                        manifest,
+                                                        focus_trim,
+                                                        ephemeral_session,
+                                                        session_token,
+                                                    },
+                                                ),
+                                            );
                                         }
                                         tray::restore_main_window(&handle);
                                     }
@@ -1296,6 +1350,8 @@ pub fn run() {
             commands::get_torrent_association_status,
             commands::register_torrent_associations,
             commands::unregister_torrent_associations,
+            commands::get_autostart_status,
+            commands::set_autostart_enabled,
             commands::get_browser_integration_status,
             commands::install_browser_integration,
             commands::uninstall_browser_integration,

@@ -12,6 +12,7 @@ export interface LiveItemMetrics {
   displayEtaS: number | null;
   conn: number;
   stagePct: number | null;
+  totalEstimated?: boolean;
   ratio: number;
   upBps?: number;
   uploadedBytes?: number;
@@ -404,7 +405,9 @@ class TelemetryStore {
       etaEst = new EtaEstimator();
       this.itemEtaEst.set(d.id, etaEst);
     }
-    const displayEtaS = etaEst.sample(d.dl_bytes, d.total_bytes, d.bps, tickMs);
+    const byteEtaS = etaEst.sample(d.dl_bytes, d.total_bytes, d.bps, tickMs);
+    const displayEtaS =
+      d.stage_pct != null && d.eta_s != null ? d.eta_s : (byteEtaS ?? d.eta_s);
 
     const metrics: LiveItemMetrics = {
       dlBytes: d.dl_bytes,
@@ -415,6 +418,7 @@ class TelemetryStore {
       displayEtaS,
       conn: d.conn,
       stagePct: d.stage_pct,
+      totalEstimated: d.total_estimated,
       ratio,
       upBps: d.up_bps,
       uploadedBytes: d.uploaded_bytes,

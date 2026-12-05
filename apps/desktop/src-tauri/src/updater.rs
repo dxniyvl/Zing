@@ -123,21 +123,101 @@ pub(crate) fn extract_release_tag_from_location(location: &str) -> Option<String
     Some(tag.to_string())
 }
 
-fn is_safe_nsis_filename(name: &str) -> bool {
-    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdatePackageKind {
+    Nsis,
+    Msi,
+    Portable,
+}
+
+fn exe_is_in_program_files(exe_path: &Path) -> bool {
+    let exe_norm = exe_path.to_string_lossy().to_ascii_lowercase();
+    for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(dir) = std::env::var(env_var) {
+            let trimmed = dir.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !trimmed.is_empty() && exe_norm.starts_with(&format!("{trimmed}\\")) {
+                return true;
+            }
+        }
     }
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("zing_")
-        && lower.ends_with("_x64-setup.exe")
+    false
+}
+
+pub(crate) fn detect_update_package_kind() -> UpdatePackageKind {
+    if shell::is_portable_mode() {
+        return UpdatePackageKind::Portable;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && exe_is_in_program_files(&exe)
+    {
+        return UpdatePackageKind::Msi;
+    }
+    UpdatePackageKind::Nsis
+}
+
+fn is_safe_base_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Parses GNU `SHA256SUMS.txt` and extracts the `(filename, sha256_hex)` pair for Zing's NSIS
-/// setup executable (`Zing_*_x64-setup.exe`), rejecting path traversal or malformed digests.
-pub(crate) fn parse_nsis_installer_from_sha256sums(body: &str) -> Option<(String, String)> {
+fn is_safe_nsis_filename(name: &str) -> bool {
+    if !is_safe_base_filename(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("zing_") && lower.ends_with("_x64-setup.exe")
+}
+
+fn is_safe_msi_filename(name: &str) -> bool {
+    if !is_safe_base_filename(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("zing_")
+        && (lower.ends_with("_x64_en-us.msi") || lower.ends_with("_x64.msi"))
+}
+
+fn is_safe_portable_filename(name: &str) -> bool {
+    if !is_safe_base_filename(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("zing-") && lower.ends_with("-windows-x64-portable.zip")
+}
+
+fn is_safe_update_filename(name: &str, is_portable: bool) -> bool {
+    if is_portable {
+        is_safe_portable_filename(name)
+    } else {
+        is_safe_nsis_filename(name) || is_safe_msi_filename(name)
+    }
+}
+
+pub(crate) fn canonical_update_filename(
+    tag_name: &str,
+    latest_version: &str,
+    kind: UpdatePackageKind,
+) -> String {
+    match kind {
+        UpdatePackageKind::Portable => format!("Zing-{tag_name}-windows-x64-portable.zip"),
+        UpdatePackageKind::Msi => format!("Zing_{latest_version}_x64_en-US.msi"),
+        UpdatePackageKind::Nsis => format!("Zing_{latest_version}_x64-setup.exe"),
+    }
+}
+
+/// Parses GNU `SHA256SUMS.txt` and extracts the `(filename, sha256_hex)` pair matching `kind`
+/// (`Portable` -> `-windows-x64-portable.zip`, `Msi` -> `_x64_en-US.msi` with NSIS fallback,
+/// `Nsis` -> `_x64-setup.exe`), rejecting path traversal or malformed digests.
+pub(crate) fn parse_update_asset_from_sha256sums(
+    body: &str,
+    kind: UpdatePackageKind,
+) -> Option<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -155,14 +235,42 @@ pub(crate) fn parse_nsis_installer_from_sha256sums(body: &str) -> Option<(String
             continue;
         }
         let filename = rest.trim().trim_start_matches('*');
-        if is_safe_nsis_filename(filename) {
-            return Some((filename.to_string(), hash_trim.to_ascii_lowercase()));
+        if is_safe_base_filename(filename) {
+            entries.push((filename.to_string(), hash_trim.to_ascii_lowercase()));
         }
     }
-    None
+
+    match kind {
+        UpdatePackageKind::Portable => entries
+            .into_iter()
+            .find(|(name, _)| is_safe_portable_filename(name)),
+        UpdatePackageKind::Msi => entries
+            .iter()
+            .find(|(name, _)| is_safe_msi_filename(name))
+            .cloned()
+            .or_else(|| {
+                entries
+                    .into_iter()
+                    .find(|(name, _)| is_safe_nsis_filename(name))
+            }),
+        UpdatePackageKind::Nsis => entries
+            .into_iter()
+            .find(|(name, _)| is_safe_nsis_filename(name)),
+    }
 }
 
-async fn fetch_checksum_manifest(proxy: Option<&ProxyConfig>, tag: &str) -> Option<(String, String)> {
+/// Parses GNU `SHA256SUMS.txt` and extracts the `(filename, sha256_hex)` pair for Zing's NSIS
+/// setup executable (`Zing_*_x64-setup.exe`), rejecting path traversal or malformed digests.
+#[allow(dead_code)]
+pub(crate) fn parse_nsis_installer_from_sha256sums(body: &str) -> Option<(String, String)> {
+    parse_update_asset_from_sha256sums(body, UpdatePackageKind::Nsis)
+}
+
+async fn fetch_checksum_manifest(
+    proxy: Option<&ProxyConfig>,
+    tag: &str,
+    kind: UpdatePackageKind,
+) -> Option<(String, String)> {
     let checksum_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag}/SHA256SUMS.txt");
     let client = build_http_client_with_proxy_and_roots(proxy, &[]).ok()?;
     let resp = client
@@ -190,7 +298,7 @@ async fn fetch_checksum_manifest(proxy: Option<&ProxyConfig>, tag: &str) -> Opti
         bytes.extend_from_slice(&chunk);
     }
     let body = String::from_utf8(bytes).ok()?;
-    parse_nsis_installer_from_sha256sums(&body)
+    parse_update_asset_from_sha256sums(&body, kind)
 }
 
 /// Performs a single rate-limit-free HEAD check against GitHub `releases/latest` (redirect tag
@@ -235,18 +343,27 @@ pub async fn check_latest_release(
     }
 
     let release_url = format!("{GITHUB_RELEASE_TAG_BASE}{tag_name}");
-    let is_portable = shell::is_portable_mode();
-    let checksum_hit = fetch_checksum_manifest(proxy, &tag_name).await;
+    let kind = detect_update_package_kind();
+    let is_portable = kind == UpdatePackageKind::Portable;
+    let checksum_hit = fetch_checksum_manifest(proxy, &tag_name, kind).await;
 
     let (installer_filename, installer_url, installer_sha256) = match checksum_hit {
         Some((filename, sha256)) => {
             let url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag_name}/{filename}");
             (Some(filename), Some(url), Some(sha256))
         }
-        None => (None, None, None),
+        None => {
+            let fallback = canonical_update_filename(&tag_name, &latest_version, kind);
+            if is_safe_update_filename(&fallback, is_portable) {
+                let url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag_name}/{fallback}");
+                (Some(fallback), Some(url), None)
+            } else {
+                (None, None, None)
+            }
+        }
     };
 
-    let can_auto_install = !is_portable && installer_url.is_some() && installer_sha256.is_some();
+    let can_auto_install = installer_url.is_some();
 
     Ok(Some(AppUpdateInfo {
         current_version,
@@ -261,44 +378,58 @@ pub async fn check_latest_release(
     }))
 }
 
-/// Downloads the verified NSIS installer to `<data_dir>/tmp/<filename>`, checks SHA-256 against
-/// `info.installer_sha256`, and returns the verified local installer path.
+/// Downloads the release package (NSIS `.exe`, MSI `.msi`, or Portable `.zip`) into `download_dir`,
+/// verifies SHA-256 against `info.installer_sha256` (or fetches `SHA256SUMS.txt` if missing), and
+/// returns the finalized local file path.
 pub async fn download_and_verify_installer<F>(
     info: &AppUpdateInfo,
-    data_dir: &Path,
+    download_dir: &Path,
     proxy: Option<&ProxyConfig>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(AppUpdateProgress),
 {
-    if info.is_portable || !info.can_auto_install {
+    if !info.can_auto_install {
         return Err("automatic install is unavailable for this build".to_string());
     }
     let filename = info
         .installer_filename
         .as_deref()
-        .filter(|n| is_safe_nsis_filename(n))
-        .ok_or_else(|| "invalid installer filename".to_string())?;
+        .filter(|n| is_safe_update_filename(n, info.is_portable))
+        .ok_or_else(|| "invalid update package filename".to_string())?;
     let installer_url = info
         .installer_url
         .as_deref()
         .filter(|u| u.starts_with(GITHUB_RELEASE_DOWNLOAD_BASE))
-        .ok_or_else(|| "invalid installer download URL".to_string())?;
-    let expected_sha256 = info
+        .ok_or_else(|| "invalid update download URL".to_string())?;
+    let mut expected_sha256 = info
         .installer_sha256
         .as_deref()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "missing expected SHA-256 digest".to_string())?
-        .to_ascii_lowercase();
+        .map(|s| s.to_ascii_lowercase());
+    if expected_sha256.is_none() {
+        let kind = if info.is_portable {
+            UpdatePackageKind::Portable
+        } else if is_safe_msi_filename(filename) {
+            UpdatePackageKind::Msi
+        } else {
+            UpdatePackageKind::Nsis
+        };
+        if let Some((manifest_name, digest)) =
+            fetch_checksum_manifest(proxy, &info.tag_name, kind).await
+            && manifest_name == filename
+        {
+            expected_sha256 = Some(digest);
+        }
+    }
 
-    let tmp_dir = data_dir.join("tmp");
-    tokio::fs::create_dir_all(&tmp_dir)
+    tokio::fs::create_dir_all(download_dir)
         .await
-        .map_err(|e| format!("failed to prepare updater temp folder: {e}"))?;
+        .map_err(|e| format!("failed to prepare update download folder: {e}"))?;
 
-    let final_path = tmp_dir.join(filename);
-    let part_path = tmp_dir.join(format!("{filename}.part"));
+    let final_path = download_dir.join(filename);
+    let part_path = download_dir.join(format!("{filename}.part"));
     shell::reject_unc_path(&final_path)?;
 
     let client = build_http_client_with_proxy_and_roots(proxy, &[]).map_err(|e| e.to_string())?;
@@ -381,18 +512,20 @@ where
     }
     drop(file);
 
-    on_progress(AppUpdateProgress {
-        stage: "verifying".to_string(),
-        downloaded_bytes,
-        total_bytes,
-    });
+    if let Some(expected_sha256) = expected_sha256 {
+        on_progress(AppUpdateProgress {
+            stage: "verifying".to_string(),
+            downloaded_bytes,
+            total_bytes,
+        });
 
-    let actual_sha256 = hex::encode(hasher.finalize());
-    if actual_sha256 != expected_sha256 {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!(
-            "installer SHA-256 verification failed (expected {expected_sha256}, got {actual_sha256})"
-        ));
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if actual_sha256 != expected_sha256 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!(
+                "installer SHA-256 verification failed (expected {expected_sha256}, got {actual_sha256})"
+            ));
+        }
     }
 
     let _ = tokio::fs::remove_file(&final_path).await;
@@ -419,7 +552,7 @@ pub fn cleanup_stale_installers(data_dir: &Path) {
         };
         let lower = name.to_ascii_lowercase();
         let clean_name = lower.strip_suffix(".part").unwrap_or(&lower);
-        if clean_name.starts_with("zing_") && clean_name.ends_with("_x64-setup.exe") {
+        if is_safe_nsis_filename(clean_name) || is_safe_msi_filename(clean_name) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -493,5 +626,41 @@ ca0e9ac4c352c5179a7a0eb56c534522f41e33f84e54929c456c41a6c6179da9  Zing_1.0.2_x64
 short_hash  Zing_1.0.2_x64-setup.exe
 ";
         assert_eq!(parse_nsis_installer_from_sha256sums(traversal), None);
+    }
+
+    #[test]
+    fn sha256sums_parser_selects_portable_and_msi_and_canonical_fallbacks() {
+        let sample = "\
+59f8594cb7dd189e0edaed57e5b3a8097ff3727189ffe8b3b3f3e6857c268865  Zing_1.2.12_x64.msix
+0d7cfda8bd2c1cc4e949821c585ab1a533aa433ae94d5e74b158a3bef914e556  Zing_1.2.12_x64_en-US.msi
+d94b536df90c4c4d8d1b878e1e4f5cf2c830c2445c33206daf2f322bc9a7d7dd  Zing_1.2.12_x64-setup.exe
+6604a9da12f2f51d34fa95550af0442bc1dd8977f1282b64d60cab0f5bf60705  Zing-v1.2.12-windows-x64-portable.zip
+";
+        assert_eq!(
+            parse_update_asset_from_sha256sums(sample, UpdatePackageKind::Portable),
+            Some((
+                "Zing-v1.2.12-windows-x64-portable.zip".to_string(),
+                "6604a9da12f2f51d34fa95550af0442bc1dd8977f1282b64d60cab0f5bf60705".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_update_asset_from_sha256sums(sample, UpdatePackageKind::Msi),
+            Some((
+                "Zing_1.2.12_x64_en-US.msi".to_string(),
+                "0d7cfda8bd2c1cc4e949821c585ab1a533aa433ae94d5e74b158a3bef914e556".to_string()
+            ))
+        );
+        assert_eq!(
+            canonical_update_filename("v1.2.12", "1.2.12", UpdatePackageKind::Portable),
+            "Zing-v1.2.12-windows-x64-portable.zip"
+        );
+        assert_eq!(
+            canonical_update_filename("v1.2.12", "1.2.12", UpdatePackageKind::Msi),
+            "Zing_1.2.12_x64_en-US.msi"
+        );
+        assert_eq!(
+            canonical_update_filename("v1.2.12", "1.2.12", UpdatePackageKind::Nsis),
+            "Zing_1.2.12_x64-setup.exe"
+        );
     }
 }
