@@ -141,9 +141,8 @@ impl CoreError {
             Self::Network(_) | Self::Ftp(_) | Self::Proxy(_) | Self::ZipPreview(_) => {
                 (ErrorCode::ProbeFailed, None)
             }
-            Self::RemoteFileChanged { .. } | Self::ChecksumMismatch { .. } => {
-                (ErrorCode::ChecksumMismatch, None)
-            }
+            Self::RemoteFileChanged { .. } => (ErrorCode::RemoteFileChanged, None),
+            Self::ChecksumMismatch { .. } => (ErrorCode::ChecksumMismatch, None),
             Self::FileConflict { .. } => (ErrorCode::FileConflict, None),
             Self::AntivirusThreat { .. } => (ErrorCode::AntivirusDetected, None),
             Self::AntivirusScanError { .. } => (ErrorCode::InternalError, None),
@@ -195,5 +194,20 @@ mod tests {
 
         let other = CoreError::Io(std::io::Error::new(ErrorKind::BrokenPipe, "pipe broken"));
         assert_eq!(other.to_error_info(0).code, ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn maps_remote_file_changed_and_checksum_mismatch_distinctly() {
+        let changed = CoreError::RemoteFileChanged {
+            expected: "ETag=\"a\"".to_string(),
+            actual: "ETag=\"b\"".to_string(),
+        };
+        assert_eq!(changed.to_error_info(1).code, ErrorCode::RemoteFileChanged);
+
+        let checksum = CoreError::ChecksumMismatch {
+            expected: "deadbeef".to_string(),
+            actual: "cafebabe".to_string(),
+        };
+        assert_eq!(checksum.to_error_info(1).code, ErrorCode::ChecksumMismatch);
     }
 }

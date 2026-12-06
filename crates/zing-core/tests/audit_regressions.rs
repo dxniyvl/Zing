@@ -500,7 +500,7 @@ async fn mismatched_206_content_range_errors_instead_of_corrupting() {
 
     assert_eq!(failed.state, DownloadState::Error);
     let err = failed.error.expect("error info");
-    assert_eq!(err.code, ErrorCode::ChecksumMismatch);
+    assert_eq!(err.code, ErrorCode::RemoteFileChanged);
     assert!(
         !Path::new(&failed.save_dir).join(&failed.filename).exists(),
         "corrupted final file must never be exposed"
@@ -1109,5 +1109,258 @@ async fn p1_4_sql_filtered_download_list_and_like_escape_and_cursor_pagination()
     assert_eq!(page2.len(), 1);
     assert!(cur2.is_none());
 
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn sendgb_style_open_ended_206_segmented_and_resume_succeeds() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let size: u64 = 4 * 1024 * 1024;
+    let seed: u64 = 0x5EED_6B00_CAFE_BABE;
+    let expected_hash = expected_sha256(seed, size);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_start = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, _)) = spec.split_once('-')
+                        && let Ok(start) = s.trim().parse::<u64>()
+                    {
+                        range_start = Some(start.min(size.saturating_sub(1)));
+                    }
+                }
+
+                if method == "HEAD" {
+                    let hdr = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 19\r\nConnection: close\r\n\r\nMethod Not Allowed\n";
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+
+                if let Some(start) = range_start {
+                    let len = size - start;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{}/{size}\r\nConnection: close\r\n\r\n",
+                        size - 1
+                    );
+                    if w.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut pos = start;
+                    let mut buf = vec![0u8; 32 * 1024];
+                    while pos < size {
+                        let n = ((size - pos) as usize).min(buf.len());
+                        for (i, b) in buf[..n].iter_mut().enumerate() {
+                            let idx = pos + i as u64;
+                            *b = ((idx.wrapping_mul(31) ^ seed) & 0xFF) as u8;
+                        }
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        pos += n as u64;
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                    );
+                    if w.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut pos = 0u64;
+                    let mut buf = vec![0u8; 32 * 1024];
+                    while pos < size {
+                        let n = ((size - pos) as usize).min(buf.len());
+                        for (i, b) in buf[..n].iter_mut().enumerate() {
+                            let idx = pos + i as u64;
+                            *b = ((idx.wrapping_mul(31) ^ seed) & 0xFF) as u8;
+                        }
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        pos += n as u64;
+                    }
+                }
+            });
+        }
+    });
+
+    // Compute exact expected hash matching the deterministic byte generator above.
+    let expected_hash = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut pos = 0u64;
+        let mut buf = vec![0u8; 32 * 1024];
+        while pos < size {
+            let n = ((size - pos) as usize).min(buf.len());
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                let idx = pos + i as u64;
+                *b = ((idx.wrapping_mul(31) ^ seed) & 0xFF) as u8;
+            }
+            h.update(&buf[..n]);
+            pos += n as u64;
+        }
+        let _ = expected_hash;
+        hex::encode(h.finalize())
+    };
+
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    // 1. Fresh 8-connection segmented transfer against open-ended 206 server
+    let mut p1 = AddDownloadParams::new(format!("http://{addr}/stream-resumable"));
+    p1.filename_override = Some("sendgb_open_ended.zip".to_string());
+    p1.max_connections = Some(8);
+    let added1 = engine.add_download(p1).expect("add 1");
+    let done1 = engine
+        .wait_for_terminal(added1.id, Duration::from_secs(15))
+        .await
+        .expect("wait 1");
+    assert_eq!(done1.state, DownloadState::Completed);
+    assert!(done1.resumable);
+    assert_eq!(done1.downloaded_bytes, size);
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done1.save_dir).join(&done1.filename)).expect("sha 1"),
+        expected_hash
+    );
+
+    // 2. Pause + resume (with canary integrity check, no ETag/Last-Modified) on open-ended 206 server
+    let mut p2 = AddDownloadParams::new(format!("http://{addr}/stream-resumable"));
+    p2.filename_override = Some("sendgb_resume.zip".to_string());
+    p2.max_connections = Some(8);
+    let added2 = engine.add_download(p2).expect("add 2");
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let cur = engine.get_download(added2.id).expect("get 2");
+        if cur.downloaded_bytes >= 256 * 1024 || cur.state == DownloadState::Completed {
+            break;
+        }
+    }
+    let _ = engine.pause(added2.id).await;
+    if engine.get_download(added2.id).expect("state").state == DownloadState::Paused {
+        engine.resume(added2.id).expect("resume 2");
+    }
+    let done2 = engine
+        .wait_for_terminal(added2.id, Duration::from_secs(15))
+        .await
+        .expect("wait 2");
+    assert_eq!(done2.state, DownloadState::Completed);
+    assert_eq!(done2.downloaded_bytes, size);
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done2.save_dir).join(&done2.filename)).expect("sha 2"),
+        expected_hash
+    );
+
+    srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn head_accept_ranges_206_missing_content_range_falls_back_cleanly() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let size: u64 = 2_500_000;
+    let seed: u64 = 0xABCD_EF01_2345_6789;
+    let payload: Vec<u8> = (0..size)
+        .map(|i| ((i.wrapping_mul(17) ^ seed) & 0xFF) as u8)
+        .collect();
+    let expected_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&payload))
+    };
+    let payload_arc = std::sync::Arc::new(payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let body = payload_arc.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut has_range = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                } else if has_range {
+                    // Misbehaving server: returns 206 WITHOUT Content-Range header
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                    );
+                    if w.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ = w.write_all(&body).await;
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                    );
+                    if w.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ = w.write_all(&body).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+
+    let mut params = AddDownloadParams::new(format!("http://{addr}/missing-cr.bin"));
+    params.max_connections = Some(4);
+    let added = engine.add_download(params).expect("add");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait");
+
+    assert_eq!(done.state, DownloadState::Completed);
+    assert!(!done.resumable);
+    assert_eq!(done.downloaded_bytes, size);
+    assert_eq!(
+        compute_sha256_file(&Path::new(&done.save_dir).join(&done.filename)).expect("sha"),
+        expected_hash
+    );
+
+    srv.abort();
     engine.shutdown_graceful().await;
 }

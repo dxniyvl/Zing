@@ -1264,3 +1264,120 @@ async fn p0_4_torrent_rejects_non_socks5_proxy_instead_of_bypassing_direct() {
 
     engine.shutdown_graceful().await;
 }
+
+#[tokio::test]
+async fn zip_preview_and_extract_succeed_on_open_ended_206_server() {
+    let (zip_bytes, readme_plain, config_plain) = build_synthetic_zip(false);
+    let total = zip_bytes.len();
+    let payload_arc = Arc::new(zip_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let payload = payload_arc.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_start = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, _)) = spec.split_once('-')
+                        && let Ok(start) = s.trim().parse::<usize>()
+                    {
+                        range_start = Some(start.min(total - 1));
+                    }
+                }
+                if method == "HEAD" {
+                    let _ = w
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let start = range_start.unwrap_or(0);
+                let slice = &payload[start..];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{total}\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    total - 1
+                );
+                if w.write_all(hdr.as_bytes()).await.is_ok() {
+                    let _ = w.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/open_ended.zip");
+    let preview = zing_core::zip_preview::zip_preview(
+        &client,
+        &url,
+        &HashMap::new(),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("zip_preview on open-ended 206");
+
+    assert_eq!(preview.entries.len(), 3);
+
+    let tmp = TempDir::new().expect("tmp");
+    let readme_entry = preview
+        .entries
+        .iter()
+        .find(|e| e.name.ends_with("readme.txt"))
+        .expect("readme entry");
+    let config_entry = preview
+        .entries
+        .iter()
+        .find(|e| e.name.ends_with("app.json"))
+        .expect("config entry");
+
+    let dest_readme = tmp.path().join("readme.txt");
+    let dest_config = tmp.path().join("config.json");
+    zing_core::zip_preview::extract_zip_entry(
+        &client,
+        &url,
+        &HashMap::new(),
+        &[],
+        None,
+        None,
+        readme_entry,
+        &dest_readme,
+    )
+    .await
+    .expect("extract readme on open-ended 206");
+    zing_core::zip_preview::extract_zip_entry(
+        &client,
+        &url,
+        &HashMap::new(),
+        &[],
+        None,
+        None,
+        config_entry,
+        &dest_config,
+    )
+    .await
+    .expect("extract config on open-ended 206");
+
+    assert_eq!(std::fs::read(&dest_readme).unwrap(), readme_plain);
+    assert_eq!(std::fs::read(&dest_config).unwrap(), config_plain);
+
+    srv.abort();
+}

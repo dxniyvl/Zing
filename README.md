@@ -24,7 +24,7 @@
 
 ### Download
 
-<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.12_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.12_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing-v1.2.12-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
+<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.20_x64-setup.exe"><img src="https://img.shields.io/badge/Download_Installer-.exe-6366F1?style=for-the-badge&labelColor=18181B" alt="Download Zing Installer (.exe)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing_1.2.20_x64_en-US.msi"><img src="https://img.shields.io/badge/Download_MSI-.msi-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing MSI Installer (.msi)" height="38" /></a>&nbsp;&nbsp;<a href="https://github.com/dxniyvl/Zing/releases/latest/download/Zing-v1.2.20-windows-x64-portable.zip"><img src="https://img.shields.io/badge/Download_Portable-.zip-3F3F46?style=for-the-badge&labelColor=18181B" alt="Download Zing Portable (.zip)" height="38" /></a>
 
 <br />
 
@@ -181,15 +181,15 @@ Grab the latest build from the **[GitHub Releases page][release-url]**. Every de
 
 | Package | File | Best For | Notes |
 | :--- | :--- | :--- | :--- |
-| **NSIS Setup** *(Recommended)* | `Zing_1.2.12_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller, supports in-app auto-updates. |
-| **MSI Installer** | `Zing_1.2.12_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
-| **Portable ZIP** | `Zing-v1.2.12-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, torrents, and logs stay in `.\data\`. |
+| **NSIS Setup** *(Recommended)* | `Zing_1.2.20_x64-setup.exe` | Most users | Fast per-user install (no admin prompt), Start Menu shortcut, clean uninstaller, supports in-app auto-updates. |
+| **MSI Installer** | `Zing_1.2.20_x64_en-US.msi` | Enterprise / silent installs | Standard Windows Installer package with Add/Remove Programs support. |
+| **Portable ZIP** | `Zing-v1.2.20-windows-x64-portable.zip` | USB / zero-install use | Extract and run `zing-desktop.exe`. Ships with `portable.marker` so `state.db`, credentials, torrents, and logs stay in `.\data\`. |
 
 > [!NOTE]
 > **Windows SmartScreen & Checksum Verification**
 > Zing is an unsigned open-source indie release, so Windows SmartScreen may show a "Windows protected your PC" prompt on first launch. Verify your file against `SHA256SUMS.txt` from the release page in PowerShell:
 > ```powershell
-> Get-FileHash .\Zing_1.2.12_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Zing_1.2.20_x64-setup.exe -Algorithm SHA256
 > ```
 > After confirming the hash matches, click **More info** -> **Run anyway**.
 
@@ -213,26 +213,26 @@ Zing ships ready for HLS/DASH remuxing and YouTube JavaScript challenge solving 
 
 ## Browser Extension & Native Messaging
 
-Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.2.12-chrome.zip`, `Zing-Extension-v1.2.12-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
+Extension packages are included both on the [Releases page][release-url] (`Zing-Extension-v1.2.20-chrome.zip`, `Zing-Extension-v1.2.20-firefox.xpi`) and inside the `extension\` folder of your Zing install or portable directory.
 
 ### 1. Load the Extension
 
 - **Chrome / Edge / Brave (Manifest V3):**
-  1. Extract `Zing-Extension-v1.2.12-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
+  1. Extract `Zing-Extension-v1.2.20-chrome.zip` to a permanent folder (or use `extension\chrome` inside your Zing folder).
   2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
   3. Click **Load unpacked** and select the folder containing `manifest.json`.
   4. The manifest embeds a fixed public key, so Chromium browsers automatically assign the canonical ID `flenmfgcogbmkpkofogapodpcohdbjhf`.
 
 - **Firefox (140+):**
-  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.2.12-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
-  - **Unsigned testing (temporary):** Extract `Zing-Extension-v1.2.12-firefox.xpi` (or `extension\zing-extension-firefox.xpi`) to a temporary folder, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `manifest.json`.
+  - **Signed `.xpi` (permanent):** Open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select `Zing-Extension-v1.2.20-firefox.xpi` (or `extension\zing-extension-firefox.xpi`).
+  - **Unsigned testing (temporary):** Extract `Zing-Extension-v1.2.20-firefox.xpi` (or `extension\zing-extension-firefox.xpi`) to a temporary folder, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `manifest.json`.
 
 ### 2. Connect Native Messaging in Zing
 
 1. Open Zing and click **Settings** in the toolbar.
 2. Go to **General -> Browser Integration (Native Messaging)** and click **Install**.
 3. Zing writes the manifests and per-user `HKCU` registry entries (`com.zing.nmh`) for Chrome, Edge, Brave, and Firefox and shows green checkmarks for each browser.
-4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.2.12` (or `Connected · N active`), synced to your desktop theme and accent color.
+4. Click the Zing icon in your browser toolbar. The status dot turns **green** and shows `Connected · v1.2.20` (or `Connected · N active`), synced to your desktop theme and accent color.
 
 <details>
   <summary>Troubleshooting: Extension shows "Desktop offline (install host)"</summary>

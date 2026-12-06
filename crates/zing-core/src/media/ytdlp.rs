@@ -57,6 +57,22 @@ const YTDLP_INFO_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Fixed HTTP range chunk size passed to `yt-dlp` to bypass single-stream YouTube throttling.
 const YTDLP_HTTP_CHUNK_SIZE: &str = "10M";
 
+fn is_youtube_host_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "youtu.be"
+        || host == "www.youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct YtDlpInfoCacheKey {
     url: String,
@@ -2838,9 +2854,10 @@ pub async fn run_ytdlp_download(
                 "--continue",
                 "--concurrent-fragments",
                 &frag_conns.to_string(),
-                "--http-chunk-size",
-                YTDLP_HTTP_CHUNK_SIZE,
             ]);
+            if is_youtube_host_url(&summary.url) {
+                cmd.args(["--http-chunk-size", YTDLP_HTTP_CHUNK_SIZE]);
+            }
         } else {
             cmd.args(["--concurrent-fragments", &frag_conns.to_string()]);
         }
@@ -4114,5 +4131,18 @@ mod tests {
         )
         .expect("parse instagram shortcode fallback");
         assert_eq!(summary_shortcode.title, "alex - Cx9EmptyCap");
+    }
+
+    #[test]
+    fn scopes_http_chunk_size_strictly_to_youtube_hosts() {
+        assert!(is_youtube_host_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_youtube_host_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_youtube_host_url("https://music.youtube.com/watch?v=xyz"));
+        assert!(is_youtube_host_url("https://www.youtube-nocookie.com/embed/abc"));
+
+        assert!(!is_youtube_host_url("https://dl3.sendgb.com/stream-resumable?token=123"));
+        assert!(!is_youtube_host_url("https://vimeo.com/123456"));
+        assert!(!is_youtube_host_url("https://example.com/youtube.com/video.mp4"));
+        assert!(!is_youtube_host_url("not-a-url"));
     }
 }

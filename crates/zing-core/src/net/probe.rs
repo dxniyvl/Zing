@@ -482,12 +482,25 @@ pub async fn probe_url_with_context_and_stream(
     let mut meta = extract_probe_from_response(&get_resp, is_partial);
     // We explicitly sent `Range: bytes=0-0`; if the server returned 200 OK instead of 206,
     // it ignored Range requests even if it advertised `Accept-Ranges: bytes`.
-    meta.resumable = is_partial;
-    // Drain the 1-byte `206` probe body so hyper returns the warm keep-alive socket to the pool,
+    // Also require a valid `Content-Range` starting at 0 on `206` responses.
+    let parsed_cr = if is_partial {
+        get_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+    } else {
+        None
+    };
+    meta.resumable = is_partial && parsed_cr.is_some_and(|cr| cr.start == 0);
+    // Drain the 1-byte `206` probe body so hyper returns the warm keep-alive socket to the pool
+    // (only when the server honored `0-0` rather than streaming an open-ended body to EOF),
     // or retain the already-open `200 OK` body stream for single-stream downloads to avoid a
     // second GET + TLS roundtrip.
     let retained_stream = if is_partial {
-        if get_resp.content_length().is_some_and(|len| len <= 64) {
+        if parsed_cr.is_some_and(|cr| cr.start == 0 && cr.end_inclusive == 0)
+            && get_resp.content_length().is_some_and(|len| len <= 64)
+        {
             let _ = get_resp.bytes().await;
         } else {
             drop(get_resp);

@@ -2215,6 +2215,9 @@ async fn run_segment_worker(
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok());
+        if cr_raw.is_none() && allow_200_fallback && pool.total_downloaded_bytes() == 0 {
+            return Err(WorkerErr::FallbackSingleStream);
+        }
         let Some(cr) = cr_raw.and_then(parse_content_range) else {
             return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
                 expected: format!("valid Content-Range starting at {req_start}"),
@@ -2227,13 +2230,6 @@ async fn run_segment_worker(
                 actual: format!("Content-Range start={}", cr.start),
             }));
         }
-        let req_end_inclusive = req_end.saturating_sub(1);
-        if cr.end_inclusive > req_end_inclusive {
-            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
-                expected: format!("Content-Range end <= {req_end_inclusive}"),
-                actual: format!("Content-Range end={}", cr.end_inclusive),
-            }));
-        }
         if let (Some(exp_total), Some(act_total)) = (expected_total, cr.total)
             && exp_total != act_total
         {
@@ -2242,6 +2238,16 @@ async fn run_segment_worker(
                 actual: format!("Content-Range total={act_total}"),
             }));
         }
+        if let Some(exp_total) = expected_total
+            && cr.end_inclusive >= exp_total
+        {
+            return Err(WorkerErr::Core(CoreError::RemoteFileChanged {
+                expected: format!("Content-Range end < {exp_total}"),
+                actual: format!("Content-Range end={}", cr.end_inclusive),
+            }));
+        }
+        let req_end_inclusive = req_end.saturating_sub(1);
+        let server_overran_range = cr.end_inclusive > req_end_inclusive;
 
         // Stream chunks and double-buffer 256 KiB slabs so TCP reads overlap with previous disk write.
         let mut stream = resp.bytes_stream();
@@ -2283,20 +2289,6 @@ async fn run_segment_worker(
             match next_item {
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {
-                        attempt = 0; // Reset retry budget only after actual forward progress
-                        limiter
-                            .acquire(chunk.len(), cancel)
-                            .await
-                            .map_err(WorkerErr::Core)?;
-
-                        bytes_since_tick += chunk.len() as u64;
-                        let elapsed = last_speed_tick.elapsed().as_secs_f64();
-                        if elapsed >= 0.05 {
-                            seg.update_speed_sample((bytes_since_tick as f64 / elapsed) as u64);
-                            bytes_since_tick = 0;
-                            last_speed_tick = Instant::now();
-                        }
-
                         // Stop immediately if our segment has no remaining budget (whether stolen
                         // by work-stealing or because a server ignored the Range end and streamed
                         // past `req_end`). Compliant servers yield `None` EOF right after the final
@@ -2308,6 +2300,20 @@ async fn run_segment_worker(
                             break;
                         }
                         let take = (chunk.len() as u64).min(remaining_allowed) as usize;
+                        attempt = 0; // Reset retry budget only after actual forward progress
+                        limiter
+                            .acquire(take, cancel)
+                            .await
+                            .map_err(WorkerErr::Core)?;
+
+                        bytes_since_tick += take as u64;
+                        let elapsed = last_speed_tick.elapsed().as_secs_f64();
+                        if elapsed >= 0.05 {
+                            seg.update_speed_sample((bytes_since_tick as f64 / elapsed) as u64);
+                            bytes_since_tick = 0;
+                            last_speed_tick = Instant::now();
+                        }
+
                         // Fill slab strictly up to `WRITE_SLAB_BYTES` so Vec capacity never doubles to 512 KiB.
                         let mut src = &chunk[..take];
                         let mut stolen_done = false;
@@ -2340,7 +2346,10 @@ async fn run_segment_worker(
                             }
                         }
 
-                        if stolen_done || (seg.current_end() < req_end && (take as u64) >= remaining_allowed) {
+                        if stolen_done
+                            || ((seg.current_end() < req_end || server_overran_range)
+                                && (take as u64) >= remaining_allowed)
+                        {
                             break;
                         }
                     }

@@ -17,6 +17,7 @@ pub enum ErrorCode {
     LinkExpired,
     FfmpegMissing,
     ChecksumMismatch,
+    RemoteFileChanged,
     AntivirusDetected,
     FileConflict,
     TorrentMetadataFailed,

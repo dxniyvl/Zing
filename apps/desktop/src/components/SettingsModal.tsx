@@ -1720,7 +1720,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.2.12"}
+                        v{systemPing?.version ?? "1.2.20"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1733,7 +1733,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.2.12"}
+                      v{systemPing?.version ?? "1.2.20"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">

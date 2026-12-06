@@ -2465,7 +2465,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "idmctl"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "windows-sys 0.59.0",
 ]
@@ -7510,7 +7510,7 @@ dependencies = [
 
 [[package]]
 name = "zing-cli"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7532,7 +7532,7 @@ dependencies = [
 
 [[package]]
 name = "zing-core"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7570,7 +7570,7 @@ dependencies = [
 
 [[package]]
 name = "zing-desktop"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7606,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "zing-ipc"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -7620,7 +7620,7 @@ dependencies = [
 
 [[package]]
 name = "zing-nmh"
-version = "1.2.12"
+version = "1.2.20"
 dependencies = [
  "anyhow",
  "hex",

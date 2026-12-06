@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::Client;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -30,7 +30,7 @@ use crate::media::hls::{
     HlsKeyInfo, HlsSegment, effective_segment_iv, is_master_playlist, parse_master_playlist,
     parse_media_playlist,
 };
-use crate::net::probe::{apply_request_headers, send_http_with_auth};
+use crate::net::probe::{apply_request_headers, parse_content_range, send_http_with_auth};
 use crate::storage::db::StateDb;
 use crate::storage::file::{to_windows_extended_path, write_bytes_to_path};
 use crate::storage::vault::CredentialVault;
@@ -340,6 +340,51 @@ fn jittered_retry_delay_ms(retry_base_ms: u64, attempt: u32) -> u64 {
     (base.saturating_mul(factor) / 1000).max(1)
 }
 
+/// Validates a `206 Partial Content` response for an HLS BYTERANGE request.
+/// Returns `Ok(true)` when the server ignored the requested range end (open-ended 206)
+/// and the caller should clamp reads to `expected_len` bytes before closing the stream.
+fn validate_byterange_206(
+    resp: &reqwest::Response,
+    offset: u64,
+    expected_len: u64,
+) -> Result<bool, CoreError> {
+    let status = resp.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(CoreError::Media(format!(
+            "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+        )));
+    }
+    let cr_raw = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            CoreError::Media(
+                "206 Partial Content response missing Content-Range for HLS BYTERANGE segment"
+                    .to_string(),
+            )
+        })?;
+    let cr = parse_content_range(cr_raw).ok_or_else(|| {
+        CoreError::Media(format!(
+            "malformed Content-Range header '{cr_raw}' for HLS BYTERANGE segment"
+        ))
+    })?;
+    if cr.start != offset {
+        return Err(CoreError::Media(format!(
+            "unexpected Content-Range start {} (expected {offset}) for HLS BYTERANGE segment",
+            cr.start
+        )));
+    }
+    let req_end_incl = offset.saturating_add(expected_len - 1);
+    if cr.end_inclusive < req_end_incl {
+        return Err(CoreError::Media(format!(
+            "truncated Content-Range end {} (expected >= {req_end_incl}) for HLS BYTERANGE segment",
+            cr.end_inclusive
+        )));
+    }
+    Ok(cr.end_inclusive > req_end_incl)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_bytes_with_retry(
     client: &Client,
@@ -401,22 +446,27 @@ async fn fetch_bytes_with_retry(
             )
             .await?;
             let status = resp.status();
-            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
-                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let mut allow_overrun = false;
+            let mut expected_range_len: Option<u64> = None;
+            if let Some((offset, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if expected_len > max_bytes as u64 {
                     return Err(CoreError::Media(format!(
-                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                        "segment size {expected_len} bytes exceeds maximum allowed {max_bytes} bytes"
                     )));
                 }
+                allow_overrun = validate_byterange_206(&resp, offset, expected_len)?;
+                expected_range_len = Some(expected_len);
             } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(CoreError::HttpStatus {
                     status: status.as_u16(),
                     message: format!("segment HTTP {status}"),
                 });
             }
-            let effective_cap = byte_range
-                .map(|(_, l)| (l as usize).min(max_bytes))
+            let effective_cap = expected_range_len
+                .map(|l| (l as usize).min(max_bytes))
                 .unwrap_or(max_bytes);
-            if let Some(cl) = resp.content_length()
+            if !allow_overrun
+                && let Some(cl) = resp.content_length()
                 && cl > effective_cap as u64
             {
                 return Err(CoreError::Media(format!(
@@ -432,14 +482,35 @@ async fn fetch_bytes_with_retry(
             } {
                 let chunk = chunk_res
                     .map_err(|e| CoreError::Network(format!("segment stream error: {e}")))?;
-                if buf.len().saturating_add(chunk.len()) > effective_cap {
-                    return Err(CoreError::Media(format!(
-                        "segment body exceeded maximum allowed {effective_cap} bytes"
-                    )));
+                if allow_overrun {
+                    let remaining = effective_cap.saturating_sub(buf.len());
+                    let take = chunk.len().min(remaining);
+                    if take > 0 {
+                        limiter.acquire(take, cancel).await?;
+                        on_bytes(take as u64);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    if buf.len() >= effective_cap {
+                        break;
+                    }
+                } else {
+                    if buf.len().saturating_add(chunk.len()) > effective_cap {
+                        return Err(CoreError::Media(format!(
+                            "segment body exceeded maximum allowed {effective_cap} bytes"
+                        )));
+                    }
+                    limiter.acquire(chunk.len(), cancel).await?;
+                    on_bytes(chunk.len() as u64);
+                    buf.extend_from_slice(&chunk);
                 }
-                limiter.acquire(chunk.len(), cancel).await?;
-                on_bytes(chunk.len() as u64);
-                buf.extend_from_slice(&chunk);
+            }
+            if let Some(expected_len) = expected_range_len
+                && (buf.len() as u64) < expected_len
+            {
+                return Err(CoreError::Network(format!(
+                    "truncated HLS BYTERANGE segment: expected {expected_len} bytes, got {}",
+                    buf.len()
+                )));
             }
             Ok(buf)
         }
@@ -524,22 +595,27 @@ async fn fetch_to_file_with_retry(
             )
             .await?;
             let status = resp.status();
-            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
-                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let mut allow_overrun = false;
+            let mut expected_range_len: Option<u64> = None;
+            if let Some((offset, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if expected_len > max_bytes {
                     return Err(CoreError::Media(format!(
-                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                        "segment size {expected_len} bytes exceeds maximum allowed {max_bytes} bytes"
                     )));
                 }
+                allow_overrun = validate_byterange_206(&resp, offset, expected_len)?;
+                expected_range_len = Some(expected_len);
             } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(CoreError::HttpStatus {
                     status: status.as_u16(),
                     message: format!("segment HTTP {status}"),
                 });
             }
-            let effective_cap = byte_range
-                .map(|(_, l)| l.min(max_bytes))
+            let effective_cap = expected_range_len
+                .map(|l| l.min(max_bytes))
                 .unwrap_or(max_bytes);
-            if let Some(cl) = resp.content_length()
+            if !allow_overrun
+                && let Some(cl) = resp.content_length()
                 && cl > effective_cap
             {
                 return Err(CoreError::Media(format!(
@@ -558,24 +634,49 @@ async fn fetch_to_file_with_retry(
             } {
                 let chunk = chunk_res
                     .map_err(|e| CoreError::Network(format!("segment stream error: {e}")))?;
-                written = written.saturating_add(chunk.len() as u64);
-                if written > effective_cap {
-                    return Err(CoreError::Media(format!(
-                        "segment body exceeded maximum allowed {effective_cap} bytes"
-                    )));
+                if allow_overrun {
+                    let remaining = (effective_cap - written) as usize;
+                    let take = chunk.len().min(remaining);
+                    if take > 0 {
+                        written = written.saturating_add(take as u64);
+                        limiter.acquire(take, cancel).await?;
+                        pending_telemetry = pending_telemetry.saturating_add(take as u64);
+                        if pending_telemetry >= TELEMETRY_BATCH_BYTES {
+                            on_bytes(pending_telemetry);
+                            pending_telemetry = 0;
+                        }
+                        writer.write_all(&chunk[..take]).await?;
+                    }
+                    if written >= effective_cap {
+                        break;
+                    }
+                } else {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > effective_cap {
+                        return Err(CoreError::Media(format!(
+                            "segment body exceeded maximum allowed {effective_cap} bytes"
+                        )));
+                    }
+                    limiter.acquire(chunk.len(), cancel).await?;
+                    pending_telemetry = pending_telemetry.saturating_add(chunk.len() as u64);
+                    if pending_telemetry >= TELEMETRY_BATCH_BYTES {
+                        on_bytes(pending_telemetry);
+                        pending_telemetry = 0;
+                    }
+                    writer.write_all(&chunk).await?;
                 }
-                limiter.acquire(chunk.len(), cancel).await?;
-                pending_telemetry = pending_telemetry.saturating_add(chunk.len() as u64);
-                if pending_telemetry >= TELEMETRY_BATCH_BYTES {
-                    on_bytes(pending_telemetry);
-                    pending_telemetry = 0;
-                }
-                writer.write_all(&chunk).await?;
             }
             if pending_telemetry > 0 {
                 on_bytes(pending_telemetry);
             }
             writer.flush().await?;
+            if let Some(expected_len) = expected_range_len
+                && written < expected_len
+            {
+                return Err(CoreError::Network(format!(
+                    "truncated HLS BYTERANGE segment: expected {expected_len} bytes, got {written}"
+                )));
+            }
             Ok(())
         }
         .await;
@@ -735,22 +836,27 @@ where
             )
             .await?;
             let status = resp.status();
-            if let Some((_, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
-                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let mut allow_overrun = false;
+            let mut expected_range_len: Option<u64> = None;
+            if let Some((offset, expected_len)) = byte_range.filter(|(_, l)| *l > 0) {
+                if expected_len > max_bytes {
                     return Err(CoreError::Media(format!(
-                        "server returned HTTP {status} instead of 206 Partial Content for HLS BYTERANGE segment (expected {expected_len} bytes)"
+                        "segment size {expected_len} bytes exceeds maximum allowed {max_bytes} bytes"
                     )));
                 }
+                allow_overrun = validate_byterange_206(&resp, offset, expected_len)?;
+                expected_range_len = Some(expected_len);
             } else if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(CoreError::HttpStatus {
                     status: status.as_u16(),
                     message: format!("segment HTTP {status}"),
                 });
             }
-            let effective_cap = byte_range
-                .map(|(_, l)| l.min(max_bytes))
+            let effective_cap = expected_range_len
+                .map(|l| l.min(max_bytes))
                 .unwrap_or(max_bytes);
-            if let Some(cl) = resp.content_length()
+            if !allow_overrun
+                && let Some(cl) = resp.content_length()
                 && cl > effective_cap
             {
                 return Err(CoreError::Media(format!(
@@ -787,29 +893,41 @@ where
                         break;
                     }
                 };
-                written = written.saturating_add(chunk.len() as u64);
-                if written > effective_cap {
+                let slice: &[u8] = if allow_overrun {
+                    let remaining = (effective_cap - written) as usize;
+                    let take = chunk.len().min(remaining);
+                    &chunk[..take]
+                } else {
+                    &chunk[..]
+                };
+                written = written.saturating_add(slice.len() as u64);
+                if !allow_overrun && written > effective_cap {
                     stream_err = Some(CoreError::Media(format!(
                         "segment body exceeded maximum allowed {effective_cap} bytes"
                     )));
                     break;
                 }
-                if let Err(e) = limiter.acquire(chunk.len(), cancel).await {
-                    stream_err = Some(e);
+                if !slice.is_empty() {
+                    if let Err(e) = limiter.acquire(slice.len(), cancel).await {
+                        stream_err = Some(e);
+                        break;
+                    }
+                    pending_telemetry = pending_telemetry.saturating_add(slice.len() as u64);
+                    if pending_telemetry >= TELEMETRY_BATCH_BYTES {
+                        on_bytes(pending_telemetry);
+                        pending_telemetry = 0;
+                    }
+                    if let Err(e) = dec.write_ciphertext(slice) {
+                        stream_err = Some(e);
+                        break;
+                    }
+                    if slab_buf.buffered_len() >= AES128_WRITE_SLAB_BYTES {
+                        let slab = slab_buf.take_slab();
+                        flush_aes_slab_to_file(&mut out_file, &out_eff, slab).await?;
+                    }
+                }
+                if allow_overrun && written >= effective_cap {
                     break;
-                }
-                pending_telemetry = pending_telemetry.saturating_add(chunk.len() as u64);
-                if pending_telemetry >= TELEMETRY_BATCH_BYTES {
-                    on_bytes(pending_telemetry);
-                    pending_telemetry = 0;
-                }
-                if let Err(e) = dec.write_ciphertext(&chunk) {
-                    stream_err = Some(e);
-                    break;
-                }
-                if slab_buf.buffered_len() >= AES128_WRITE_SLAB_BYTES {
-                    let slab = slab_buf.take_slab();
-                    flush_aes_slab_to_file(&mut out_file, &out_eff, slab).await?;
                 }
             }
             if pending_telemetry > 0 {
@@ -818,6 +936,13 @@ where
 
             if let Some(err) = stream_err {
                 return Err(err);
+            }
+            if let Some(expected_len) = expected_range_len
+                && written < expected_len
+            {
+                return Err(CoreError::Network(format!(
+                    "truncated HLS BYTERANGE segment: expected {expected_len} bytes, got {written}"
+                )));
             }
 
             let final_slab = dec.finish()?;
@@ -3122,5 +3247,198 @@ mod p0_4_tests {
         assert_eq!(merged_count, total);
         assert_eq!(std::fs::read(&combined).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(&merged_idx).unwrap(), total.to_string());
+    }
+
+    #[tokio::test]
+    async fn hls_byterange_handles_open_ended_206_and_rejects_wrong_start() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let seg0 = b"0123456789ABCDEF";
+        let key = [0x42u8; 16];
+        let enc_ct = vec![0x33u8; 16];
+        let (iv, seg1) = (0u8..=255)
+            .find_map(|b| {
+                let mut iv_try = [0x11u8; 16];
+                iv_try[15] = b;
+                decrypt_aes_128_cbc_pkcs7(&enc_ct, &key, &iv_try)
+                    .ok()
+                    .filter(|pt| !pt.is_empty())
+                    .map(|pt| (iv_try, pt))
+            })
+            .expect("valid PKCS#7 IV");
+
+        let mut full_blob = Vec::new();
+        full_blob.extend_from_slice(seg0);
+        full_blob.extend_from_slice(&enc_ct);
+        full_blob.extend_from_slice(b"TRAILING_BYTES_PAST_RANGE_END");
+        let blob_arc = Arc::new(full_blob);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let blob = blob_arc.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let mut start = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("range")
+                            && let Some(spec) = v.trim().strip_prefix("bytes=")
+                            && let Some((s, _)) = spec.split_once('-')
+                            && let Ok(parsed) = s.trim().parse::<usize>()
+                        {
+                            start = parsed;
+                        }
+                    }
+                    let total = blob.len();
+                    if path == "/wrong-start" {
+                        // Lie about start offset (always 0)
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+                            total - 1
+                        );
+                        let _ = w.write_all(hdr.as_bytes()).await;
+                        let _ = w.write_all(&blob).await;
+                        return;
+                    }
+                    // Open-ended 206: honors `start`, ignores `end`, streams to EOF
+                    let slice = &blob[start..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        slice.len()
+                    );
+                    if w.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ = w.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::storage::db::StateDb::open_with_save_dir(
+            &tmp.path().join("db.sqlite"),
+            tmp.path(),
+        )
+        .unwrap();
+        let client = Client::new();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap();
+        let vault = db.vault().unwrap();
+        let limiter = HierarchicalLimiter::new(
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+            Arc::new(crate::limiter::TokenBucket::new(None)),
+        );
+        let cancel = CancellationToken::new();
+
+        // 1. fetch_bytes_with_retry on open-ended 206
+        let got_bytes = fetch_bytes_with_retry(
+            &client,
+            &format!("http://{addr}/open"),
+            &origin,
+            None,
+            Some((0, seg0.len() as u64)),
+            1024 * 1024,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect("fetch_bytes open-ended 206");
+        assert_eq!(got_bytes, seg0);
+
+        // 2. fetch_to_file_with_retry on open-ended 206
+        let plain_path = tmp.path().join("plain.bin");
+        fetch_to_file_with_retry(
+            &client,
+            &format!("http://{addr}/open"),
+            &origin,
+            None,
+            Some((0, seg0.len() as u64)),
+            1024 * 1024,
+            &plain_path,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect("fetch_to_file open-ended 206");
+        assert_eq!(std::fs::read(&plain_path).unwrap(), seg0);
+
+        // 3. fetch_and_decrypt_aes128_to_file_with_retry on open-ended 206
+        let dec_path = tmp.path().join("dec.bin");
+        fetch_and_decrypt_aes128_to_file_with_retry(
+            &client,
+            &format!("http://{addr}/open"),
+            &origin,
+            None,
+            Some((seg0.len() as u64, enc_ct.len() as u64)),
+            1024 * 1024,
+            key,
+            iv,
+            &dec_path,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect("fetch_aes128 open-ended 206");
+        assert_eq!(std::fs::read(&dec_path).unwrap(), seg1);
+
+        // 4. Rejects 206 with mismatched Content-Range start offset
+        let err = fetch_bytes_with_retry(
+            &client,
+            &format!("http://{addr}/wrong-start"),
+            &origin,
+            None,
+            Some((seg0.len() as u64, enc_ct.len() as u64)),
+            1024 * 1024,
+            &HashMap::new(),
+            &[],
+            &vault,
+            &limiter,
+            &cancel,
+            0,
+            10,
+            |_| {},
+        )
+        .await
+        .expect_err("wrong start must fail");
+        assert!(
+            matches!(err, CoreError::Media(ref m) if m.contains("Content-Range start")),
+            "unexpected error: {err:?}"
+        );
+
+        srv.abort();
     }
 }

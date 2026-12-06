@@ -278,7 +278,7 @@ async fn resume_detects_changed_etag_and_prevents_corruption() {
 
     assert_eq!(failed.state, DownloadState::Error);
     let err = failed.error.expect("error info present");
-    assert_eq!(err.code, ErrorCode::ChecksumMismatch);
+    assert_eq!(err.code, ErrorCode::RemoteFileChanged);
 
     engine.shutdown_graceful().await;
 }

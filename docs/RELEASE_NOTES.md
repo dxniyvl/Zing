@@ -1,3 +1,30 @@
+# Zing v1.2.20 (`v1.2.20`)
+
+Fixes downloads from open-ended HTTP `206` servers (such as SendGB), improves error reporting in the download table, and ships updated Windows packages.
+
+## What's New in v1.2.20
+
+- **Open-ended `206 Partial Content` support**: Fixed segmented HTTP/HTTPS downloads, pause/resume, Remote ZIP Preview & selective extraction, and HLS `#EXT-X-BYTERANGE` streams on servers that honor `Range` start offsets but stream to EOF (ignoring the requested end byte), plus automatic single-stream fallback when a fresh `206` omits `Content-Range`.
+- **Scoped `yt-dlp` chunked ranges**: `--http-chunk-size 10M` is now only passed for YouTube URLs so direct HTTP video hosts aren't forced into bounded 10 MiB range requests.
+- **Clearer error reporting**: Added `REMOTE_FILE_CHANGED` (separate from `CHECKSUM_MISMATCH`) and surfaced error messages inline in errored rows of the download table.
+
+## Downloads
+
+| File | For |
+| :--- | :--- |
+| **`Zing_1.2.20_x64-setup.exe`** | Per-user NSIS installer *(Recommended)* |
+| **`Zing_1.2.20_x64_en-US.msi`** | Windows Installer (`.msi`) |
+| **`Zing_1.2.20_x64.msix`** | Windows App Package (`.msix`) |
+| **`Zing-v1.2.20-windows-x64-portable.zip`** | Portable ZIP (`portable.marker`) |
+| **`Zing-Extension-v1.2.20-chrome.zip`** | Chrome / Edge / Brave MV3 extension |
+| **`Zing-Extension-v1.2.20-firefox.xpi`** | Firefox 140+ signed extension *(v1.2.12 signed XPI)* |
+| **`SHA256SUMS.txt`** | SHA-256 checksums |
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.2.12</summary>
+
 # Zing v1.2.12 (`v1.2.12`)
 
 Partial video/clip downloads with exact timestamps, upgraded LGPL **FFmpeg 9.1** (Schannel HTTPS + MediaFoundation + `libvpx` + `dav1d`), stabilized estimated sizes, and reliable Windows startup to system tray for **Zing** (Windows 10/11 x64).
@@ -36,6 +63,8 @@ Get-FileHash .\Zing_1.2.12_x64-setup.exe -Algorithm SHA256
 ```
 
 Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+</details>
 
 ---
 

@@ -159,16 +159,17 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     const isIndeterminate =
       item.state === "probing" ||
       (item.state === "downloading" && totalBytes == null && !hasStagePct);
+    const showInlineError = item.state === "error" && Boolean(item.error?.message);
 
     // Register GPU scaleX progress bar node whenever the determinate bar mounts;
     // updates happen in rAF with zero React re-renders.
     useEffect(() => {
-      if (isIndeterminate) return;
+      if (isIndeterminate || showInlineError) return;
       const el = fillRef.current;
       if (!el) return;
       return telemetryStore.registerProgressBar(item.id, el, baseRatio);
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [item.id, isIndeterminate]);
+    }, [item.id, isIndeterminate, showInlineError]);
 
     useEffect(() => {
       telemetryStore.updateBarTarget(item.id, baseRatio);
@@ -269,27 +270,36 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               )}
             </div>
             <div className="mt-1 flex items-center gap-2">
-              <div className="relative h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--border-subtle)]">
-                {isIndeterminate ? (
-                  <div
-                    className="zing-indeterminate-bar h-full w-full rounded-full"
-                    style={{ backgroundColor: barColor }}
-                  />
-                ) : (
-                  <div
-                    ref={fillRef}
-                    className="relative h-full w-full overflow-hidden rounded-full"
-                    style={{
-                      transform: `scaleX(${baseRatio.toFixed(5)})`,
-                      transformOrigin: "0 50%",
-                      willChange: isActive ? "transform" : undefined,
-                      backgroundColor: barColor,
-                    }}
-                  >
-                    {item.state === "downloading" && <span className="zing-shimmer" />}
-                  </div>
-                )}
-              </div>
+              {showInlineError ? (
+                <span
+                  title={item.error!.message}
+                  className="min-w-0 flex-1 truncate text-[10.5px] leading-tight text-[var(--state-error)]/90"
+                >
+                  {item.error!.message}
+                </span>
+              ) : (
+                <div className="relative h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--border-subtle)]">
+                  {isIndeterminate ? (
+                    <div
+                      className="zing-indeterminate-bar h-full w-full rounded-full"
+                      style={{ backgroundColor: barColor }}
+                    />
+                  ) : (
+                    <div
+                      ref={fillRef}
+                      className="relative h-full w-full overflow-hidden rounded-full"
+                      style={{
+                        transform: `scaleX(${baseRatio.toFixed(5)})`,
+                        transformOrigin: "0 50%",
+                        willChange: isActive ? "transform" : undefined,
+                        backgroundColor: barColor,
+                      }}
+                    >
+                      {item.state === "downloading" && <span className="zing-shimmer" />}
+                    </div>
+                  )}
+                </div>
+              )}
               {domain && (
                 <span className="hidden max-w-[110px] truncate text-[10.5px] text-[var(--text-muted)] xl:inline">
                   {domain}

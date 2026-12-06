@@ -18,7 +18,8 @@ param(
     [string]$DisplayName = "Zing Download Manager",
     [switch]$SkipFrontendBuild,
     [switch]$SkipRustBuild,
-    [switch]$SignDevCert
+    [switch]$SignDevCert,
+    [switch]$AllowOlderSignedXpi
 )
 
 Set-StrictMode -Version Latest
@@ -152,7 +153,11 @@ if (Test-Path $SignedFirefoxXpi) {
             $reader.Dispose()
         }
         if ($xpiManifest.version -ne $Version) {
-            throw "Stale signed Firefox XPI: '$SignedFirefoxXpi' has manifest version '$($xpiManifest.version)' != '$Version'."
+            if ($AllowOlderSignedXpi) {
+                Write-Host "    WARNING: Reusing Mozilla-signed Firefox XPI (v$($xpiManifest.version)) for Zing v$Version via -AllowOlderSignedXpi" -ForegroundColor Yellow
+            } else {
+                throw "Stale signed Firefox XPI: '$SignedFirefoxXpi' has manifest version '$($xpiManifest.version)' != '$Version'."
+            }
         }
     } finally {
         $xpiZip.Dispose()

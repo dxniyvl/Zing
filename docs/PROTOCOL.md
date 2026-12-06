@@ -81,6 +81,7 @@ export interface RpcError {
     | "LINK_EXPIRED"
     | "FFMPEG_MISSING"
     | "CHECKSUM_MISMATCH"
+    | "REMOTE_FILE_CHANGED"
     | "ANTIVIRUS_DETECTED"
     | "FILE_CONFLICT"
     | "TORRENT_METADATA_FAILED"

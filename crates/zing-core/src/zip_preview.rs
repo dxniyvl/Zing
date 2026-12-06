@@ -664,7 +664,8 @@ pub async fn extract_zip_entry(
                 drop(tx);
                 Err(e)
             }
-            Ok((resp, _, expected_len)) => {
+            Ok((resp, cr, expected_len)) => {
+                let allow_overrun = cr.end_inclusive > data_end_incl;
                 let mut stream = resp.bytes_stream();
                 let mut received = 0u64;
                 let mut err: Option<CoreError> = None;
@@ -677,23 +678,37 @@ pub async fn extract_zip_entry(
                             break;
                         }
                     };
-                    let Some(new_len) = received.checked_add(chunk.len() as u64) else {
-                        err = Some(CoreError::ZipPreview(
-                            "range response length overflow".to_string(),
-                        ));
-                        break;
-                    };
-                    if new_len > expected_len {
-                        err = Some(CoreError::ZipPreview(format!(
-                            "range response exceeded requested length ({expected_len} bytes)"
-                        )));
-                        break;
-                    }
-                    received = new_len;
-                    if tx.send(chunk).await.is_err() {
-                        // Decoder terminated early (e.g. ZIP bomb guard or corrupt deflate stream).
-                        decoder_closed_early = true;
-                        break;
+                    if allow_overrun {
+                        let remaining = (expected_len - received) as usize;
+                        let take = chunk.len().min(remaining);
+                        received += take as u64;
+                        if take > 0 && tx.send(chunk.slice(..take)).await.is_err() {
+                            // Decoder terminated early (e.g. ZIP bomb guard or corrupt deflate stream).
+                            decoder_closed_early = true;
+                            break;
+                        }
+                        if received >= expected_len {
+                            break;
+                        }
+                    } else {
+                        let Some(new_len) = received.checked_add(chunk.len() as u64) else {
+                            err = Some(CoreError::ZipPreview(
+                                "range response length overflow".to_string(),
+                            ));
+                            break;
+                        };
+                        if new_len > expected_len {
+                            err = Some(CoreError::ZipPreview(format!(
+                                "range response exceeded requested length ({expected_len} bytes)"
+                            )));
+                            break;
+                        }
+                        received = new_len;
+                        if tx.send(chunk).await.is_err() {
+                            // Decoder terminated early (e.g. ZIP bomb guard or corrupt deflate stream).
+                            decoder_closed_early = true;
+                            break;
+                        }
                     }
                 }
                 drop(tx);
@@ -839,10 +854,18 @@ async fn open_range_stream(
     let cr = parse_content_range(cr_raw).ok_or_else(|| {
         CoreError::ZipPreview(format!("malformed Content-Range header: '{cr_raw}'"))
     })?;
-    if cr.start != start || cr.end_inclusive != end_inclusive {
+    if cr.start != start || cr.end_inclusive < end_inclusive {
         return Err(CoreError::ZipPreview(format!(
             "unexpected Content-Range bytes {}-{} (requested {start}-{end_inclusive})",
             cr.start, cr.end_inclusive
+        )));
+    }
+    if let Some(exp_t) = expected_total
+        && cr.end_inclusive >= exp_t
+    {
+        return Err(CoreError::ZipPreview(format!(
+            "unexpected Content-Range end {} for archive size {exp_t}",
+            cr.end_inclusive
         )));
     }
     if let (Some(exp_t), Some(act_t)) = (expected_total, cr.total)
@@ -881,6 +904,8 @@ async fn fetch_range(
     )
     .await?;
 
+    let allow_overrun = cr.end_inclusive > end_inclusive;
+
     // Stream chunks up to `expected_len` so a misbehaving server cannot force OOM.
     let expected_usize = usize::try_from(expected_len)
         .map_err(|_| CoreError::ZipPreview("requested ZIP range exceeds addressable memory".to_string()))?;
@@ -889,15 +914,24 @@ async fn fetch_range(
     while let Some(chunk) = stream.next().await {
         let chunk =
             chunk.map_err(|e| CoreError::Network(sanitize_error_text(&e.to_string())))?;
-        let new_len = (out.len() as u64)
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| CoreError::ZipPreview("range response length overflow".to_string()))?;
-        if new_len > expected_len {
-            return Err(CoreError::ZipPreview(format!(
-                "range response exceeded requested length ({expected_len} bytes)"
-            )));
+        if allow_overrun {
+            let remaining = (expected_len - out.len() as u64) as usize;
+            let take = chunk.len().min(remaining);
+            out.extend_from_slice(&chunk[..take]);
+            if out.len() as u64 >= expected_len {
+                break;
+            }
+        } else {
+            let new_len = (out.len() as u64)
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| CoreError::ZipPreview("range response length overflow".to_string()))?;
+            if new_len > expected_len {
+                return Err(CoreError::ZipPreview(format!(
+                    "range response exceeded requested length ({expected_len} bytes)"
+                )));
+            }
+            out.extend_from_slice(&chunk);
         }
-        out.extend_from_slice(&chunk);
     }
 
     if out.len() as u64 != expected_len {

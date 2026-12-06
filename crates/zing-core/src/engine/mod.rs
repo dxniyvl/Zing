@@ -4526,6 +4526,7 @@ impl EngineInner {
                                 zing_ipc::ErrorCode::InvalidParams
                                     | zing_ipc::ErrorCode::UnsupportedScheme
                                     | zing_ipc::ErrorCode::ChecksumMismatch
+                                    | zing_ipc::ErrorCode::RemoteFileChanged
                                     | zing_ipc::ErrorCode::AntivirusDetected
                                     | zing_ipc::ErrorCode::DrmProtected
                             )
