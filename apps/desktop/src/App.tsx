@@ -865,10 +865,11 @@ export const App: React.FC = () => {
     setInspectedId((prev) => (prev === id ? null : id));
   }, []);
 
-  const handleInstallAppUpdate = useCallback(async () => {
-    if (!availableUpdate || updateInstalling) return;
-    if (!availableUpdate.can_auto_install) {
-      await api.openExternalUrl(availableUpdate.release_url).catch(() => {});
+  const handleInstallAppUpdate = useCallback(async (overrideInfo?: AppUpdateInfo) => {
+    const targetUpdate = overrideInfo ?? availableUpdate;
+    if (!targetUpdate || updateInstalling) return;
+    if (!targetUpdate.can_auto_install) {
+      await api.openExternalUrl(targetUpdate.release_url).catch(() => {});
       return;
     }
     setUpdateInstalling(true);
@@ -878,7 +879,7 @@ export const App: React.FC = () => {
       await api.installAppUpdate((prog) => {
         setUpdateProgress(prog);
       });
-      if (availableUpdate.is_portable) {
+      if (targetUpdate.is_portable) {
         setUpdateInstalling(false);
         setUpdateProgress(null);
         setAvailableUpdate(null);
@@ -1782,6 +1783,13 @@ export const App: React.FC = () => {
               onUpdateFound={(info) => {
                 setUpdateError(null);
                 setAvailableUpdate(info);
+              }}
+              updateInstalling={updateInstalling}
+              onInstallUpdate={(info) => {
+                setUpdateError(null);
+                setAvailableUpdate(info);
+                setShowSettings(false);
+                handleInstallAppUpdate(info).catch(() => {});
               }}
               onClose={() => setShowSettings(false)}
               onUpdateSettings={async (patch) => {

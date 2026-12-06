@@ -69,6 +69,8 @@ interface SettingsModalProps {
   onCancelToolsInstall?: () => Promise<void>;
   onRefreshToolsStatus?: (checkUpdates?: boolean) => Promise<void>;
   onUpdateFound?: (info: AppUpdateInfo) => void;
+  updateInstalling?: boolean;
+  onInstallUpdate?: (info: AppUpdateInfo) => void;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRefreshCategories: () => Promise<void>;
@@ -87,6 +89,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCancelToolsInstall,
   onRefreshToolsStatus,
   onUpdateFound,
+  updateInstalling = false,
+  onInstallUpdate,
   onClose,
   onUpdateSettings,
   onRefreshCategories,
@@ -126,6 +130,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [updateCheckStatus, setUpdateCheckStatus] = useState<{
     kind: "uptodate" | "available" | "error";
     text: string;
+    updateInfo?: AppUpdateInfo;
   } | null>(null);
 
   useEffect(() => {
@@ -1795,6 +1800,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {updateCheckStatus.text}
                         </span>
                       )}
+                      {updateCheckStatus?.kind === "available" &&
+                        updateCheckStatus.updateInfo &&
+                        onInstallUpdate && (
+                          <button
+                            type="button"
+                            disabled={updateInstalling}
+                            onClick={() => onInstallUpdate(updateCheckStatus.updateInfo!)}
+                            className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-contrast)] hover:opacity-90 disabled:opacity-50"
+                          >
+                            {updateCheckStatus.updateInfo.is_portable
+                              ? t("update.download")
+                              : updateCheckStatus.updateInfo.can_auto_install
+                              ? t("update.updateNow")
+                              : t("update.download")}
+                          </button>
+                        )}
                       <button
                         type="button"
                         disabled={updateChecking}
@@ -1804,12 +1825,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           setUpdateCheckStatus(null);
                           try {
                             const res = await api.checkAppUpdate(true);
-                            if (res.update) {
+                            if (res.managed_by_store) {
+                              setUpdateCheckStatus({
+                                kind: "uptodate",
+                                text: t("about.managedByStore"),
+                              });
+                            } else if (res.update) {
                               setUpdateCheckStatus({
                                 kind: "available",
                                 text: t("about.updateAvailable", {
                                   latest: res.update.latest_version,
                                 }),
+                                updateInfo: res.update,
                               });
                               onUpdateFound?.(res.update);
                             } else {

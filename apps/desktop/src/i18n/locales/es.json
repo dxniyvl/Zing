@@ -366,6 +366,7 @@
   "about.updates": "Actualizaciones",
   "about.checkForUpdates": "Buscar actualizaciones",
   "about.upToDate": "Al día",
+  "about.managedByStore": "Gestionado por Microsoft Store",
   "about.updateAvailable": "v{latest} disponible",
 
   "update.bannerPrompt": "Zing v{latest} está disponible (tienes v{current})",

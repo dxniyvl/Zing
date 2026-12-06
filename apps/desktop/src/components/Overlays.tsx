@@ -388,29 +388,47 @@ export const UpdateAvailableBanner: React.FC<{
             >
               {t("update.later")}
             </button>
-            {!error && (
-              <button
-                type="button"
-                onClick={onOpenRelease}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
-              >
-                <span>{t("update.releaseNotes")}</span>
-                <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
-              </button>
+            {error ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenRelease}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+                >
+                  <span>{t("update.openReleasePage")}</span>
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onInstall}
+                  className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11.5px] font-semibold text-[var(--accent-contrast)] hover:opacity-90"
+                >
+                  {t("context.retry")}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenRelease}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+                >
+                  <span>{t("update.releaseNotes")}</span>
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onInstall}
+                  className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11.5px] font-semibold text-[var(--accent-contrast)] hover:opacity-90"
+                >
+                  {update.is_portable
+                    ? t("update.download")
+                    : update.can_auto_install
+                    ? t("update.updateNow")
+                    : t("update.download")}
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={error ? onOpenRelease : onInstall}
-              className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11.5px] font-semibold text-[var(--accent-contrast)] hover:opacity-90"
-            >
-              {error
-                ? t("update.openReleasePage")
-                : update.is_portable
-                ? t("update.download")
-                : update.can_auto_install
-                ? t("update.updateNow")
-                : t("update.download")}
-            </button>
           </div>
         )}
       </div>

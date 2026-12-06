@@ -366,6 +366,7 @@
   "about.updates": "اپ ڈیٹس",
   "about.checkForUpdates": "اپ ڈیٹ چیک کریں",
   "about.upToDate": "اپ ٹو ڈیٹ",
+  "about.managedByStore": "Microsoft Store کے ذریعے منظم",
   "about.updateAvailable": "v{latest} دستیاب ہے",
 
   "update.bannerPrompt": "Zing v{latest} دستیاب ہے (آپ کے پاس v{current} ہے)",

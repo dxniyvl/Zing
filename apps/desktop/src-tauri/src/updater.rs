@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 use zing_core::net::proxy::{
     build_http_client_no_redirect_with_proxy, build_http_client_with_proxy_and_roots,
+    expand_proxy_candidates,
 };
 use zing_ipc::ProxyConfig;
 
@@ -39,6 +40,8 @@ pub struct AppUpdateCheckResult {
     pub current_version: String,
     pub update: Option<AppUpdateInfo>,
     pub dismissed: bool,
+    #[serde(default)]
+    pub managed_by_store: bool,
 }
 
 /// Incremental progress event streamed while downloading and verifying an installer update.
@@ -143,14 +146,176 @@ fn exe_is_in_program_files(exe_path: &Path) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn is_msi_installed_at(exe_dir: Option<&Path>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey,
+        RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let Some(dir) = exe_dir else {
+        return false;
+    };
+    let target_dir = dir
+        .to_string_lossy()
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if target_dir.is_empty() {
+        return false;
+    }
+
+    fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut val_type: u32 = 0;
+        let mut buf = vec![0u16; 512];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut val_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS || val_type != REG_SZ {
+            return None;
+        }
+        let words = (byte_len as usize) / 2;
+        let s = String::from_utf16_lossy(&buf[..words.min(buf.len())]);
+        Some(s.trim_end_matches('\0').to_string())
+    }
+
+    fn read_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut val_type: u32 = 0;
+        let mut data: u32 = 0;
+        let mut byte_len: u32 = 4;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut val_type,
+                &mut data as *mut u32 as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if rc == ERROR_SUCCESS && val_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut uninstall_key: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut uninstall_key) }
+            != ERROR_SUCCESS
+        {
+            continue;
+        }
+        let mut idx: u32 = 0;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len: u32 = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    uninstall_key,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+
+            let mut entry_key: HKEY = std::ptr::null_mut();
+            let wide_entry: Vec<u16> = name_buf[..name_len as usize]
+                .iter()
+                .copied()
+                .chain(std::iter::once(0))
+                .collect();
+            if unsafe {
+                RegOpenKeyExW(
+                    uninstall_key,
+                    wide_entry.as_ptr(),
+                    0,
+                    KEY_READ,
+                    &mut entry_key,
+                )
+            } != ERROR_SUCCESS
+            {
+                continue;
+            }
+
+            let is_msi = read_reg_dword(entry_key, "WindowsInstaller") == Some(1);
+            let matches_dir = is_msi
+                && read_reg_string(entry_key, "InstallLocation").is_some_and(|loc| {
+                    loc.trim()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase()
+                        == target_dir
+                })
+                && read_reg_string(entry_key, "DisplayName")
+                    .is_some_and(|dn| dn.to_ascii_lowercase().contains("zing"));
+            unsafe { RegCloseKey(entry_key) };
+            if matches_dir {
+                unsafe { RegCloseKey(uninstall_key) };
+                return true;
+            }
+        }
+        unsafe { RegCloseKey(uninstall_key) };
+    }
+    let _ = std::ffi::OsStr::new("").encode_wide();
+    false
+}
+
+#[cfg(not(windows))]
+fn is_msi_installed_at(_exe_dir: Option<&Path>) -> bool {
+    false
+}
+
+pub(crate) fn detect_update_package_kind_for_exe(
+    exe_path: &Path,
+    is_portable: bool,
+) -> UpdatePackageKind {
+    if is_portable {
+        return UpdatePackageKind::Portable;
+    }
+    if exe_path
+        .parent()
+        .is_some_and(|d| d.join("uninstall.exe").is_file())
+    {
+        return UpdatePackageKind::Nsis;
+    }
+    if exe_is_in_program_files(exe_path) || is_msi_installed_at(exe_path.parent()) {
+        return UpdatePackageKind::Msi;
+    }
+    UpdatePackageKind::Nsis
+}
+
 pub(crate) fn detect_update_package_kind() -> UpdatePackageKind {
     if shell::is_portable_mode() {
         return UpdatePackageKind::Portable;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && exe_is_in_program_files(&exe)
-    {
-        return UpdatePackageKind::Msi;
+    if let Ok(exe) = std::env::current_exe() {
+        return detect_update_package_kind_for_exe(&exe, false);
     }
     UpdatePackageKind::Nsis
 }
@@ -272,33 +437,52 @@ async fn fetch_checksum_manifest(
     kind: UpdatePackageKind,
 ) -> Option<(String, String)> {
     let checksum_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag}/SHA256SUMS.txt");
-    let client = build_http_client_with_proxy_and_roots(proxy, &[]).ok()?;
-    let resp = client
-        .get(&checksum_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if let Some(len) = resp.content_length()
-        && len > MAX_CHECKSUM_DOC_BYTES as u64
-    {
-        return None;
-    }
-
-    let mut bytes = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUM_DOC_BYTES {
-            return None;
+    for cand_proxy in expand_proxy_candidates(proxy) {
+        let Ok(client) = build_http_client_with_proxy_and_roots(cand_proxy.as_ref(), &[]) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&checksum_url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
         }
-        bytes.extend_from_slice(&chunk);
+        if let Some(len) = resp.content_length()
+            && len > MAX_CHECKSUM_DOC_BYTES as u64
+        {
+            continue;
+        }
+
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let mut read_ok = true;
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                read_ok = false;
+                break;
+            };
+            if bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUM_DOC_BYTES {
+                read_ok = false;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !read_ok {
+            continue;
+        }
+        let Ok(body) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if let Some(hit) = parse_update_asset_from_sha256sums(&body, kind) {
+            return Some(hit);
+        }
     }
-    let body = String::from_utf8(bytes).ok()?;
-    parse_update_asset_from_sha256sums(&body, kind)
+    None
 }
 
 /// Performs a single rate-limit-free HEAD check against GitHub `releases/latest` (redirect tag
@@ -307,13 +491,33 @@ pub async fn check_latest_release(
     proxy: Option<&ProxyConfig>,
 ) -> Result<Option<AppUpdateInfo>, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let client = build_http_client_no_redirect_with_proxy(proxy).map_err(|e| e.to_string())?;
-    let resp = client
-        .head(GITHUB_LATEST_RELEASE_URL)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|e| format!("failed to contact GitHub releases: {e}"))?;
+    let mut last_err: Option<String> = None;
+    let mut resp_opt = None;
+    for cand_proxy in expand_proxy_candidates(proxy) {
+        let client = match build_http_client_no_redirect_with_proxy(cand_proxy.as_ref()) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
+        match client
+            .head(GITHUB_LATEST_RELEASE_URL)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!("failed to contact GitHub releases: {e}"));
+            }
+        }
+    }
+    let resp = resp_opt
+        .ok_or_else(|| last_err.unwrap_or_else(|| "failed to contact GitHub releases".to_string()))?;
 
     let status = resp.status();
     if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -363,7 +567,8 @@ pub async fn check_latest_release(
         }
     };
 
-    let can_auto_install = installer_url.is_some();
+    // Fail closed: only enable automatic in-app download & launch when SHA-256 is available.
+    let can_auto_install = installer_url.is_some() && installer_sha256.is_some();
 
     Ok(Some(AppUpdateInfo {
         current_version,
@@ -424,6 +629,9 @@ where
         }
     }
 
+    let expected_sha256 = expected_sha256
+        .ok_or_else(|| "unable to verify update SHA-256 checksum from GitHub Releases".to_string())?;
+
     tokio::fs::create_dir_all(download_dir)
         .await
         .map_err(|e| format!("failed to prepare update download folder: {e}"))?;
@@ -432,13 +640,33 @@ where
     let part_path = download_dir.join(format!("{filename}.part"));
     shell::reject_unc_path(&final_path)?;
 
-    let client = build_http_client_with_proxy_and_roots(proxy, &[]).map_err(|e| e.to_string())?;
-    let resp = client
-        .get(installer_url)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .await
-        .map_err(|e| format!("failed to download update installer: {e}"))?;
+    let mut resp_opt = None;
+    let mut last_err: Option<String> = None;
+    for cand_proxy in expand_proxy_candidates(proxy) {
+        let client = match build_http_client_with_proxy_and_roots(cand_proxy.as_ref(), &[]) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
+        match client
+            .get(installer_url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!("failed to download update installer: {e}"));
+            }
+        }
+    }
+    let resp = resp_opt
+        .ok_or_else(|| last_err.unwrap_or_else(|| "failed to download update installer".to_string()))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -512,20 +740,27 @@ where
     }
     drop(file);
 
-    if let Some(expected_sha256) = expected_sha256 {
-        on_progress(AppUpdateProgress {
-            stage: "verifying".to_string(),
-            downloaded_bytes,
-            total_bytes,
-        });
+    if let Some(total) = total_bytes
+        && downloaded_bytes != total
+    {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!(
+            "update download truncated ({downloaded_bytes} of {total} bytes)"
+        ));
+    }
 
-        let actual_sha256 = hex::encode(hasher.finalize());
-        if actual_sha256 != expected_sha256 {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(format!(
-                "installer SHA-256 verification failed (expected {expected_sha256}, got {actual_sha256})"
-            ));
-        }
+    on_progress(AppUpdateProgress {
+        stage: "verifying".to_string(),
+        downloaded_bytes,
+        total_bytes,
+    });
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!(
+            "installer SHA-256 verification failed (expected {expected_sha256}, got {actual_sha256})"
+        ));
     }
 
     let _ = tokio::fs::remove_file(&final_path).await;
@@ -662,5 +897,56 @@ d94b536df90c4c4d8d1b878e1e4f5cf2c830c2445c33206daf2f322bc9a7d7dd  Zing_1.2.12_x6
             canonical_update_filename("v1.2.12", "1.2.12", UpdatePackageKind::Nsis),
             "Zing_1.2.12_x64-setup.exe"
         );
+    }
+
+    #[test]
+    fn detects_nsis_vs_msi_vs_portable_package_kind() {
+        let tmp = std::env::temp_dir().join(format!("zing_pkg_kind_{}", uuid::Uuid::now_v7()));
+        let nsis_dir = tmp.join("nsis");
+        std::fs::create_dir_all(&nsis_dir).expect("create nsis dir");
+        std::fs::write(nsis_dir.join("uninstall.exe"), b"stub").expect("write uninstall");
+        assert_eq!(
+            detect_update_package_kind_for_exe(&nsis_dir.join("zing-desktop.exe"), false),
+            UpdatePackageKind::Nsis
+        );
+        assert_eq!(
+            detect_update_package_kind_for_exe(&nsis_dir.join("zing-desktop.exe"), true),
+            UpdatePackageKind::Portable
+        );
+
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let pf_exe = PathBuf::from(pf).join("Zing").join("zing-desktop.exe");
+            assert_eq!(
+                detect_update_package_kind_for_exe(&pf_exe, false),
+                UpdatePackageKind::Msi
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_installer_fails_closed_without_sha256() {
+        let info = AppUpdateInfo {
+            current_version: "1.2.12".to_string(),
+            latest_version: "1.2.20".to_string(),
+            tag_name: "v0.0.0-nonexistent-tag".to_string(),
+            release_url: "https://github.com/dxniyvl/Zing/releases/tag/v0.0.0-nonexistent-tag"
+                .to_string(),
+            installer_filename: Some("Zing_1.2.20_x64-setup.exe".to_string()),
+            installer_url: Some(
+                "https://github.com/dxniyvl/Zing/releases/download/v0.0.0-nonexistent-tag/Zing_1.2.20_x64-setup.exe"
+                    .to_string(),
+            ),
+            installer_sha256: None,
+            is_portable: false,
+            can_auto_install: true,
+        };
+        let tmp = std::env::temp_dir().join(format!("zing_sha_fail_closed_{}", uuid::Uuid::now_v7()));
+        let err = download_and_verify_installer(&info, &tmp, None, |_| {})
+            .await
+            .expect_err("must refuse unverified installer");
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

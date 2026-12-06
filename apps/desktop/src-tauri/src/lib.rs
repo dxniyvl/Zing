@@ -139,7 +139,8 @@ pub struct AppState {
     pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
     pub event_subs: Mutex<HashMap<String, CancellationToken>>,
-    pub update_check_cache: tokio::sync::Mutex<Option<Option<updater::AppUpdateInfo>>>,
+    pub update_check_cache:
+        tokio::sync::Mutex<Option<(Instant, Option<updater::AppUpdateInfo>)>>,
     pub dismissed_update_version: Mutex<Option<String>>,
     pub update_installing: Arc<AtomicBool>,
 }

@@ -707,8 +707,10 @@ fn is_update_dismissed(state: &AppState, version: &str) -> bool {
         .is_some_and(|guard| guard.as_deref() == Some(version))
 }
 
+const UPDATE_CHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
 /// Checks GitHub Releases once per launch (or forces a fresh check when invoked from Settings)
-/// and caches the result across close-to-tray main window reopen cycles.
+/// and caches the result for 6 hours across close-to-tray main window reopen cycles.
 #[tauri::command]
 pub async fn check_app_update(
     state: State<'_, Arc<AppState>>,
@@ -720,11 +722,15 @@ pub async fn check_app_update(
             current_version,
             update: None,
             dismissed: false,
+            managed_by_store: true,
         });
     }
     let mut cache = state.update_check_cache.lock().await;
 
-    if !force && let Some(cached) = cache.as_ref() {
+    if !force
+        && let Some((checked_at, cached)) = cache.as_ref()
+        && checked_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+    {
         let dismissed = cached
             .as_ref()
             .is_some_and(|info| is_update_dismissed(&state, &info.latest_version));
@@ -732,6 +738,7 @@ pub async fn check_app_update(
             current_version,
             update: cached.clone(),
             dismissed,
+            managed_by_store: false,
         });
     }
 
@@ -744,7 +751,7 @@ pub async fn check_app_update(
 
     match updater::check_latest_release(proxy.as_ref()).await {
         Ok(maybe_info) => {
-            *cache = Some(maybe_info.clone());
+            *cache = Some((std::time::Instant::now(), maybe_info.clone()));
             if force && maybe_info.is_some()
                 && let Ok(mut dismissed_guard) = state.dismissed_update_version.lock()
             {
@@ -757,6 +764,7 @@ pub async fn check_app_update(
                 current_version,
                 update: maybe_info,
                 dismissed,
+                managed_by_store: false,
             })
         }
         Err(e) => {
@@ -764,11 +772,12 @@ pub async fn check_app_update(
                 Err(e)
             } else {
                 tracing::debug!("launch update check skipped/failed: {e}");
-                *cache = Some(None);
+                // Do not cache transient launch/boot network errors so tray reopen retries once online.
                 Ok(AppUpdateCheckResult {
                     current_version,
                     update: None,
                     dismissed: false,
+                    managed_by_store: false,
                 })
             }
         }
@@ -819,7 +828,7 @@ pub async fn install_app_update(
     }
     let cached_info = {
         let cache = state.update_check_cache.lock().await;
-        cache.as_ref().and_then(|opt| opt.clone())
+        cache.as_ref().and_then(|(_, opt)| opt.clone())
     }
     .ok_or_else(|| "no update available".to_string())?;
 
@@ -872,6 +881,11 @@ pub async fn install_app_update(
         total_bytes: None,
     });
 
+    // Shut down the download engine cleanly BEFORE launching the installer so SQLite/file locks
+    // are released before NSIS/MSI checks for running processes.
+    state.shutdown.cancel();
+    state.engine.shutdown_graceful().await;
+
     let is_msi = installer_path
         .extension()
         .and_then(|e| e.to_str())
@@ -886,13 +900,16 @@ pub async fn install_app_update(
             .spawn()
             .map_err(|e| format!("failed to launch MSI installer: {e}"))?;
     } else {
-        std::process::Command::new(&installer_path)
-            .spawn()
+        shell::open_downloaded_file(&installer_path)
             .map_err(|e| format!("failed to launch installer: {e}"))?;
     }
 
+    state.quitting.store(true, Ordering::SeqCst);
     install_guard.disarm();
-    crate::initiate_graceful_exit(app);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        app.exit(0);
+    });
     Ok(())
 }
 

@@ -66,6 +66,7 @@ export interface AppUpdateCheckResult {
   current_version: string;
   update: AppUpdateInfo | null;
   dismissed: boolean;
+  managed_by_store?: boolean;
 }
 
 export interface AppUpdateProgress {
