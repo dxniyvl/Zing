@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.20"
+version = "1.2.21"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -98,7 +98,6 @@ windows-sys = { version = "0.59", features = [
 # Tauri v2 Desktop
 tauri = { version = "2.4", features = ["tray-icon"] }
 tauri-build = { version = "2.1", features = [] }
-tauri-plugin-autostart = "2.2"
 tauri-plugin-clipboard-manager = "2.2"
 tauri-plugin-dialog = "2.2"
 tauri-plugin-opener = "2.2"

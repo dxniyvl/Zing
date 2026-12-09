@@ -1,4 +1,14 @@
 import React from "react";
+import { normalizeLocale, translate, type TranslationKey } from "../i18n";
+
+function tSafe(key: TranslationKey, fallback: string): string {
+  try {
+    const lang = typeof document !== "undefined" ? document.documentElement.lang : "en";
+    return translate(normalizeLocale(lang), key);
+  } catch {
+    return fallback;
+  }
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -40,13 +50,13 @@ export class ErrorBoundary extends React.Component<
     if (this.props.compact) {
       return (
         <div className="zing-popover flex h-full w-full items-center justify-between rounded-xl px-2.5 text-[11px] text-[var(--text-primary)]">
-          <span className="truncate">UI Error</span>
+          <span className="truncate">{tSafe("errorBoundary.compactTitle", "UI Error")}</span>
           <button
             type="button"
             onClick={this.handleReload}
             className="ml-2 shrink-0 rounded bg-[var(--accent)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-contrast)]"
           >
-            Reload
+            {tSafe("errorBoundary.reloadShort", "Reload")}
           </button>
         </div>
       );
@@ -66,13 +76,15 @@ export class ErrorBoundary extends React.Component<
                 .catch(() => window.close());
             }}
             className="rounded px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--state-error)] hover:text-white"
-            title="Close"
+            title={tSafe("common.close", "Close")}
           >
             ✕
           </button>
         </div>
         <div className="zing-modal max-w-md rounded-2xl p-6">
-          <h2 className="text-base font-semibold">Zing encountered an interface error</h2>
+          <h2 className="text-base font-semibold">
+            {tSafe("errorBoundary.title", "Zing encountered an interface error")}
+          </h2>
           <p className="mt-2 break-words font-mono text-xs text-[var(--text-secondary)]">
             {this.state.message}
           </p>
@@ -80,16 +92,16 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => this.setState({ hasError: false, message: "" })}
-              className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
             >
-              Try Recovering
+              {tSafe("errorBoundary.tryRecover", "Try Recovering")}
             </button>
             <button
               type="button"
               onClick={this.handleReload}
               className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-contrast)] transition-opacity hover:opacity-90"
             >
-              Reload Interface
+              {tSafe("errorBoundary.reloadInterface", "Reload Interface")}
             </button>
           </div>
         </div>

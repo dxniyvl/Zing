@@ -8,7 +8,9 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zing_core::engine::{DownloadEngine, EngineConfig};
-use zing_core::ipc_server::{dispatch_rpc, is_nmh_method_allowed, serve_named_pipe};
+use zing_core::ipc_server::{
+    dispatch_rpc, is_nmh_method_allowed, serve_named_pipe_for_test as serve_named_pipe,
+};
 use zing_ipc::{
     ClientKind, ConflictPolicy, ExtInterceptAction, ExtInterceptParams, PipeClient, ServerEvent,
 };
@@ -169,7 +171,7 @@ async fn nmh_pipe_security_boundaries_and_ephemeral_download_add() {
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let client = PipeClient::new(pipe_name);
+    let client = PipeClient::new_for_test(pipe_name);
 
     // NMH allowlist permits ext.intercept_download & download.add, never torrent.* / settings.* / open_torrent_inputs
     assert!(is_nmh_method_allowed("ext.intercept_download"));
@@ -224,13 +226,27 @@ async fn nmh_pipe_security_boundaries_and_ephemeral_download_add() {
         assert!(ow_err.to_string().contains("overwrite"));
     }
 
+    // NmhFirefox download.add must reject HTTP .torrent URLs (must go through prompt_dialog)
+    let tor_err = client
+        .call(
+            ClientKind::NmhFirefox,
+            "download.add",
+            json!({
+                "url": "https://example.test/private.torrent",
+                "start_mode": "paused"
+            }),
+        )
+        .await
+        .expect_err("NMH download.add must reject .torrent URL");
+    assert!(tor_err.to_string().contains("not permitted"));
+
     // Ephemeral session download.add from NmhFirefox redacts URL, headers, cookies & source_page_url in SQLite
     let add_res = client
         .call(
             ClientKind::NmhFirefox,
             "download.add",
             json!({
-                "url": "https://example.test/private.torrent?token=secret",
+                "url": "https://example.test/private.bin?token=secret",
                 "source_page_url": "https://private-tracker.test/secret",
                 "headers": { "Authorization": "Bearer topsecret" },
                 "cookies": [{ "name": "sid", "value": "cookie123", "domain": "example.test", "path": "/", "secure": true, "http_only": true }],
@@ -241,6 +257,22 @@ async fn nmh_pipe_security_boundaries_and_ephemeral_download_add() {
         .await
         .expect("ephemeral add from Firefox NMH");
     let item_id = add_res["item"]["id"].as_str().expect("item id").to_string();
+
+    // ext.intercept_download with magnet: and ui_behavior='auto_start' must still prompt, never auto-start
+    let auto_mag = client
+        .call(
+            ClientKind::NmhFirefox,
+            "ext.intercept_download",
+            json!({
+                "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=AutoStartBlocked",
+                "ui_behavior": "auto_start"
+            }),
+        )
+        .await
+        .expect("ext.intercept_download magnet auto_start");
+    assert_eq!(auto_mag["action"], "take_over");
+    assert_eq!(auto_mag["reason"], "torrent_prompt");
+    assert!(auto_mag["download_id"].is_null());
 
     shutdown.cancel();
     let _ = srv.await;

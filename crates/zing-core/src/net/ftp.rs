@@ -202,6 +202,12 @@ fn resolve_ftp_proxy(
     }
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Opens a TCP connection either directly or via a SOCKS5 tunnel (RFC 1928 + RFC 1929 auth),
 /// enforcing both `cancel` and `timeout`.
 async fn connect_tcp_maybe_via_socks5(
@@ -212,6 +218,7 @@ async fn connect_tcp_maybe_via_socks5(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<TcpStream, CoreError> {
+    let target_host = strip_ipv6_brackets(target_host);
     let Some(proxy_cfg) = socks5_proxy else {
         let tcp = run_cancellable_io(
             cancel,
@@ -224,11 +231,12 @@ async fn connect_tcp_maybe_via_socks5(
         return Ok(tcp);
     };
 
+    let proxy_host = strip_ipv6_brackets(proxy_cfg.host.as_str());
     let mut stream = run_cancellable_io(
         cancel,
         timeout,
         "FTP SOCKS5 proxy connect failed",
-        TcpStream::connect((proxy_cfg.host.as_str(), proxy_cfg.port)),
+        TcpStream::connect((proxy_host, proxy_cfg.port)),
     )
     .await?;
     configure_ftp_tcp_socket(&stream);
@@ -407,6 +415,7 @@ impl FtpSession {
         let is_ftps = url.scheme().eq_ignore_ascii_case("ftps");
         let host = url
             .host_str()
+            .map(strip_ipv6_brackets)
             .ok_or_else(|| CoreError::InvalidUrl("FTP URL missing host".to_string()))?
             .to_string();
         let default_port = if is_ftps { 990 } else { 21 };
@@ -579,36 +588,53 @@ impl FtpSession {
         Ok(())
     }
 
-    async fn read_reply(&mut self, cancel: &CancellationToken) -> Result<(u16, String), CoreError> {
-        const MAX_FTP_REPLY_BYTES: usize = 64 * 1024;
-        const MAX_FTP_REPLY_LINES: usize = 512;
-
-        let mut first_line = String::new();
+    async fn read_bounded_line(
+        &mut self,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+        context: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let mut buf = Vec::new();
         let timeout = self.io_timeout;
-        let n = run_cancellable_io(
-            cancel,
-            timeout,
-            "FTP control read failed",
-            self.reader.read_line(&mut first_line),
-        )
-        .await?;
+        let read_fut = async {
+            let mut limited = (&mut self.reader).take((max_bytes + 1) as u64);
+            limited.read_until(b'\n', &mut buf).await
+        };
+        let n = run_cancellable_io(cancel, timeout, context, read_fut).await?;
         if n == 0 {
-            return Err(CoreError::Network("FTP control channel closed".to_string()));
+            return Ok(None);
         }
-        if first_line.len() > MAX_FTP_REPLY_BYTES {
+        if buf.len() > max_bytes {
             return Err(CoreError::Ftp(
                 "FTP control reply exceeded 64 KiB safety limit".to_string(),
             ));
         }
+        let line = String::from_utf8(buf).map_err(|_| {
+            CoreError::Ftp("FTP control reply contained invalid UTF-8".to_string())
+        })?;
+        Ok(Some(line))
+    }
+
+    async fn read_reply(&mut self, cancel: &CancellationToken) -> Result<(u16, String), CoreError> {
+        const MAX_FTP_REPLY_BYTES: usize = 64 * 1024;
+        const MAX_FTP_REPLY_LINES: usize = 512;
+
+        let Some(first_line) = self
+            .read_bounded_line(MAX_FTP_REPLY_BYTES, cancel, "FTP control read failed")
+            .await?
+        else {
+            return Err(CoreError::Network("FTP control channel closed".to_string()));
+        };
         let trimmed = first_line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
+        let Some(code_str) = trimmed.get(..3) else {
             return Err(CoreError::Ftp(format!("malformed FTP reply: {trimmed}")));
-        }
-        let code = trimmed[..3]
+        };
+        let code = code_str
             .parse::<u16>()
             .map_err(|_| CoreError::Ftp(format!("invalid FTP status code: {trimmed}")))?;
 
-        let mut body = trimmed[3..].trim_start_matches([' ', '-']).to_string();
+        let rest = trimmed.get(3..).unwrap_or("");
+        let mut body = rest.trim_start_matches([' ', '-']).to_string();
         // Multi-line FTP reply continues until `<code> <text>`
         if trimmed.as_bytes().get(3) == Some(&b'-') {
             let end_prefix = format!("{code} ");
@@ -620,17 +646,18 @@ impl FtpSession {
                         "FTP multi-line reply exceeded 512-line safety limit".to_string(),
                     ));
                 }
-                let mut line = String::new();
-                let r = run_cancellable_io(
-                    cancel,
-                    timeout,
-                    "FTP multi-line reply read failed",
-                    self.reader.read_line(&mut line),
-                )
-                .await?;
-                if r == 0 {
-                    break;
+                let remaining = MAX_FTP_REPLY_BYTES.saturating_sub(body.len());
+                if remaining == 0 {
+                    return Err(CoreError::Ftp(
+                        "FTP multi-line reply exceeded 64 KiB safety limit".to_string(),
+                    ));
                 }
+                let Some(line) = self
+                    .read_bounded_line(remaining, cancel, "FTP multi-line reply read failed")
+                    .await?
+                else {
+                    break;
+                };
                 if body.len().saturating_add(line.len()) > MAX_FTP_REPLY_BYTES {
                     return Err(CoreError::Ftp(
                         "FTP multi-line reply exceeded 64 KiB safety limit".to_string(),
@@ -1166,6 +1193,7 @@ async fn download_ftp_with_options_and_session(
     const FTP_WRITE_SLAB_BYTES: usize = 256 * 1024;
     let mut read_buf = vec![0u8; FTP_BUF_BYTES];
     let mut write_slab = Vec::with_capacity(FTP_WRITE_SLAB_BYTES);
+    let persisted_offset = Arc::new(std::sync::atomic::AtomicU64::new(offset));
 
     // Run periodic SQLite checkpointing in the background so DB roundtrips never stall socket reads.
     let ckpt_cancel = CancellationToken::new();
@@ -1173,7 +1201,7 @@ async fn download_ftp_with_options_and_session(
         let db = cp.db.clone();
         let download_id = cp.download_id;
         let interval_dur = cp.interval.max(Duration::from_millis(200));
-        let tel_c = telemetry.clone();
+        let persisted_c = persisted_offset.clone();
         let tok = ckpt_cancel.clone();
         tokio::spawn(async move {
             let mut last_saved = u64::MAX;
@@ -1185,7 +1213,7 @@ async fn download_ftp_with_options_and_session(
                     biased;
                     _ = tok.cancelled() => break,
                     _ = ticker.tick() => {
-                        let cur = tel_c.downloaded_bytes.load(Ordering::Relaxed);
+                        let cur = persisted_c.load(Ordering::Acquire);
                         if cur != last_saved {
                             let _ = db.update_downloaded_bytes_async(download_id, cur).await;
                             last_saved = cur;
@@ -1214,6 +1242,7 @@ async fn download_ftp_with_options_and_session(
         *slab = returned_buf;
         write_res.map_err(CoreError::Io)?;
         *off += len as u64;
+        persisted_offset.store(*off, Ordering::Release);
         telemetry.downloaded_bytes.store(*off, Ordering::Relaxed);
         Ok(())
     };
@@ -1780,7 +1809,7 @@ fn parse_epsv_port(reply: &str) -> Option<u16> {
     let start = reply.find("|||")? + 3;
     let rest = &reply[start..];
     let end = rest.find('|')?;
-    rest[..end].parse::<u16>().ok()
+    rest[..end].parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 fn parse_pasv_addr(reply: &str) -> Option<SocketAddr> {
@@ -1795,6 +1824,9 @@ fn parse_pasv_addr(reply: &str) -> Option<SocketAddr> {
     }
     let ip = IpAddr::V4(Ipv4Addr::new(nums[0], nums[1], nums[2], nums[3]));
     let port = ((nums[4] as u16) << 8) | (nums[5] as u16);
+    if port == 0 {
+        return None;
+    }
     Some(SocketAddr::new(ip, port))
 }
 
@@ -1850,5 +1882,61 @@ mod tests {
 
         assert!(validate_ftp_arg("alice\r\nPASS injected", "username").is_err());
         assert!(validate_ftp_arg("file\nRETR other", "path").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_reply_rejects_multibyte_utf8_banner_without_panicking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = sock.write_all("\u{1F600}\r\n".as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let url = Url::parse(&format!("ftp://{addr}/file.bin")).expect("url");
+        let err = probe_ftp(&url, FtpMode::Passive, None, None)
+            .await
+            .expect_err("multibyte banner must fail cleanly");
+        assert!(matches!(err, CoreError::Ftp(_)), "unexpected error: {err:?}");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_reply_rejects_oversized_128kib_banner_without_unbounded_allocation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut banner = Vec::with_capacity(128 * 1024 + 8);
+            banner.extend_from_slice(b"220 ");
+            banner.resize(128 * 1024 + 4, b'A');
+            banner.extend_from_slice(b"\r\n");
+            let _ = sock.write_all(&banner).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let url = Url::parse(&format!("ftp://{addr}/file.bin")).expect("url");
+        let err = probe_ftp(&url, FtpMode::Passive, None, None)
+            .await
+            .expect_err("128 KiB banner must be rejected");
+        assert!(
+            matches!(err, CoreError::Ftp(ref msg) if msg.contains("64 KiB")),
+            "unexpected error: {err:?}"
+        );
+        let _ = server.await;
+    }
+
+    #[test]
+    fn ipv6_brackets_stripped_and_port_zero_rejected_in_epsv_pasv() {
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("example.com"), "example.com");
+        assert!(ServerName::try_from(strip_ipv6_brackets("[::1]").to_string()).is_ok());
+        assert_eq!(parse_epsv_port("229 Entering Extended Passive Mode (|||0|)"), None);
+        assert_eq!(
+            parse_epsv_port("229 Entering Extended Passive Mode (|||2121|)"),
+            Some(2121)
+        );
+        assert_eq!(parse_pasv_addr("227 Entering Passive Mode (127,0,0,1,0,0)"), None);
     }
 }

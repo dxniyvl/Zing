@@ -29,7 +29,9 @@ use crate::engine::segment::{
 use crate::engine::telemetry::ActiveTelemetry;
 use crate::error::CoreError;
 use crate::limiter::HierarchicalLimiter;
-use crate::link_refresh::verify_canary_integrity;
+use crate::link_refresh::{
+    select_orphan_prefix_canary_ranges, verify_canary_integrity, verify_canary_ranges,
+};
 use crate::net::ftp::{
     FtpCheckpoint, FtpSession, download_ftp_segmented, download_ftp_with_session,
     probe_ftp_with_session,
@@ -265,6 +267,17 @@ async fn run_download_supervisor_impl(
             let target_dir = PathBuf::from(&rec.summary.save_dir);
             let desired_name = rec.summary.filename.clone();
             let policy = rec.conflict_policy;
+            if let Err(err) = ensure_no_active_overwrite_conflict(
+                &db,
+                &target_dir,
+                &desired_name,
+                policy,
+                id,
+            )
+            .await
+            {
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
             let claimed = match tokio::task::spawn_blocking(move || {
                 claim_target_path(&target_dir, &desired_name, policy)
             })
@@ -319,7 +332,9 @@ async fn run_download_supervisor_impl(
                 }
             }
             let _ = tokio::fs::create_dir_all(to_windows_extended_path(&new_scratch)).await;
-            let _ = db.upsert_download_async(rec.clone()).await;
+            if matches!(db.update_download_if_exists_async(rec.clone()).await, Ok(false)) {
+                return (rec.summary.clone(), DownloadState::Paused);
+            }
         }
 
         let part_path = PathBuf::from(&rec.part_path);
@@ -361,8 +376,9 @@ async fn run_download_supervisor_impl(
                 // so `retry()` recognizes `media_scratch_exists && part_exists` (`is_resume = true`).
                 let scratch_dir = PathBuf::from(&rec.summary.save_dir)
                     .join(format!(".zing_{}", rec.summary.id));
-                let has_partial_files =
-                    std::fs::read_dir(to_windows_extended_path(&scratch_dir))
+                let scratch_dir_check = scratch_dir.clone();
+                let has_partial_files = tokio::task::spawn_blocking(move || {
+                    std::fs::read_dir(to_windows_extended_path(&scratch_dir_check))
                         .ok()
                         .is_some_and(|mut it| {
                             it.any(|entry| {
@@ -371,7 +387,10 @@ async fn run_download_supervisor_impl(
                                     .and_then(|e| e.file_name().into_string().ok())
                                     .is_some_and(|name| !name.starts_with(".zing_cookies_"))
                             })
-                        });
+                        })
+                })
+                .await
+                .unwrap_or(false);
                 if !has_partial_files {
                     if claimed_fresh
                         && tokio::fs::metadata(to_windows_extended_path(&part_path))
@@ -414,6 +433,17 @@ async fn run_download_supervisor_impl(
                 let target_dir = PathBuf::from(&rec.summary.save_dir);
                 let desired_name = rec.summary.filename.clone();
                 let policy = rec.conflict_policy;
+                if let Err(err) = ensure_no_active_overwrite_conflict(
+                    &db,
+                    &target_dir,
+                    &desired_name,
+                    policy,
+                    id,
+                )
+                .await
+                {
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
                 let claimed = match tokio::task::spawn_blocking(move || {
                     claim_target_path(&target_dir, &desired_name, policy)
                 })
@@ -473,7 +503,9 @@ async fn run_download_supervisor_impl(
                     crate::storage::file::to_windows_extended_path(&scratch_dir),
                 )
                 .await;
-                let _ = db.upsert_download_async(rec.clone()).await;
+                if matches!(db.update_download_if_exists_async(rec.clone()).await, Ok(false)) {
+                    return (rec.summary.clone(), DownloadState::Paused);
+                }
             }
 
             let part_path = PathBuf::from(&rec.part_path);
@@ -579,24 +611,29 @@ async fn run_download_supervisor_impl(
                             | CoreError::InvalidUrl(_)
                             | CoreError::FileConflict { .. }
                     );
+                    let scratch_dir_check = scratch_dir.clone();
                     let has_cached_segments = !non_resumable_err
-                        && std::fs::read_dir(
-                            crate::storage::file::to_windows_extended_path(&scratch_dir),
-                        )
-                        .ok()
-                        .is_some_and(|mut it| {
-                            it.any(|entry| {
-                                entry.ok().is_some_and(|e| {
-                                    let is_seg = e
-                                        .file_name()
-                                        .to_str()
-                                        .is_some_and(|n| {
-                                            n.ends_with(".bin") || n.ends_with(".tmp")
-                                        });
-                                    is_seg && e.metadata().is_ok_and(|m| m.len() > 0)
+                        && tokio::task::spawn_blocking(move || {
+                            std::fs::read_dir(
+                                crate::storage::file::to_windows_extended_path(&scratch_dir_check),
+                            )
+                            .ok()
+                            .is_some_and(|mut it| {
+                                it.any(|entry| {
+                                    entry.ok().is_some_and(|e| {
+                                        let is_seg = e
+                                            .file_name()
+                                            .to_str()
+                                            .is_some_and(|n| {
+                                                n.ends_with(".bin") || n.ends_with(".tmp")
+                                            });
+                                        is_seg && e.metadata().is_ok_and(|m| m.len() > 0)
+                                    })
                                 })
                             })
-                        });
+                        })
+                        .await
+                        .unwrap_or(false);
                     if !has_cached_segments {
                         if claimed_fresh
                             && tokio::fs::metadata(
@@ -702,47 +739,9 @@ async fn run_download_supervisor_impl(
     };
     let eff_proxy = active_proxy_owned.as_ref();
 
-    // Validate resume invariants before touching `.zingpart`
-    if is_resume && rec.summary.downloaded_bytes > 0 {
-        if let Err(err) = validate_resume_metadata(&rec.summary, &probe) {
-            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
-        }
-        if probe.total_bytes.is_some() {
-            if !probe.resumable {
-                let err = CoreError::RemoteFileChanged {
-                    expected: "Accept-Ranges: bytes".to_string(),
-                    actual: "non-resumable endpoint".to_string(),
-                };
-                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
-            }
-            if !has_strong_resume_validator(&probe)
-                && !rec.part_path.is_empty()
-                && Url::parse(&probe.final_url)
-                    .ok()
-                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
-            {
-                let segs = db.load_segments_async(id).await.unwrap_or_default();
-                if let Err(err) = verify_canary_integrity(
-                    &client,
-                    &probe.final_url,
-                    &rec.headers,
-                    &rec.cookies,
-                    eff_proxy,
-                    Some(&vault),
-                    Path::new(&rec.part_path),
-                    &segs,
-                    rec.summary.downloaded_bytes,
-                )
-                .await
-                {
-                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
-                }
-            }
-        }
-    }
-
     // Strip sensitive origin headers & host-only cookies if probing redirected cross-origin or
-    // downgraded HTTPS -> HTTP so secrets are never forwarded to third-party CDNs or cleartext HTTP.
+    // downgraded HTTPS -> HTTP so secrets are never forwarded to third-party CDNs or cleartext HTTP
+    // (including during canary range verification).
     let origin_changed = match (Url::parse(&rec.summary.url), Url::parse(&probe.final_url)) {
         (Ok(a), Ok(b)) => {
             !a.scheme().eq_ignore_ascii_case(b.scheme())
@@ -756,6 +755,53 @@ async fn run_download_supervisor_impl(
         rec.headers
             .retain(|k, _| !zing_ipc::is_sensitive_header_name(k));
         rec.cookies.retain(|c| !c.domain.trim().is_empty());
+    }
+
+    // Validate resume invariants before touching `.zingpart`
+    if is_resume && rec.summary.downloaded_bytes > 0 {
+        if let Err(err) = validate_resume_metadata(&rec.summary, &probe) {
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
+        if probe.total_bytes.is_some() {
+            if !probe.resumable {
+                let err = CoreError::RemoteFileChanged {
+                    expected: "Accept-Ranges: bytes".to_string(),
+                    actual: "non-resumable endpoint".to_string(),
+                };
+                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+            }
+            if !has_matching_strong_resume_validator(&rec.summary, &probe)
+                && !rec.part_path.is_empty()
+                && Url::parse(&probe.final_url)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+            {
+                let segs = db.load_segments_async(id).await.unwrap_or_default();
+                let part_meta_len = tokio::fs::metadata(to_windows_extended_path(Path::new(&rec.part_path)))
+                    .await
+                    .ok()
+                    .map(|m| m.len());
+                if probe
+                    .total_bytes
+                    .is_some_and(|total| validate_persisted_segments(&segs, total, part_meta_len).is_ok())
+                    && let Err(err) = verify_canary_integrity(
+                        &client,
+                        &probe.final_url,
+                        &rec.headers,
+                        &rec.cookies,
+                        eff_proxy,
+                        Some(&vault),
+                        Path::new(&rec.part_path),
+                        &segs,
+                        rec.summary.downloaded_bytes,
+                        rec.summary.total_bytes,
+                    )
+                    .await
+                {
+                    return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                }
+            }
+        }
     }
 
     // Populate probed metadata on fresh start (while respecting explicit filename/category overrides)
@@ -803,22 +849,16 @@ async fn run_download_supervisor_impl(
         let desired_name = rec.summary.filename.clone();
         let policy = rec.conflict_policy;
 
-        if policy == zing_ipc::ConflictPolicy::Overwrite {
-            let candidate_final = target_dir.join(&desired_name);
-            let candidate_part = part_path_for(&candidate_final);
-            if db
-                .has_non_completed_by_part_path_async(
-                    candidate_part.to_string_lossy().into_owned(),
-                    id,
-                )
-                .await
-                .unwrap_or(false)
-            {
-                let err = CoreError::FileConflict {
-                    path: candidate_final.to_string_lossy().into_owned(),
-                };
-                return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
-            }
+        if let Err(err) = ensure_no_active_overwrite_conflict(
+            &db,
+            &target_dir,
+            &desired_name,
+            policy,
+            id,
+        )
+        .await
+        {
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
         }
 
         let claimed = match tokio::task::spawn_blocking(move || {
@@ -870,6 +910,27 @@ async fn run_download_supervisor_impl(
                         };
                         return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
                     }
+                    if probe.total_bytes.is_some()
+                        && !has_matching_strong_resume_validator(&prior.summary, &probe)
+                        && Url::parse(&probe.final_url)
+                            .ok()
+                            .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+                        && let Err(err) = verify_canary_integrity(
+                            &client,
+                            &probe.final_url,
+                            &rec.headers,
+                            &rec.cookies,
+                            eff_proxy,
+                            Some(&vault),
+                            Path::new(&rec.part_path),
+                            &prior_spans,
+                            prior.summary.downloaded_bytes,
+                            prior.summary.total_bytes,
+                        )
+                        .await
+                    {
+                        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+                    }
                 }
                 if !prior_spans.is_empty() {
                     let dl: u64 = prior_spans.iter().map(|s| s.downloaded_bytes).sum();
@@ -878,6 +939,7 @@ async fn run_download_supervisor_impl(
                 } else if prior.summary.downloaded_bytes > 0 {
                     rec.summary.downloaded_bytes = prior.summary.downloaded_bytes;
                 }
+                let _ = db.detach_part_path_async(prior.summary.id).await;
             } else if probe.resumable
                 && let Some(total) = rec.summary.total_bytes
                 && existing_part_len > 0
@@ -891,7 +953,8 @@ async fn run_download_supervisor_impl(
                     total,
                     max_connections_live.load(Ordering::Relaxed),
                 );
-                match verify_canary_integrity(
+                let orphan_ranges = select_orphan_prefix_canary_ranges(existing_part_len);
+                match verify_canary_ranges(
                     &client,
                     &probe.final_url,
                     &rec.headers,
@@ -899,8 +962,8 @@ async fn run_download_supervisor_impl(
                     eff_proxy,
                     Some(&vault),
                     Path::new(&rec.part_path),
-                    &candidate_spans,
-                    existing_part_len,
+                    &orphan_ranges,
+                    Some(total),
                 )
                 .await
                 {
@@ -915,12 +978,14 @@ async fn run_download_supervisor_impl(
                             "orphan .zingpart prefix failed canary integrity check under ResumeExisting; truncating and restarting from byte 0"
                         );
                         effective_resume = false;
+                        claimed_file = None;
                         existing_part_len = 0;
                         rec.summary.downloaded_bytes = 0;
                     }
                 }
             } else {
                 effective_resume = false;
+                claimed_file = None;
                 existing_part_len = 0;
                 rec.summary.downloaded_bytes = 0;
             }
@@ -930,12 +995,22 @@ async fn run_download_supervisor_impl(
         }
     }
 
-    if let Err(err) = db.upsert_download_async(rec.clone()).await {
-        drop(claimed_file);
-        if claimed_fresh && !rec.part_path.is_empty() {
-            let _ = tokio::fs::remove_file(to_windows_extended_path(Path::new(&rec.part_path))).await;
+    match db.update_download_if_exists_async(rec.clone()).await {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(claimed_file);
+            if claimed_fresh && !rec.part_path.is_empty() {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(Path::new(&rec.part_path))).await;
+            }
+            return (rec.summary.clone(), DownloadState::Paused);
         }
-        return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        Err(err) => {
+            drop(claimed_file);
+            if claimed_fresh && !rec.part_path.is_empty() {
+                let _ = tokio::fs::remove_file(to_windows_extended_path(Path::new(&rec.part_path))).await;
+            }
+            return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
+        }
     }
     if let Some(ref spans) = adopted_segments {
         let _ = db
@@ -949,9 +1024,13 @@ async fn run_download_supervisor_impl(
     // into `Scanning` so checksum verification and antivirus scanning ALWAYS run!
     let pre_scanning_state: DownloadState = if probe.total_bytes == Some(0) {
         let pp = part_path.clone();
-        let prep_res = tokio::task::spawn_blocking(move || match claimed_file {
-            Some(f) => configure_part_file(f, Some(0), effective_resume),
-            None => prepare_part_file(&pp, Some(0), effective_resume),
+        let prep_res = tokio::task::spawn_blocking(move || {
+            let f = match claimed_file {
+                Some(f) => configure_part_file(f, Some(0), effective_resume)?,
+                None => prepare_part_file(&pp, Some(0), effective_resume)?,
+            };
+            clear_sparse_flag(&f);
+            Ok::<_, CoreError>(f)
         })
         .await;
         match prep_res {
@@ -1013,6 +1092,7 @@ async fn run_download_supervisor_impl(
 
         if !is_ftp_scheme && !use_segmented {
             effective_resume = false;
+            claimed_file = None;
             rec.summary.resumable = false;
             rec.summary.downloaded_bytes = 0;
             telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
@@ -1039,7 +1119,8 @@ async fn run_download_supervisor_impl(
                         claimed_file = None;
                         rec.summary.downloaded_bytes = 0;
                         telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
-                        let _ = db.upsert_download_async(rec.clone()).await;
+                        let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
+                        let _ = db.update_download_if_exists_async(rec.clone()).await;
                     }
                 }
             } else if rec.summary.downloaded_bytes > 0
@@ -1053,7 +1134,8 @@ async fn run_download_supervisor_impl(
                 claimed_file = None;
                 rec.summary.downloaded_bytes = 0;
                 telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
-                let _ = db.upsert_download_async(rec.clone()).await;
+                let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
+                let _ = db.update_download_if_exists_async(rec.clone()).await;
             }
         } else if effective_resume && use_segmented {
             let total_bytes = rec.summary.total_bytes.unwrap_or(0);
@@ -1075,7 +1157,8 @@ async fn run_download_supervisor_impl(
                     claimed_file = None;
                     rec.summary.downloaded_bytes = 0;
                     telemetry.downloaded_bytes.store(0, Ordering::Relaxed);
-                    let _ = db.upsert_download_async(rec.clone()).await;
+                    let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
+                    let _ = db.update_download_if_exists_async(rec.clone()).await;
                 }
             }
         }
@@ -1331,9 +1414,9 @@ async fn run_download_supervisor_impl(
 
                 rec.summary.downloaded_bytes = current_offset;
                 let file_clone = file.clone();
-                let sync_res = sync_file_data(file_clone).await;
+                let sync_res = sync_file_data_and_clear_sparse(file_clone, res.is_ok()).await;
                 if sync_res.is_ok() {
-                    let _ = db.upsert_download_async(rec.clone()).await;
+                    let _ = db.update_download_if_exists_async(rec.clone()).await;
                 }
                 match res {
                     Ok(()) => sync_res,
@@ -1388,7 +1471,7 @@ async fn run_download_supervisor_impl(
                     rec.summary.resumable = false;
                     rec.summary.downloaded_bytes = 0;
                     let _ = db.checkpoint_segments_async(id, 0, Vec::new()).await;
-                    let _ = db.upsert_download_async(rec.clone()).await;
+                    let _ = db.update_download_if_exists_async(rec.clone()).await;
                     let f_trunc = file.clone();
                     let _ = tokio::task::spawn_blocking(move || f_trunc.set_len(0)).await;
 
@@ -1408,7 +1491,8 @@ async fn run_download_supervisor_impl(
                     .await;
                     rec.summary.downloaded_bytes =
                         telemetry.downloaded_bytes.load(Ordering::Relaxed);
-                    let sync_res = sync_file_data(file.clone()).await;
+                    let sync_res =
+                        sync_file_data_and_clear_sparse(file.clone(), res.is_ok()).await;
                     match res {
                         Ok(()) => sync_res,
                         Err(e) => Err(e),
@@ -1461,7 +1545,7 @@ async fn run_download_supervisor_impl(
             )
             .await;
             rec.summary.downloaded_bytes = telemetry.downloaded_bytes.load(Ordering::Relaxed);
-            let sync_res = sync_file_data(file.clone()).await;
+            let sync_res = sync_file_data_and_clear_sparse(file.clone(), res.is_ok()).await;
             match res {
                 Ok(()) => sync_res,
                 Err(e) => Err(e),
@@ -1573,7 +1657,21 @@ async fn run_download_supervisor_impl(
     let final_path = PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
     let pp_fin = part_path.clone();
     let fp_fin = final_path.clone();
-    match tokio::task::spawn_blocking(move || finalize_part_file(&pp_fin, &fp_fin)).await {
+    let motw_url = rec.summary.url.clone();
+    let motw_ref = rec.summary.source_page_url.clone();
+    let motw_ephemeral = rec.ephemeral_session;
+    match tokio::task::spawn_blocking(move || {
+        finalize_part_file(&pp_fin, &fp_fin)?;
+        crate::storage::file::write_mark_of_the_web(
+            &fp_fin,
+            Some(&motw_url),
+            motw_ref.as_deref(),
+            motw_ephemeral,
+        );
+        Ok::<(), CoreError>(())
+    })
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             return transition_error(rec, &err, 1, &db, &telemetry, &events_tx).await;
@@ -1658,8 +1756,22 @@ fn is_weak_etag(etag: &str) -> bool {
     trimmed.starts_with("W/") || trimmed.starts_with("w/")
 }
 
-fn has_strong_resume_validator(probed: &zing_ipc::ProbeResult) -> bool {
-    probed.etag.as_deref().is_some_and(|e| !is_weak_etag(e)) || probed.last_modified.is_some()
+fn has_matching_strong_resume_validator(
+    stored: &DownloadSummary,
+    probed: &zing_ipc::ProbeResult,
+) -> bool {
+    let etag_matches = match (stored.etag.as_deref(), probed.etag.as_deref()) {
+        (Some(exp), Some(act)) if !is_weak_etag(exp) && !is_weak_etag(act) => exp == act,
+        _ => false,
+    };
+    let lm_matches = match (
+        stored.last_modified.as_deref(),
+        probed.last_modified.as_deref(),
+    ) {
+        (Some(exp), Some(act)) => exp == act,
+        _ => false,
+    };
+    etag_matches || lm_matches
 }
 
 fn validate_resume_metadata(
@@ -1747,11 +1859,49 @@ fn parse_retry_after(val: Option<&HeaderValue>) -> Option<Duration> {
     None
 }
 
+async fn ensure_no_active_overwrite_conflict(
+    db: &StateDb,
+    target_dir: &Path,
+    desired_name: &str,
+    policy: zing_ipc::ConflictPolicy,
+    self_id: Uuid,
+) -> Result<(), CoreError> {
+    if policy == zing_ipc::ConflictPolicy::Overwrite {
+        let candidate_final = target_dir.join(desired_name);
+        let candidate_part = part_path_for(&candidate_final);
+        if db
+            .has_non_completed_by_part_path_async(
+                candidate_part.to_string_lossy().into_owned(),
+                self_id,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            return Err(CoreError::FileConflict {
+                path: candidate_final.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 async fn sync_file_data(file: Arc<std::fs::File>) -> Result<(), CoreError> {
-    tokio::task::spawn_blocking(move || file.sync_data())
-        .await
-        .map_err(|e| CoreError::Internal(e.to_string()))?
-        .map_err(CoreError::Io)
+    sync_file_data_and_clear_sparse(file, false).await
+}
+
+async fn sync_file_data_and_clear_sparse(
+    file: Arc<std::fs::File>,
+    clear_sparse: bool,
+) -> Result<(), CoreError> {
+    tokio::task::spawn_blocking(move || {
+        if clear_sparse {
+            clear_sparse_flag(&file);
+        }
+        file.sync_data()
+    })
+    .await
+    .map_err(|e| CoreError::Internal(e.to_string()))?
+    .map_err(CoreError::Io)
 }
 
 fn build_prefix_resume_spans(
@@ -1866,6 +2016,8 @@ async fn run_segmented_transfer(
         retry_base_ms: cfg.retry_base_delay_ms,
         effective_max_conns: effective_max_conns.clone(),
         active_workers: active_workers.clone(),
+        worker_done: worker_done.clone(),
+        step_down_mu: std::sync::Mutex::new(()),
         transfer_started: Instant::now(),
         last_step_down_ms,
     });
@@ -1966,11 +2118,25 @@ async fn run_segmented_transfer(
 
     loop {
         if active_workers.load(Ordering::Acquire) == 0 {
+            if !internal_cancel.is_cancelled()
+                && !pool.all_complete()
+                && let Some(seg) = pool.acquire_next_segment()
+            {
+                spawn_one_worker(Some(seg));
+                continue;
+            }
             break;
         }
         tokio::select! {
             _ = worker_done.notified() => {
                 if active_workers.load(Ordering::Acquire) == 0 {
+                    if !internal_cancel.is_cancelled()
+                        && !pool.all_complete()
+                        && let Some(seg) = pool.acquire_next_segment()
+                    {
+                        spawn_one_worker(Some(seg));
+                        continue;
+                    }
                     break;
                 }
             }
@@ -2011,8 +2177,10 @@ async fn run_segmented_transfer(
                 if dl_bytes != last_checkpointed_bytes {
                     let spans = pool.snapshot_spans();
                     let snapshot_bytes: u64 = spans.iter().map(|s| s.downloaded_bytes).sum();
-                    let _ = db.checkpoint_segments_async(id, snapshot_bytes, spans).await;
-                    last_checkpointed_bytes = snapshot_bytes;
+                    if sync_file_data(file.clone()).await.is_ok() {
+                        let _ = db.checkpoint_segments_async(id, snapshot_bytes, spans).await;
+                        last_checkpointed_bytes = snapshot_bytes;
+                    }
                 }
             }
         }
@@ -2069,6 +2237,8 @@ struct SegmentWorkerShared {
     retry_base_ms: u64,
     effective_max_conns: Arc<AtomicU32>,
     active_workers: Arc<AtomicU32>,
+    worker_done: Arc<Notify>,
+    step_down_mu: std::sync::Mutex<()>,
     transfer_started: Instant,
     last_step_down_ms: Arc<AtomicU64>,
 }
@@ -2126,6 +2296,9 @@ async fn run_segment_worker(
             Ok(r) => r,
             Err(err) => {
                 if err.is_retryable() && attempt < max_retries {
+                    if let Some(host) = url.host_str() {
+                        crate::net::proxy::invalidate_dns_cache(host);
+                    }
                     attempt += 1;
                     sleep_backoff(attempt, retry_base_ms, cancel)
                         .await
@@ -2170,14 +2343,12 @@ async fn run_segment_worker(
                     );
                 }
                 let target = shared.effective_max_conns.load(Ordering::Acquire).clamp(1, 32);
-                if shared
-                    .active_workers
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        if cur > target { Some(cur - 1) } else { None }
-                    })
-                    .is_ok()
+                if let Ok(_sd_guard) = shared.step_down_mu.lock()
+                    && shared.active_workers.load(Ordering::Acquire) > target
                 {
                     shared.pool.requeue_segment(seg.clone());
+                    shared.active_workers.fetch_sub(1, Ordering::AcqRel);
+                    shared.worker_done.notify_one();
                     return Err(WorkerErr::SteppedDown);
                 }
             }
@@ -2209,6 +2380,9 @@ async fn run_segment_worker(
             }
             return Err(WorkerErr::Core(err));
         }
+
+        crate::link_refresh::validate_identity_content_encoding(resp.headers())
+            .map_err(WorkerErr::Core)?;
 
         // Validate `Content-Range` on every 206 response before writing any bytes.
         let cr_raw = resp
@@ -2261,14 +2435,15 @@ async fn run_segment_worker(
         loop {
             let next_item = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = finish_in_flight_write(
+                    let in_flight_ok = finish_in_flight_write(
                         &mut in_flight_write,
                         &mut in_flight_bytes,
                         &mut spare_slab,
                         seg,
                     )
-                    .await;
-                    if !slab.is_empty() {
+                    .await
+                    .is_ok();
+                    if in_flight_ok && !slab.is_empty() {
                         let _ = flush_slab_async(file, seg, slab).await;
                     }
                     return Err(WorkerErr::Core(CoreError::Cancelled));
@@ -2301,10 +2476,20 @@ async fn run_segment_worker(
                         }
                         let take = (chunk.len() as u64).min(remaining_allowed) as usize;
                         attempt = 0; // Reset retry budget only after actual forward progress
-                        limiter
-                            .acquire(take, cancel)
+                        if let Err(err) = limiter.acquire(take, cancel).await {
+                            let in_flight_ok = finish_in_flight_write(
+                                &mut in_flight_write,
+                                &mut in_flight_bytes,
+                                &mut spare_slab,
+                                seg,
+                            )
                             .await
-                            .map_err(WorkerErr::Core)?;
+                            .is_ok();
+                            if in_flight_ok && !slab.is_empty() {
+                                let _ = flush_slab_async(file, seg, slab).await;
+                            }
+                            return Err(WorkerErr::Core(err));
+                        }
 
                         bytes_since_tick += take as u64;
                         let elapsed = last_speed_tick.elapsed().as_secs_f64();
@@ -2563,6 +2748,9 @@ async fn run_single_stream_transfer(
                 Ok(r) => r,
                 Err(err) => {
                     if err.is_retryable() && attempt < cfg.max_retries {
+                        if let Some(host) = url.host_str() {
+                            crate::net::proxy::invalidate_dns_cache(host);
+                        }
                         attempt += 1;
                         sleep_backoff(attempt, cfg.retry_base_delay_ms, cancel).await?;
                         continue;
@@ -2737,7 +2925,7 @@ async fn transition_paused(
     telemetry.speed_bps.store(0, Ordering::Relaxed);
     telemetry.set_eta_seconds(None);
     telemetry.set_state(DownloadState::Paused);
-    (rec.summary, prev)
+    (rec.summary.clone(), prev)
 }
 
 async fn transition_error(
@@ -2749,7 +2937,12 @@ async fn transition_error(
     _events_tx: &broadcast::Sender<ServerEvent>,
 ) -> (DownloadSummary, DownloadState) {
     let prev = rec.summary.state;
-    let info = err.to_error_info(attempts);
+    let raw_info = err.to_error_info(attempts);
+    let info = if rec.ephemeral_session {
+        crate::storage::db::redact_error_for_ephemeral(&raw_info)
+    } else {
+        raw_info
+    };
     rec.summary.state = DownloadState::Error;
     rec.summary.error = Some(info.clone());
     rec.summary.active_connections = 0;
@@ -2762,7 +2955,7 @@ async fn transition_error(
     telemetry.speed_bps.store(0, Ordering::Relaxed);
     telemetry.set_eta_seconds(None);
     telemetry.set_state(DownloadState::Error);
-    (rec.summary, prev)
+    (rec.summary.clone(), prev)
 }
 
 async fn transition_completed(
@@ -2795,7 +2988,7 @@ async fn transition_completed(
     telemetry.speed_bps.store(0, Ordering::Relaxed);
     telemetry.set_eta_seconds(None);
     telemetry.set_state(DownloadState::Completed);
-    (rec.summary, prev)
+    (rec.summary.clone(), prev)
 }
 
 /// Adopts partial `.part` / segment scratch files from a prior interrupted media download
@@ -2851,5 +3044,151 @@ mod tests {
         );
         assert_eq!(parse_retry_after(Some(&HeaderValue::from_static("bogus"))), None);
         assert_eq!(parse_retry_after(None), None);
+    }
+
+    #[test]
+    fn strong_resume_validator_requires_matching_stored_and_probed_validators() {
+        let mut stored = DownloadSummary {
+            id: Uuid::now_v7(),
+            url: "https://example.com/a.bin".to_string(),
+            source_page_url: None,
+            filename: "a.bin".to_string(),
+            save_dir: ".".to_string(),
+            category: zing_ipc::CategoryKind::General,
+            queue_id: "main".to_string(),
+            state: DownloadState::Paused,
+            total_bytes: Some(1024),
+            downloaded_bytes: 512,
+            resumable: true,
+            max_connections: 4,
+            active_connections: 0,
+            speed_bps: 0,
+            eta_seconds: None,
+            speed_limit_bps: None,
+            source_kind: zing_ipc::SourceKind::Http,
+            etag: None,
+            last_modified: None,
+            expected_checksum: None,
+            error: None,
+            link_refresh_armed: false,
+            created_at_ms: 0,
+            completed_at_ms: None,
+            ephemeral_session: false,
+            torrent: None,
+        };
+        let mut probed = zing_ipc::ProbeResult {
+            final_url: "https://example.com/a.bin".to_string(),
+            filename: "a.bin".to_string(),
+            total_bytes: Some(1024),
+            resumable: true,
+            etag: Some("\"v2\"".to_string()),
+            last_modified: None,
+            content_type: None,
+            category: zing_ipc::CategoryKind::General,
+            disk_free_bytes: None,
+            duplicate_of_id: None,
+        };
+        assert!(!has_matching_strong_resume_validator(&stored, &probed));
+
+        stored.etag = Some("\"v2\"".to_string());
+        assert!(has_matching_strong_resume_validator(&stored, &probed));
+
+        stored.etag = Some("W/\"v2\"".to_string());
+        probed.etag = Some("W/\"v2\"".to_string());
+        assert!(!has_matching_strong_resume_validator(&stored, &probed));
+
+        stored.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string());
+        probed.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string());
+        assert!(has_matching_strong_resume_validator(&stored, &probed));
+    }
+
+    #[tokio::test]
+    async fn sync_file_data_and_clear_sparse_completes_without_error() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("single.zingpart");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open part file"),
+        );
+        sync_file_data_and_clear_sparse(file, true)
+            .await
+            .expect("sync and clear sparse");
+    }
+
+    #[tokio::test]
+    async fn ensure_no_active_overwrite_conflict_blocks_active_sibling_part_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = StateDb::open_with_save_dir(&dir.path().join("state.db"), dir.path()).expect("db");
+        let existing_id = Uuid::now_v7();
+        let part_path = part_path_for(&dir.path().join("video.mp4"));
+        let existing = crate::storage::db::PersistedDownload {
+            summary: DownloadSummary {
+                id: existing_id,
+                url: "https://example.com/video".to_string(),
+                source_page_url: None,
+                filename: "video.mp4".to_string(),
+                save_dir: dir.path().to_string_lossy().into_owned(),
+                category: zing_ipc::CategoryKind::Video,
+                queue_id: "main".to_string(),
+                state: DownloadState::Paused,
+                total_bytes: None,
+                downloaded_bytes: 128,
+                resumable: true,
+                max_connections: 4,
+                active_connections: 0,
+                speed_bps: 0,
+                eta_seconds: None,
+                speed_limit_bps: None,
+                source_kind: zing_ipc::SourceKind::YtDlp,
+                etag: None,
+                last_modified: None,
+                expected_checksum: None,
+                error: None,
+                link_refresh_armed: false,
+                created_at_ms: 0,
+                completed_at_ms: None,
+                ephemeral_session: false,
+                torrent: None,
+            },
+            headers: Default::default(),
+            cookies: Vec::new(),
+            proxy: None,
+            ftp_mode: Default::default(),
+            conflict_policy: zing_ipc::ConflictPolicy::Overwrite,
+            part_path: part_path.to_string_lossy().into_owned(),
+            explicit_save_dir: true,
+            explicit_category: false,
+            media_selection: None,
+            ephemeral_session: false,
+        };
+        db.upsert_download_async(existing).await.expect("upsert");
+
+        let other_id = Uuid::now_v7();
+        let err = ensure_no_active_overwrite_conflict(
+            &db,
+            dir.path(),
+            "video.mp4",
+            zing_ipc::ConflictPolicy::Overwrite,
+            other_id,
+        )
+        .await
+        .expect_err("must reject active sibling overwrite");
+        assert!(matches!(err, CoreError::FileConflict { .. }));
+
+        // Self-id is allowed
+        ensure_no_active_overwrite_conflict(
+            &db,
+            dir.path(),
+            "video.mp4",
+            zing_ipc::ConflictPolicy::Overwrite,
+            existing_id,
+        )
+        .await
+        .expect("self id allowed");
     }
 }

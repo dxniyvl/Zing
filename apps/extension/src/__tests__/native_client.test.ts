@@ -103,6 +103,23 @@ describe("@zing/extension NativeHostClient lifecycle & error classification", ()
     await expect(p3Promise).rejects.toBeInstanceOf(NativeHostError);
     expect(onDesktopClosed).toHaveBeenCalledTimes(1);
 
+    // 3b. Cold-start timeout RPC errors are classified as desktop_closed (not generic rpc_error)
+    const p3bPromise = nativeHost.call("ext.intercept_download", {}, 1000);
+    const req3b = port2.postMessage.mock.calls[2][0] as { id: string };
+    port2.emitMessage({
+      v: 1,
+      kind: "res",
+      id: req3b.id,
+      ok: false,
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "Zing desktop app RPC timed out after cold-start",
+        retryable: true,
+      },
+    });
+    await expect(p3bPromise).rejects.toMatchObject({ kind: "desktop_closed" });
+    expect(onDesktopClosed).toHaveBeenCalledTimes(2);
+
     // 4. Missing native host reported via chrome.runtime.lastError -> classified as host_missing
     (globalThis as unknown as { chrome?: unknown }).chrome = {
       runtime: { lastError: { message: "Specified native messaging host not found." } },

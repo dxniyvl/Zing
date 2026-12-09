@@ -78,7 +78,7 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
           <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1">
             {(
               [
-                { id: "system", label: t("settings.themeSystem"), Icon: Monitor },
+                { id: "system", label: t("settings.themeSystemShort"), Icon: Monitor },
                 { id: "dark", label: t("settings.themeDark"), Icon: Moon },
                 { id: "light", label: t("settings.themeLight"), Icon: Sun },
               ] as const
@@ -96,7 +96,7 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
                   }`}
                 >
                   <Icon className="h-3 w-3" strokeWidth={1.6} />
-                  <span className="truncate">{label.split(" ")[0]}</span>
+                  <span className="truncate">{label}</span>
                 </button>
               );
             })}
@@ -111,9 +111,9 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
           <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1">
             {(
               [
-                { id: "auto", label: "Mica", requiresWin11: true },
-                { id: "acrylic", label: "Acrylic", requiresWin11: true },
-                { id: "solid", label: "Solid", requiresWin11: false },
+                { id: "auto", label: t("settings.backdropMica"), requiresWin11: true },
+                { id: "acrylic", label: t("settings.backdropAcrylic"), requiresWin11: true },
+                { id: "solid", label: t("settings.backdropSolidShort"), requiresWin11: false },
               ] as const
             ).map(({ id, label, requiresWin11 }) => {
               const disabled = isWin10 && requiresWin11;
@@ -212,7 +212,7 @@ export const AppearancePopover: React.FC<AppearancePopoverProps> = ({
                   key={loc.code}
                   type="button"
                   onClick={() => onChangeLocale(loc.code)}
-                  className={`rounded-md border px-2 py-1 text-left text-[11px] font-medium transition-colors ${
+                  className={`rounded-md border px-2 py-1 text-start text-[11px] font-medium transition-colors ${
                     active
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
                       : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"

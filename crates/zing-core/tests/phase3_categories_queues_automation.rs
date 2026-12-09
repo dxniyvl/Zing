@@ -345,8 +345,13 @@ async fn batch_pattern_expansion_and_txt_ef2_roundtrip_download() {
         .map(|(idx, item)| Ef2Entry {
             url: item.url.clone(),
             referer: Some("https://example.com/gallery".to_string()),
+            cookies: None,
+            user_agent: None,
+            description: None,
             filename: Some(format!("batch_{idx:02}.bin")),
-            ..Default::default()
+            save_dir: None,
+            username: None,
+            password: None,
         })
         .collect();
     let ef2_text = export_ef2(&ef2_entries);
@@ -354,10 +359,10 @@ async fn batch_pattern_expansion_and_txt_ef2_roundtrip_download() {
     assert_eq!(imported, ef2_entries);
 
     let add_items: Vec<AddDownloadParams> = imported
-        .into_iter()
+        .iter()
         .map(|e| {
-            let mut p = AddDownloadParams::new(e.url);
-            p.filename_override = e.filename;
+            let mut p = AddDownloadParams::new(e.url.clone());
+            p.filename_override = e.filename.clone();
             p.start_mode = StartMode::Now;
             p
         })
@@ -458,6 +463,279 @@ async fn antivirus_scanner_handles_clean_and_quarantines_infected_files() {
         save_dir.join("infected_app.bin.zingpart.zingquarantine").exists(),
         "expected infected partial file to be quarantined"
     );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn pause_during_running_shutdown_queue_never_triggers_post_action() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("Downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let power = Arc::new(RecordingPowerExecutor::default());
+    let mut cfg = EngineConfig::new(db_path, save_dir);
+    cfg.scheduler_tick_ms = 10;
+    cfg.power_executor = power.clone();
+    let engine = DownloadEngine::new(cfg).expect("engine");
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "pause_race".to_string(),
+            name: "Pause Race Queue".to_string(),
+            max_concurrent: 2,
+            max_retries: 0,
+            speed_limit_bps: None,
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::Shutdown,
+            post_action_grace_secs: 0,
+            running: false,
+        })
+        .expect("upsert queue");
+
+    let mut p_fast = AddDownloadParams::new(server.url("/range/65536"));
+    p_fast.queue_id = "pause_race".to_string();
+    p_fast.start_mode = StartMode::Queue;
+    p_fast.filename_override = Some("fast.bin".to_string());
+    let fast_id = engine.add_download(p_fast).expect("add fast").id;
+
+    let mut p_slow = AddDownloadParams::new(server.url("/range/2097152"));
+    p_slow.queue_id = "pause_race".to_string();
+    p_slow.start_mode = StartMode::Queue;
+    p_slow.speed_limit_bps = Some(32 * 1024);
+    p_slow.max_connections = Some(2);
+    p_slow.filename_override = Some("slow.bin".to_string());
+    let slow_id = engine.add_download(p_slow).expect("add slow").id;
+
+    engine.start_queue("pause_race").await.expect("start queue");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let fast = engine.get_download(fast_id).expect("fast");
+        let slow = engine.get_download(slow_id).expect("slow");
+        if fast.state == DownloadState::Completed && slow.state == DownloadState::Downloading {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for fast complete & slow downloading");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    engine.pause(slow_id).await.expect("pause slow");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        power.actions().is_empty(),
+        "pausing active item in Shutdown queue must NEVER trigger post-queue power action: {:?}",
+        power.actions()
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn remove_and_move_active_download_never_trigger_spurious_shutdown() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("Downloads");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+
+    let power = Arc::new(RecordingPowerExecutor::default());
+    let mut cfg = EngineConfig::new(db_path, save_dir);
+    cfg.scheduler_tick_ms = 10;
+    cfg.power_executor = power.clone();
+    let engine = DownloadEngine::new(cfg).expect("engine");
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "rm_race".to_string(),
+            name: "Remove Race Queue".to_string(),
+            max_concurrent: 2,
+            max_retries: 0,
+            speed_limit_bps: None,
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::Shutdown,
+            post_action_grace_secs: 0,
+            running: false,
+        })
+        .expect("upsert rm_race");
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "other_q".to_string(),
+            name: "Other Queue".to_string(),
+            max_concurrent: 2,
+            max_retries: 0,
+            speed_limit_bps: None,
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::None,
+            post_action_grace_secs: 0,
+            running: false,
+        })
+        .expect("upsert other_q");
+
+    // Case 1: active item removed while 1 item already completed in Shutdown queue
+    let mut p_fast = AddDownloadParams::new(server.url("/range/65536"));
+    p_fast.queue_id = "rm_race".to_string();
+    p_fast.start_mode = StartMode::Queue;
+    p_fast.filename_override = Some("fast1.bin".to_string());
+    let fast1 = engine.add_download(p_fast).expect("add fast1").id;
+
+    let mut p_slow = AddDownloadParams::new(server.url("/range/2097152"));
+    p_slow.queue_id = "rm_race".to_string();
+    p_slow.start_mode = StartMode::Queue;
+    p_slow.speed_limit_bps = Some(32 * 1024);
+    p_slow.filename_override = Some("slow1.bin".to_string());
+    let slow1 = engine.add_download(p_slow).expect("add slow1").id;
+
+    engine.start_queue("rm_race").await.expect("start rm_race");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if engine.get_download(fast1).expect("fast1").state == DownloadState::Completed
+            && engine.get_download(slow1).expect("slow1").state == DownloadState::Downloading
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for case 1");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    engine.remove(slow1, true).await.expect("remove slow1");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        power.actions().is_empty(),
+        "removing active item in Shutdown queue must NEVER trigger post-queue power action: {:?}",
+        power.actions()
+    );
+
+    // Case 2: active item moved to another queue while 1 item already completed in Shutdown queue
+    let mut p_fast2 = AddDownloadParams::new(server.url("/range/65536"));
+    p_fast2.queue_id = "rm_race".to_string();
+    p_fast2.start_mode = StartMode::Queue;
+    p_fast2.filename_override = Some("fast2.bin".to_string());
+    let fast2 = engine.add_download(p_fast2).expect("add fast2").id;
+
+    let mut p_slow2 = AddDownloadParams::new(server.url("/range/2097152"));
+    p_slow2.queue_id = "rm_race".to_string();
+    p_slow2.start_mode = StartMode::Queue;
+    p_slow2.speed_limit_bps = Some(32 * 1024);
+    p_slow2.filename_override = Some("slow2.bin".to_string());
+    let slow2 = engine.add_download(p_slow2).expect("add slow2").id;
+
+    engine.start_queue("rm_race").await.expect("restart rm_race");
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if engine.get_download(fast2).expect("fast2").state == DownloadState::Completed
+            && engine.get_download(slow2).expect("slow2").state == DownloadState::Downloading
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2, "timed out waiting for case 2");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    engine
+        .move_download_to_queue_async(slow2, "other_q")
+        .await
+        .expect("move slow2");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        power.actions().is_empty(),
+        "moving active item out of Shutdown queue must NEVER trigger post-queue power action: {:?}",
+        power.actions()
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn post_queue_countdown_cancelled_on_queue_restart_and_new_download() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let power = Arc::new(RecordingPowerExecutor::default());
+    let db_path = tmp.path().join("state.db");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("save dir");
+    let mut cfg = EngineConfig::new(db_path, save_dir);
+    cfg.power_executor = power.clone();
+    cfg.scheduler_tick_ms = 25;
+    let engine = DownloadEngine::new(cfg).expect("create engine");
+
+    engine
+        .upsert_queue(QueueConfig {
+            id: "grace_q".to_string(),
+            name: "Grace Queue".to_string(),
+            max_concurrent: 2,
+            max_retries: 0,
+            speed_limit_bps: None,
+            schedule: ScheduleConfig::default(),
+            post_action: PostQueueAction::Shutdown,
+            post_action_grace_secs: 1,
+            running: false,
+        })
+        .expect("upsert grace_q");
+
+    // 1. Drain queue -> enters 1s grace countdown -> start_queue immediately cancels it.
+    let mut p1 = AddDownloadParams::new(server.url("/range/32768"));
+    p1.queue_id = "grace_q".to_string();
+    p1.start_mode = StartMode::Queue;
+    p1.filename_override = Some("g1.bin".to_string());
+    let d1 = engine.add_download(p1).expect("add d1").id;
+    engine.start_queue("grace_q").await.expect("start grace_q");
+    assert_eq!(
+        engine
+            .wait_for_terminal(d1, Duration::from_secs(10))
+            .await
+            .expect("d1 terminal")
+            .state,
+        DownloadState::Completed
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    engine
+        .start_queue("grace_q")
+        .await
+        .expect("restart grace_q cancels countdown");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        power.actions().is_empty(),
+        "start_queue must cancel pending post-queue countdown: {:?}",
+        power.actions()
+    );
+
+    // 2. Drain queue again -> immediately add_download in same queue cancels countdown.
+    let mut p2 = AddDownloadParams::new(server.url("/range/32768"));
+    p2.queue_id = "grace_q".to_string();
+    p2.start_mode = StartMode::Queue;
+    p2.filename_override = Some("g2.bin".to_string());
+    let d2 = engine.add_download(p2).expect("add d2").id;
+    engine
+        .start_queue("grace_q")
+        .await
+        .expect("start grace_q for d2");
+    assert_eq!(
+        engine
+            .wait_for_terminal(d2, Duration::from_secs(10))
+            .await
+            .expect("d2 terminal")
+            .state,
+        DownloadState::Completed
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut p3 = AddDownloadParams::new(server.url("/range/524288"));
+    p3.queue_id = "grace_q".to_string();
+    p3.start_mode = StartMode::Now;
+    p3.speed_limit_bps = Some(32 * 1024);
+    p3.filename_override = Some("g3.bin".to_string());
+    let d3 = engine.add_download(p3).expect("add d3").id;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        power.actions().is_empty(),
+        "add_download must cancel pending post-queue countdown: {:?}",
+        power.actions()
+    );
+    let _ = engine.remove(d3, true).await;
 
     engine.shutdown_graceful().await;
 }

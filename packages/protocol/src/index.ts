@@ -92,6 +92,7 @@ export interface CookieSpec {
   path: string;
   secure: boolean;
   http_only: boolean;
+  host_only?: boolean;
   expires_at_ms?: number | null;
 }
 
@@ -318,6 +319,7 @@ export interface ZipArchivePreview {
   is_zip64: boolean;
   comment: string;
   entries: ZipEntryInfo[];
+  preview_token?: string | null;
 }
 
 export interface CategoryRule {

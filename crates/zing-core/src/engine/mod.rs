@@ -44,8 +44,7 @@ use crate::net::probe::{
     infer_category, percent_decode, probe_url_with_context, sanitize_windows_filename,
 };
 use crate::net::proxy::{
-    build_http_client_with_proxy, build_http_client_with_proxy_and_roots,
-    build_http1_bulk_client_with_proxy_and_roots,
+    build_http_client_with_proxy_and_roots, build_http1_bulk_client_with_proxy_and_roots,
 };
 use crate::scheduler::{
     PowerActionExecutor, ScheduleDecision, WindowsPowerExecutor, active_window_key,
@@ -253,6 +252,14 @@ impl Drop for EphemeralSecrets {
 
 const PROMPT_SESSION_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING_PROMPT_SESSIONS: usize = 16;
+const ZIP_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(900);
+const MAX_ZIP_PREVIEW_CACHE: usize = 16;
+
+struct CachedZipPreview {
+    url: String,
+    entries: Vec<ZipEntryInfo>,
+    created_at: Instant,
+}
 
 /// Short-lived RAM-only browser headers & cookies stashed by `ext.open_add_dialog` so
 /// `AddDownloadModal` can submit or re-probe authenticated video pages without exposing raw
@@ -296,13 +303,34 @@ struct QueueRunStats {
 }
 
 struct RunningTask {
-    queue_id: String,
+    run_id: u64,
+    queue_id: Arc<Mutex<String>>,
     source_kind: SourceKind,
     cancel: CancellationToken,
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<()>>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
     item_limiter: Arc<TokenBucket>,
     max_connections: Arc<AtomicU32>,
     max_connections_notify: Arc<Notify>,
+}
+
+struct RunningTaskExitGuard {
+    inner_weak: std::sync::Weak<EngineInner>,
+    id: Uuid,
+    run_id: u64,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for RunningTaskExitGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner_weak.upgrade()
+            && let Ok(mut guard) = inner.running.lock()
+            && guard.get(&self.id).is_some_and(|t| t.run_id == self.run_id)
+        {
+            guard.remove(&self.id);
+        }
+        let _ = self.done_tx.send(true);
+    }
 }
 
 struct RuntimeSettings {
@@ -333,7 +361,9 @@ struct EngineInner {
     queue_limiters: Mutex<HashMap<String, Arc<TokenBucket>>>,
     active_ytdlp_global: Arc<AtomicU32>,
     active_ytdlp_queues: Mutex<HashMap<String, Arc<AtomicU32>>>,
+    next_run_id: AtomicU64,
     running: Mutex<HashMap<Uuid, RunningTask>>,
+    item_lifecycle_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     promote_lock: tokio::sync::Mutex<()>,
     active_telemetry: Arc<Mutex<HashMap<Uuid, Arc<ActiveTelemetry>>>>,
     queued_count: Arc<AtomicU32>,
@@ -366,6 +396,7 @@ struct EngineInner {
     torrent_preview_gen: AtomicU64,
     torrent_preview_cache: Arc<crate::torrent::preview::PreviewCache>,
     pending_torrent_selections: Mutex<HashMap<Uuid, (TorrentSelection, std::time::Instant)>>,
+    zip_previews: Mutex<HashMap<String, CachedZipPreview>>,
     idle_trim_seq: AtomicU64,
     shutdown: CancellationToken,
 }
@@ -541,7 +572,9 @@ impl DownloadEngine {
             queue_limiters: Mutex::new(initial_queue_limiters),
             active_ytdlp_global: Arc::new(AtomicU32::new(0)),
             active_ytdlp_queues: Mutex::new(HashMap::new()),
+            next_run_id: AtomicU64::new(1),
             running: Mutex::new(HashMap::new()),
+            item_lifecycle_locks: Mutex::new(HashMap::new()),
             promote_lock: tokio::sync::Mutex::new(()),
             active_telemetry,
             queued_count,
@@ -566,6 +599,7 @@ impl DownloadEngine {
             torrent_preview_gen: AtomicU64::new(0),
             torrent_preview_cache: Arc::new(crate::torrent::preview::PreviewCache::new()),
             pending_torrent_selections: Mutex::new(HashMap::new()),
+            zip_previews: Mutex::new(HashMap::new()),
             idle_trim_seq: AtomicU64::new(0),
             shutdown,
         });
@@ -838,10 +872,7 @@ impl DownloadEngine {
             .await;
         }
 
-        let client = match eff_proxy {
-            Some(ref p) => build_http_client_with_proxy(Some(p))?,
-            None => self.inner.client.clone(),
-        };
+        let client = self.inner.http_client_for_proxy(eff_proxy.as_ref())?;
         let vault = self.inner.db.vault()?;
         crate::media::probe_media_manifest(
             &client,
@@ -950,10 +981,7 @@ impl DownloadEngine {
     ) -> Result<ProbeResult, CoreError> {
         let rt_proxy = self.inner.default_proxy();
         let eff_proxy = proxy.or(rt_proxy.as_ref());
-        let client = match eff_proxy {
-            Some(p) => build_http_client_with_proxy(Some(p))?,
-            None => self.inner.client.clone(),
-        };
+        let client = self.inner.http_client_for_proxy(eff_proxy)?;
         let vault = self.inner.db.vault()?;
         let mut res = probe_url_with_context(
             &client,
@@ -1009,6 +1037,9 @@ impl DownloadEngine {
         let summary = rec.summary.clone();
         emit_item_added(&self.inner.events_tx, &summary);
 
+        if start_mode != StartMode::Paused {
+            self.inner.cancel_post_queue_action(&rec.summary.queue_id);
+        }
         if start_mode == StartMode::Now {
             self.inner.spawn_supervisor(rec, false, None)?;
         } else if start_mode == StartMode::Queue {
@@ -1165,18 +1196,13 @@ impl DownloadEngine {
 
     /// Pauses an active download cleanly, flushing disk buffers and SQLite segment offsets.
     pub async fn pause(&self, id: Uuid) -> Result<(), CoreError> {
-        let task = {
-            let mut guard = self
-                .inner
-                .running
-                .lock()
-                .map_err(|_| CoreError::Internal("running map poisoned".to_string()))?;
-            guard.remove(&id)
-        };
+        let life_lock = self.inner.lifecycle_lock(id);
+        let _life_guard = life_lock.lock().await;
+        self.pause_locked(id).await
+    }
 
-        if let Some(t) = task {
-            t.cancel.cancel();
-            let _ = t.handle.await;
+    async fn pause_locked(&self, id: Uuid) -> Result<(), CoreError> {
+        if self.inner.cancel_and_await_running_task(id).await {
             self.inner.maybe_teardown_idle_torrent_runtime().await;
             self.inner.scheduler_wake.notify_one();
             return Ok(());
@@ -1210,7 +1236,7 @@ impl DownloadEngine {
                 .db
                 .update_download_state_async(id, DownloadState::Paused, None, None)
                 .await?;
-            let mut updated = rec.summary;
+            let mut updated = rec.summary.clone();
             updated.state = DownloadState::Paused;
             emit_state_changed(&self.inner.events_tx, id, DownloadState::Queued, &updated);
         }
@@ -1241,6 +1267,7 @@ impl DownloadEngine {
                 to: DownloadState::Downloading,
             });
         }
+        self.cancel_post_queue_action(&rec.summary.queue_id);
         if rec.summary.state == DownloadState::Queued {
             self.inner.decrement_queued();
         }
@@ -1253,15 +1280,26 @@ impl DownloadEngine {
                 &PathBuf::from(&rec.summary.save_dir).join(format!(".zing_{}", rec.summary.id)),
             )
             .exists();
-        let is_resume = (rec.summary.downloaded_bytes > 0 || media_scratch_exists)
-            && !rec.part_path.is_empty()
+        let part_exists = !rec.part_path.is_empty()
             && crate::storage::file::to_windows_extended_path(Path::new(&rec.part_path)).exists();
+        let is_resume = compute_is_resume(
+            rec.summary.source_kind,
+            rec.summary.downloaded_bytes,
+            media_scratch_exists,
+            part_exists,
+        );
         self.inner.spawn_supervisor(rec, is_resume, None)
     }
 
     /// Async resume supporting `force == true` (start immediately bypassing queue cap)
     /// and `force == false` (enqueue cleanly respecting queue concurrency).
     pub async fn resume_async(&self, id: Uuid, force: bool) -> Result<(), CoreError> {
+        let life_lock = self.inner.lifecycle_lock(id);
+        let _life_guard = life_lock.lock().await;
+        self.resume_locked(id, force).await
+    }
+
+    async fn resume_locked(&self, id: Uuid, force: bool) -> Result<(), CoreError> {
         if self
             .inner
             .running
@@ -1285,6 +1323,7 @@ impl DownloadEngine {
                 to: DownloadState::Downloading,
             });
         }
+        self.cancel_post_queue_action(&rec.summary.queue_id);
 
         if !force {
             if rec.summary.state != DownloadState::Queued {
@@ -1324,8 +1363,12 @@ impl DownloadEngine {
             ))
             .await
             .unwrap_or(false);
-        let is_resume = ((rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists)
-            || (rec.summary.source_kind == SourceKind::Torrent && rec.summary.downloaded_bytes > 0);
+        let is_resume = compute_is_resume(
+            rec.summary.source_kind,
+            rec.summary.downloaded_bytes,
+            media_scratch_exists,
+            part_exists,
+        );
         self.inner
             .spawn_supervisor_async(rec, is_resume, None)
             .await
@@ -1383,17 +1426,32 @@ impl DownloadEngine {
             .db
             .update_download_queue_async(id, queue_id.to_string())
             .await?;
-        if let Ok(mut running) = self.inner.running.lock()
-            && let Some(task) = running.get_mut(&id)
+        let moved_queue_pair = if let Ok(running) = self.inner.running.lock()
+            && let Some(task) = running.get(&id)
+            && let Ok(mut q_guard) = task.queue_id.lock()
         {
-            task.queue_id = queue_id.to_string();
+            let old_q = std::mem::replace(&mut *q_guard, queue_id.to_string());
+            Some(old_q)
+        } else {
+            None
+        };
+        if let Some(old_q) = moved_queue_pair
+            && old_q != queue_id
+            && let Ok(mut stats) = self.inner.queue_run_stats.lock()
+        {
+            if let Some(old_entry) = stats.get_mut(&old_q) {
+                old_entry.paused = old_entry.paused.saturating_add(1);
+            }
+            if let Some(new_entry) = stats.get_mut(queue_id) {
+                new_entry.started = new_entry.started.saturating_add(1);
+            }
         }
         let mut summary = self
             .inner
             .db
             .load_download_async(id)
             .await?
-            .map(|r| r.summary)
+            .map(|r| r.summary.clone())
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
         emit_state_changed(&self.inner.events_tx, id, summary.state, &summary);
@@ -1416,10 +1474,22 @@ impl DownloadEngine {
         let now_ms = Utc::now().timestamp_millis();
         let watcher = LinkRefreshWatcherInfo {
             download_id: id,
-            source_page_url: rec.summary.source_page_url.clone(),
-            filename: rec.summary.filename.clone(),
+            source_page_url: if rec.ephemeral_session {
+                None
+            } else {
+                rec.summary.source_page_url.clone()
+            },
+            filename: if rec.ephemeral_session {
+                "ephemeral".to_string()
+            } else {
+                rec.summary.filename.clone()
+            },
             total_bytes: rec.summary.total_bytes,
-            etag: rec.summary.etag.clone(),
+            etag: if rec.ephemeral_session {
+                None
+            } else {
+                rec.summary.etag.clone()
+            },
             armed_at_ms: now_ms,
             expires_at_ms: now_ms + DEFAULT_REFRESH_TTL_MS,
         };
@@ -1439,12 +1509,22 @@ impl DownloadEngine {
         Ok(watcher)
     }
 
-    /// Returns all currently active (non-expired) expired-link refresh watchers.
+    /// Returns all currently active (non-expired, non-ephemeral) expired-link refresh watchers.
     pub fn list_refresh_watchers(&self) -> Vec<LinkRefreshWatcherInfo> {
         let now_ms = Utc::now().timestamp_millis();
+        let ephemeral_ids: std::collections::HashSet<Uuid> = self
+            .inner
+            .ephemeral_secrets
+            .lock()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default();
         if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
             guard.retain(|_, w| w.expires_at_ms > now_ms);
-            return guard.values().cloned().collect();
+            return guard
+                .values()
+                .filter(|w| !ephemeral_ids.contains(&w.download_id) && w.filename != "ephemeral")
+                .cloned()
+                .collect();
         }
         Vec::new()
     }
@@ -1471,6 +1551,42 @@ impl DownloadEngine {
         cookies: Option<Vec<CookieSpec>>,
         resume: bool,
     ) -> Result<DownloadSummary, CoreError> {
+        self.refresh_download_address_with_ephemeral_async(
+            id, new_url, headers, cookies, resume, false,
+        )
+        .await
+    }
+
+    /// Returns `true` if `id` is currently armed for browser link refresh with a live watcher.
+    pub async fn is_link_refresh_armed_async(&self, id: Uuid) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        let watcher_live = self
+            .inner
+            .refresh_watchers
+            .lock()
+            .ok()
+            .is_some_and(|g| g.get(&id).is_some_and(|w| w.expires_at_ms > now));
+        if !watcher_live {
+            return false;
+        }
+        self.inner
+            .db
+            .load_download_async(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.summary.link_refresh_armed)
+    }
+
+    pub async fn refresh_download_address_with_ephemeral_async(
+        &self,
+        id: Uuid,
+        new_url: Option<String>,
+        headers: Option<HashMap<String, String>>,
+        cookies: Option<Vec<CookieSpec>>,
+        resume: bool,
+        ephemeral_session: bool,
+    ) -> Result<DownloadSummary, CoreError> {
         let Some(raw_url) = new_url else {
             let _ = self.arm_link_refresh_async(id).await?;
             return self.get_download_async(id).await;
@@ -1485,29 +1601,56 @@ impl DownloadEngine {
             )));
         }
 
-        // Pause any active supervisor before validating and swapping URL.
-        let _ = self.pause(id).await;
+        let life_lock = self.inner.lifecycle_lock(id);
+        let (mut rec, segments) = {
+            let _life_guard = life_lock.lock().await;
+            let mut rec = self
+                .inner
+                .db
+                .load_download_async(id)
+                .await?
+                .ok_or(CoreError::NotFound(id))?;
+            self.inner.attach_ephemeral_secrets(&mut rec);
+            if ephemeral_session && !rec.ephemeral_session {
+                return Err(CoreError::InvalidUrl(
+                    "cannot refresh a persistent download from an incognito/ephemeral session"
+                        .to_string(),
+                ));
+            }
+            if rec.summary.downloaded_bytes == 0
+                && let Ok(old_parsed) = url::Url::parse(&rec.summary.url)
+                && old_parsed.origin() != parsed.origin()
+            {
+                return Err(CoreError::InvalidUrl(
+                    "cannot change download URL origin on a 0-byte download without canary verification"
+                        .to_string(),
+                ));
+            }
+            // Pause any active supervisor only after validation succeeds.
+            let _ = self.pause_locked(id).await;
+            // Re-load post-pause record so downloaded_bytes/state reflect flushed checkpoint.
+            let mut rec = self
+                .inner
+                .db
+                .load_download_async(id)
+                .await?
+                .ok_or(CoreError::NotFound(id))?;
+            self.inner.attach_ephemeral_secrets(&mut rec);
+            let segments = self.inner.db.load_segments_async(id).await?;
+            (rec, segments)
+        };
 
-        let mut rec = self
-            .inner
-            .db
-            .load_download_async(id)
-            .await?
-            .ok_or(CoreError::NotFound(id))?;
-        self.inner.attach_ephemeral_secrets(&mut rec);
-        let segments = self.inner.db.load_segments_async(id).await?;
+        let origin_changed = url::Url::parse(&rec.summary.url)
+            .ok()
+            .is_some_and(|old_parsed| {
+                !old_parsed.scheme().eq_ignore_ascii_case(parsed.scheme())
+                    || old_parsed.host_str().map(|h| h.to_ascii_lowercase())
+                        != parsed.host_str().map(|h| h.to_ascii_lowercase())
+                    || old_parsed.port_or_known_default() != parsed.port_or_known_default()
+            });
 
-        if rec.summary.downloaded_bytes == 0
-            && let Ok(old_parsed) = url::Url::parse(&rec.summary.url)
-            && old_parsed.origin() != parsed.origin()
-        {
-            return Err(CoreError::InvalidUrl(
-                "cannot change download URL origin on a 0-byte download without canary verification"
-                    .to_string(),
-            ));
-        }
-
-        // Merge fresh headers/cookies while keeping existing values for keys not replaced.
+        // Merge fresh headers/cookies while keeping existing values for keys not replaced,
+        // stripping old-origin sensitive headers & host-only cookies on cross-origin refresh.
         let mut effective_headers = if rec.ephemeral_session {
             self.inner
                 .ephemeral_secrets
@@ -1518,49 +1661,65 @@ impl DownloadEngine {
         } else {
             rec.headers.clone()
         };
+        if origin_changed {
+            effective_headers.retain(|k, _| !zing_ipc::is_sensitive_header_name(k));
+        }
         if let Some(new_h) = headers {
             for (k, v) in new_h {
                 effective_headers.insert(k, v);
             }
         }
-        let effective_cookies = if let Some(new_c) = cookies {
-            new_c
-        } else if rec.ephemeral_session {
-            self.inner
-                .ephemeral_secrets
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&id).map(|s| s.cookies.clone()))
-                .unwrap_or_default()
-        } else {
-            rec.cookies.clone()
+        let effective_cookies = match cookies {
+            Some(new_c) => new_c,
+            None => {
+                let mut inherited = if rec.ephemeral_session {
+                    self.inner
+                        .ephemeral_secrets
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&id).map(|s| s.cookies.clone()))
+                        .unwrap_or_default()
+                } else {
+                    rec.cookies.clone()
+                };
+                if origin_changed {
+                    inherited.retain(|c| !c.domain.trim().is_empty());
+                }
+                inherited
+            }
         };
 
         // Mandatory canary check against `.zingpart` whenever partial bytes exist on disk.
         let mut canary_verified = false;
-        if matches!(parsed.scheme(), "http" | "https")
-            && rec.summary.downloaded_bytes > 0
-            && !rec.part_path.is_empty()
-        {
-            let proxy = rec.proxy.clone().or_else(|| self.inner.default_proxy());
-            let client = match proxy.as_ref() {
-                Some(p) => build_http_client_with_proxy(Some(p))?,
-                None => self.inner.client.clone(),
-            };
-            let vault = self.inner.db.vault()?;
-            verify_canary_integrity(
-                &client,
-                &raw_url,
-                &effective_headers,
-                &effective_cookies,
-                proxy.as_ref(),
-                Some(&vault),
-                Path::new(&rec.part_path),
-                &segments,
-                rec.summary.downloaded_bytes,
-            )
-            .await?;
-            canary_verified = true;
+        if rec.summary.downloaded_bytes > 0 && !rec.part_path.is_empty() {
+            if !matches!(parsed.scheme(), "http" | "https") {
+                let same_origin_ftp = url::Url::parse(&rec.summary.url)
+                    .ok()
+                    .is_some_and(|old| old.origin() == parsed.origin());
+                if !same_origin_ftp {
+                    return Err(CoreError::InvalidUrl(
+                        "cannot refresh a partially downloaded file to a different FTP/FTPS origin without HTTP range canary verification".to_string(),
+                    ));
+                }
+            } else {
+                let proxy = rec.proxy.clone().or_else(|| self.inner.default_proxy());
+                let client = self.inner.http_client_for_proxy(proxy.as_ref())?;
+                let vault = self.inner.db.vault()?;
+                verify_canary_integrity(
+                    &client,
+                    &raw_url,
+                    &effective_headers,
+                    &effective_cookies,
+                    proxy.as_ref(),
+                    Some(&vault),
+                    Path::new(&rec.part_path),
+                    &segments,
+                    rec.summary.downloaded_bytes,
+                    rec.summary.total_bytes,
+                )
+                .await?;
+                canary_verified = true;
+            }
         }
 
         let prev_state = rec.summary.state;
@@ -1599,14 +1758,17 @@ impl DownloadEngine {
             rec.headers = effective_headers;
             rec.cookies = effective_cookies;
         }
-        self.inner.db.upsert_download_async(rec.clone()).await?;
+        let _life_guard = life_lock.lock().await;
+        if !self.inner.db.update_download_if_exists_async(rec.clone()).await? {
+            return Err(CoreError::NotFound(id));
+        }
 
         if let Ok(mut guard) = self.inner.refresh_watchers.lock() {
             guard.remove(&id);
         }
 
         if resume {
-            self.resume_async(id, true).await?;
+            self.resume_locked(id, true).await?;
         }
 
         let mut summary = self
@@ -1614,7 +1776,7 @@ impl DownloadEngine {
             .db
             .load_download_async(id)
             .await?
-            .map(|r| r.summary)
+            .map(|r| r.summary.clone())
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
         emit_state_changed(&self.inner.events_tx, id, prev_state, &summary);
@@ -1756,8 +1918,8 @@ impl DownloadEngine {
             });
         }
 
-        // 3. For magnet / .torrent prompt_dialog requests, notify UI rather than auto-starting
-        if is_torrent_intercept && params.ui_behavior == "prompt_dialog" {
+        // 3. For magnet / .torrent intercepts, always notify UI rather than auto-starting
+        if is_torrent_intercept {
             let prompt_input = redact_url_userinfo(&effective_url);
             let _ = self.inner.events_tx.send(ServerEvent::TorrentPromptRequested {
                 input: prompt_input,
@@ -1810,18 +1972,12 @@ impl DownloadEngine {
 
     /// Removes a download from SQLite and optionally deletes partial/completed files on disk.
     pub async fn remove(&self, id: Uuid, delete_files: bool) -> Result<(), CoreError> {
-        // Cancel and join any active supervisor first without emitting a spurious Paused transition.
-        let task = {
-            self.inner
-                .running
-                .lock()
-                .ok()
-                .and_then(|mut g| g.remove(&id))
-        };
-        if let Some(t) = task {
-            t.cancel.cancel();
-            let _ = t.handle.await;
-        }
+        let life_lock = self.inner.lifecycle_lock(id);
+        let life_guard = life_lock.lock().await;
+
+        // Cancel and join any active supervisor first while keeping `running` populated until
+        // `queue_run_stats` updates, preventing false scheduler drain triggers.
+        let _ = self.inner.cancel_and_await_running_task(id).await;
 
         if let Some(rec) = self.inner.db.load_download_async(id).await? {
             if rec.summary.state == DownloadState::Queued {
@@ -1897,6 +2053,13 @@ impl DownloadEngine {
                     Path::new(&rec.part_path),
                 ))
                 .await;
+                if delete_files {
+                    let q_path = PathBuf::from(format!("{}.zingquarantine", rec.part_path));
+                    let _ = tokio::fs::remove_file(crate::storage::file::to_windows_extended_path(
+                        &q_path,
+                    ))
+                    .await;
+                }
             }
             if delete_files
                 && rec.summary.source_kind != SourceKind::Torrent
@@ -1927,8 +2090,12 @@ impl DownloadEngine {
                 .events_tx
                 .send(ServerEvent::ItemRemoved { ids: vec![id] });
             self.inner.scheduler_wake.notify_one();
+            drop(life_guard);
+            self.inner.prune_lifecycle_lock(id, &life_lock);
             Ok(())
         } else {
+            drop(life_guard);
+            self.inner.prune_lifecycle_lock(id, &life_lock);
             Err(CoreError::NotFound(id))
         }
     }
@@ -2196,40 +2363,7 @@ impl DownloadEngine {
         &self,
         queue_id: &str,
     ) -> Result<(QueueConfig, Vec<Uuid>), CoreError> {
-        let (queue, started) = {
-            let _promote_guard = self.inner.promote_lock.lock().await;
-            let mut q = self
-                .inner
-                .db
-                .get_queue_async(queue_id)
-                .await?
-                .unwrap_or_else(|| QueueConfig {
-                    id: queue_id.to_string(),
-                    name: queue_id.to_string(),
-                    max_concurrent: 4,
-                    max_retries: self.inner.cfg.max_retries,
-                    speed_limit_bps: None,
-                    schedule: Default::default(),
-                    post_action: PostQueueAction::None,
-                    post_action_grace_secs: 30,
-                    running: true,
-                });
-            q.running = true;
-            if let Ok(mut sup) = self.inner.suppressed_schedule_windows.lock() {
-                sup.remove(&q.id);
-            }
-            self.inner.db.upsert_queue_async(q.clone()).await?;
-            self.inner.set_queue_speed_limit(&q.id, q.speed_limit_bps);
-            let _ = self
-                .inner
-                .events_tx
-                .send(ServerEvent::QueueUpdated { queue: q.clone() });
-
-            let started = self.inner.promote_queue_slots_locked(&q).await?;
-            (q, started)
-        };
-        self.inner.scheduler_wake.notify_one();
-        Ok((queue, started))
+        self.inner.start_queue_with_state(queue_id).await
     }
 
     /// Stops `queue_id`, suppresses schedule auto-restart for the current active window instance,
@@ -2273,13 +2407,7 @@ impl DownloadEngine {
 
     /// Cancels a pending post-queue grace timer (e.g. user clicked "Cancel Shutdown").
     pub fn cancel_post_queue_action(&self, queue_id: &str) -> bool {
-        if let Ok(mut guard) = self.inner.post_action_cancels.lock()
-            && let Some((_, tok)) = guard.remove(queue_id)
-        {
-            tok.cancel();
-            return true;
-        }
-        false
+        self.inner.cancel_post_queue_action(queue_id)
     }
 
     /// Awaits until `queue_id` has zero active tasks and zero queued items remaining.
@@ -2598,12 +2726,88 @@ impl DownloadEngine {
         cookies: &[CookieSpec],
     ) -> Result<ZipArchivePreview, CoreError> {
         let proxy = self.inner.default_proxy();
-        let client = match proxy.as_ref() {
-            Some(p) => build_http_client_with_proxy(Some(p))?,
-            None => self.inner.client.clone(),
-        };
+        let client = self.inner.http_client_for_proxy(proxy.as_ref())?;
         let vault = self.inner.db.vault()?;
-        zip_preview(&client, url, headers, cookies, proxy.as_ref(), Some(&vault)).await
+        let mut preview =
+            zip_preview(&client, url, headers, cookies, proxy.as_ref(), Some(&vault)).await?;
+        let token = Uuid::now_v7().to_string();
+        if let Ok(mut cache) = self.inner.zip_previews.lock() {
+            let now = Instant::now();
+            cache.retain(|_, v| now.duration_since(v.created_at) < ZIP_PREVIEW_CACHE_TTL);
+            while cache.len() >= MAX_ZIP_PREVIEW_CACHE {
+                let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+            cache.insert(
+                token.clone(),
+                CachedZipPreview {
+                    url: url.to_string(),
+                    entries: preview.entries.clone(),
+                    created_at: now,
+                },
+            );
+        }
+        preview.preview_token = Some(token);
+        Ok(preview)
+    }
+
+    /// Resolves server-cached `ZipEntryInfo` entries by `preview_token` and `entry_indices`
+    /// (preserving exact Rust `u64` offsets without JS IEEE-754 `Number` precision loss)
+    /// and extracts them into `root_dir`.
+    pub async fn extract_remote_zip_by_token_to_dir(
+        &self,
+        token: &str,
+        entry_indices: &[usize],
+        root_dir: &Path,
+    ) -> Result<Vec<PathBuf>, CoreError> {
+        let (url, selected_entries) = {
+            let mut cache = self
+                .inner
+                .zip_previews
+                .lock()
+                .map_err(|_| CoreError::Internal("zip preview cache lock poisoned".to_string()))?;
+            let now = Instant::now();
+            cache.retain(|_, v| now.duration_since(v.created_at) < ZIP_PREVIEW_CACHE_TTL);
+            let cached = cache.get(token).ok_or_else(|| {
+                CoreError::ZipPreview(
+                    "ZIP preview session expired or not found; please refresh preview".to_string(),
+                )
+            })?;
+            let mut seen = std::collections::HashSet::with_capacity(entry_indices.len());
+            let mut selected = Vec::with_capacity(entry_indices.len());
+            for &idx in entry_indices {
+                if !seen.insert(idx) {
+                    continue;
+                }
+                let entry = cached
+                    .entries
+                    .iter()
+                    .find(|e| e.index == idx)
+                    .ok_or_else(|| {
+                        CoreError::ZipPreview(format!(
+                            "ZIP entry index {idx} not found in cached preview"
+                        ))
+                    })?;
+                selected.push(entry.clone());
+            }
+            crate::zip_preview::validate_zip_extract_batch(&selected)?;
+            (cached.url.clone(), selected)
+        };
+
+        let mut extracted = Vec::with_capacity(selected_entries.len());
+        for entry in &selected_entries {
+            let path = self
+                .extract_remote_zip_entry_to_dir(&url, &Default::default(), &[], entry, root_dir)
+                .await?;
+            extracted.push(path);
+        }
+        Ok(extracted)
     }
 
     pub async fn extract_remote_zip_entry(
@@ -2615,10 +2819,7 @@ impl DownloadEngine {
         dest_path: &Path,
     ) -> Result<u64, CoreError> {
         let proxy = self.inner.default_proxy();
-        let client = match proxy.as_ref() {
-            Some(p) => build_http_client_with_proxy(Some(p))?,
-            None => self.inner.client.clone(),
-        };
+        let client = self.inner.http_client_for_proxy(proxy.as_ref())?;
         let vault = self.inner.db.vault()?;
         extract_zip_entry(
             &client,
@@ -2642,10 +2843,7 @@ impl DownloadEngine {
         root_dir: &Path,
     ) -> Result<PathBuf, CoreError> {
         let proxy = self.inner.default_proxy();
-        let client = match proxy.as_ref() {
-            Some(p) => build_http_client_with_proxy(Some(p))?,
-            None => self.inner.client.clone(),
-        };
+        let client = self.inner.http_client_for_proxy(proxy.as_ref())?;
         let vault = self.inner.db.vault()?;
         extract_zip_entry_to_root(
             &client,
@@ -2728,7 +2926,7 @@ impl DownloadEngine {
             .inner
             .db
             .load_download(id)?
-            .map(|r| r.summary)
+            .map(|r| r.summary.clone())
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
         Ok(summary)
@@ -2740,7 +2938,7 @@ impl DownloadEngine {
             .db
             .load_download_async(id)
             .await?
-            .map(|r| r.summary)
+            .map(|r| r.summary.clone())
             .ok_or(CoreError::NotFound(id))?;
         self.inner.overlay_live_telemetry(&mut summary);
         Ok(summary)
@@ -2837,7 +3035,7 @@ impl DownloadEngine {
         }
 
         Ok(DownloadInspectorDetail {
-            item: rec.summary,
+            item: rec.summary.clone(),
             segments,
             request_headers,
             retry_log,
@@ -3012,10 +3210,12 @@ impl DownloadEngine {
             .await?
             .ok_or(CoreError::NotFound(id))?;
         let rt = self.inner.ensure_torrent_runtime().await?;
+        let default_proxy = self.inner.default_proxy();
         crate::torrent::supervisor::start_seeding_existing_torrent(
             &rec,
             &meta,
             &rt,
+            default_proxy.as_ref(),
             &self.inner.db,
             &self.inner.active_telemetry,
             &self.inner.events_tx,
@@ -3026,6 +3226,52 @@ impl DownloadEngine {
     }
 
     /// Stops active seeding for a BitTorrent download and checkpoints its counters.
+    pub async fn set_torrent_seeding_policy_async(
+        &self,
+        id: Uuid,
+        policy: SeedingPolicy,
+    ) -> Result<DownloadSummary, CoreError> {
+        let rec = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if rec.summary.source_kind != SourceKind::Torrent {
+            return Err(CoreError::InvalidUrl(
+                "download is not a BitTorrent item".to_string(),
+            ));
+        }
+        let meta = self
+            .inner
+            .db
+            .load_torrent_metadata_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        self.inner
+            .db
+            .update_torrent_seeding_state_async(
+                id,
+                meta.seeding_active,
+                meta.uploaded_bytes,
+                meta.seeding_elapsed_ms,
+                Some(policy),
+            )
+            .await?;
+        if let Some(rt) = self.inner.torrent_runtime.lock().await.as_ref().cloned() {
+            let _ = rt.update_active_seeder_policy(id, policy);
+        }
+        let updated = self
+            .inner
+            .db
+            .load_download_async(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?
+            .summary.clone();
+        emit_state_changed(&self.inner.events_tx, id, rec.summary.state, &updated);
+        Ok(updated)
+    }
+
     pub async fn stop_seeding_async(&self, id: Uuid) -> Result<DownloadSummary, CoreError> {
         let rt = self.inner.torrent_runtime.lock().await.as_ref().cloned();
         let stopped = if let Some(rt) = rt {
@@ -3324,6 +3570,33 @@ impl DownloadEngine {
         &self,
         item: SyncTrackedUrl,
     ) -> Result<SyncTrackedUrl, CoreError> {
+        let trimmed_url = item.url.trim();
+        if let Some(dl_id) = item.last_download_id
+            && let Some(rec) = self.inner.db.load_download_async(dl_id).await?
+            && rec.ephemeral_session
+        {
+            return Err(CoreError::InvalidUrl(
+                "incognito downloads cannot be tracked for periodic sync".to_string(),
+            ));
+        }
+        let (existing, _) = self
+            .list_downloads_filtered_async(Default::default())
+            .await?;
+        let in_ephemeral_secrets = self
+            .inner
+            .ephemeral_secrets
+            .lock()
+            .ok()
+            .is_some_and(|g| g.values().any(|s| s.url.trim() == trimmed_url));
+        if in_ephemeral_secrets
+            || existing
+                .iter()
+                .any(|d| d.ephemeral_session && d.url.trim() == trimmed_url)
+        {
+            return Err(CoreError::InvalidUrl(
+                "incognito downloads cannot be tracked for periodic sync".to_string(),
+            ));
+        }
         let normalized =
             crate::sync::normalize_sync_item(item, &self.inner.default_save_dir());
         self.inner
@@ -3361,7 +3634,9 @@ impl DownloadEngine {
     pub fn abort_all_for_crash_simulation(&self) {
         if let Ok(mut guard) = self.inner.running.lock() {
             for (_, task) in guard.drain() {
-                task.handle.abort();
+                if let Some(ref handle) = task.handle {
+                    handle.abort();
+                }
             }
         }
         self.inner.shutdown.cancel();
@@ -3396,6 +3671,17 @@ impl EngineInner {
             .lock()
             .map(|r| r.default_proxy.clone())
             .unwrap_or_else(|_| self.cfg.default_proxy.clone())
+    }
+
+    fn http_client_for_proxy(&self, proxy: Option<&ProxyConfig>) -> Result<reqwest::Client, CoreError> {
+        match proxy {
+            Some(p) => {
+                let extra_ca_refs: Vec<&[u8]> =
+                    self.cfg.extra_ca_der.iter().map(Vec::as_slice).collect();
+                build_http_client_with_proxy_and_roots(Some(p), &extra_ca_refs)
+            }
+            None => Ok(self.client.clone()),
+        }
     }
 
     fn ffmpeg_path(&self) -> Option<String> {
@@ -3492,10 +3778,39 @@ impl EngineInner {
     async fn ensure_torrent_runtime(
         &self,
     ) -> Result<Arc<crate::torrent::runtime::TorrentRuntime>, CoreError> {
+        if self.shutdown.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         self.torrent_preview_gen.fetch_add(1, Ordering::AcqRel);
+        let default_proxy = self.default_proxy();
+        let desired_proxy_url = crate::torrent::runtime::resolve_torrent_socks5_proxy_url(
+            default_proxy.as_ref(),
+        )?;
         let mut guard = self.torrent_runtime.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         if let Some(ref existing) = *guard {
-            return Ok(existing.clone());
+            if existing.socks5_proxy_url() == desired_proxy_url.as_deref() {
+                return Ok(existing.clone());
+            }
+            let has_active_torrent_dl = self
+                .running
+                .lock()
+                .map(|g| g.values().any(|t| t.source_kind == SourceKind::Torrent))
+                .unwrap_or(false);
+            if has_active_torrent_dl
+                || existing.active_seeder_count() > 0
+                || existing.active_preview_count() > 0
+                || existing.active_ephemeral_preview_count() > 0
+            {
+                return Ok(existing.clone());
+            }
+            if let Some(old) = guard.take() {
+                self.torrent_runtime_active.store(false, Ordering::Release);
+                old.shutdown(&self.db, &self.active_telemetry, &self.events_tx)
+                    .await;
+            }
         }
         let data_dir = self
             .cfg
@@ -3511,7 +3826,6 @@ impl EngineInner {
             .map(|r| r.torrent.clone())
             .unwrap_or_default();
         let global_dl_limit = self.global_limiter.limit();
-        let default_proxy = self.default_proxy();
         let rt = crate::torrent::runtime::TorrentRuntime::new(
             &data_dir,
             default_save_dir,
@@ -3554,7 +3868,10 @@ impl EngineInner {
             let Some(ref rt) = *guard else {
                 return;
             };
-            if rt.active_seeder_count() > 0 {
+            if rt.active_seeder_count() > 0
+                || rt.active_preview_count() > 0
+                || rt.active_ephemeral_preview_count() > 0
+            {
                 return;
             }
             let still_active_dl = self
@@ -3798,6 +4115,8 @@ impl EngineInner {
         let categories = self.db.list_categories_async().await.unwrap_or_default();
         let start_mode = params.start_mode;
         let (rec, vault_entry, ephemeral) = self.prepare_download_record(params, &categories);
+        let life_lock = self.lifecycle_lock(rec.summary.id);
+        let _life_guard = life_lock.lock().await;
 
         if let Some(entry) = vault_entry {
             let vault = self.db.vault()?;
@@ -3815,6 +4134,9 @@ impl EngineInner {
         let summary = rec.summary.clone();
         emit_item_added(&self.events_tx, &summary);
 
+        if start_mode != StartMode::Paused {
+            self.cancel_post_queue_action(&rec.summary.queue_id);
+        }
         if start_mode == StartMode::Now {
             self.spawn_supervisor_async(rec, false, None).await?;
         } else if start_mode == StartMode::Queue {
@@ -4111,27 +4433,62 @@ impl EngineInner {
     fn active_count_in_queue(&self, queue_id: &str) -> usize {
         self.running
             .lock()
-            .map(|g| g.values().filter(|t| t.queue_id == queue_id).count())
+            .map(|g| {
+                g.values()
+                    .filter(|t| t.queue_id.lock().is_ok_and(|q| q.as_str() == queue_id))
+                    .count()
+            })
             .unwrap_or(0)
     }
 
+    async fn cancel_and_await_running_task(&self, id: Uuid) -> bool {
+        let wait_target = {
+            let Ok(mut guard) = self.running.lock() else {
+                return false;
+            };
+            let Some(task) = guard.get_mut(&id) else {
+                return false;
+            };
+            (
+                task.cancel.clone(),
+                task.handle.take(),
+                task.done_rx.clone(),
+            )
+        };
+        let (cancel, handle, mut done_rx) = wait_target;
+        cancel.cancel();
+        if let Some(h) = handle {
+            let _ = h.await;
+        } else {
+            let _ = done_rx.wait_for(|&done| done).await;
+        }
+        true
+    }
+
     async fn pause_tasks_in_queue(&self, queue_id: &str) {
-        let tasks: Vec<RunningTask> = {
+        let tasks: Vec<(
+            CancellationToken,
+            Option<JoinHandle<()>>,
+            tokio::sync::watch::Receiver<bool>,
+        )> = {
             let Ok(mut guard) = self.running.lock() else {
                 return;
             };
-            let ids: Vec<Uuid> = guard
-                .iter()
-                .filter(|(_, t)| t.queue_id == queue_id)
-                .map(|(id, _)| *id)
-                .collect();
-            ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+            guard
+                .values_mut()
+                .filter(|t| t.queue_id.lock().is_ok_and(|q| q.as_str() == queue_id))
+                .map(|t| (t.cancel.clone(), t.handle.take(), t.done_rx.clone()))
+                .collect()
         };
-        for t in &tasks {
-            t.cancel.cancel();
+        for (cancel, _, _) in &tasks {
+            cancel.cancel();
         }
-        for t in tasks {
-            let _ = t.handle.await;
+        for (_, handle, mut done_rx) in tasks {
+            if let Some(h) = handle {
+                let _ = h.await;
+            } else {
+                let _ = done_rx.wait_for(|&done| done).await;
+            }
         }
         if let Some(rt) = self.torrent_runtime.lock().await.as_ref().cloned() {
             rt.pause_seeders_in_queue(queue_id, &self.db, &self.active_telemetry, &self.events_tx)
@@ -4230,6 +4587,8 @@ impl EngineInner {
 
         for mut rec in queued {
             let id = rec.summary.id;
+            let life_lock = self.lifecycle_lock(id);
+            let _life_guard = life_lock.lock().await;
             if self
                 .running
                 .lock()
@@ -4238,6 +4597,13 @@ impl EngineInner {
             {
                 continue;
             }
+            let Some(fresh_rec) = self.db.load_download_async(id).await? else {
+                continue;
+            };
+            if fresh_rec.summary.state != DownloadState::Queued {
+                continue;
+            }
+            rec = fresh_rec;
             self.attach_ephemeral_secrets(&mut rec);
             self.decrement_queued();
             let part_exists = if rec.part_path.is_empty() {
@@ -4258,8 +4624,12 @@ impl EngineInner {
                 ))
                 .await
                 .unwrap_or(false);
-            let is_resume =
-                (rec.summary.downloaded_bytes > 0 || media_scratch_exists) && part_exists;
+            let is_resume = compute_is_resume(
+                rec.summary.source_kind,
+                rec.summary.downloaded_bytes,
+                media_scratch_exists,
+                part_exists,
+            );
             self.spawn_supervisor_async(rec, is_resume, Some(queue))
                 .await?;
             started.push(id);
@@ -4323,9 +4693,13 @@ impl EngineInner {
         }
 
         if rec.summary.state == DownloadState::Queued {
-            self.db
-                .update_download_state_async(id, DownloadState::Probing, None, None)
+            let updated = self
+                .db
+                .update_download_state_if_exists_async(id, DownloadState::Probing, None, None)
                 .await?;
+            if !updated {
+                return Err(CoreError::NotFound(id));
+            }
         }
         let loaded_queue = if queue_override.is_none() {
             self.db
@@ -4442,10 +4816,20 @@ impl EngineInner {
         }
         self.telemetry_ctrl.notify_activity();
 
-        let hook_queue_id = queue_id.clone();
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let shared_queue_id = Arc::new(Mutex::new(queue_id));
+        let hook_queue_id = shared_queue_id.clone();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let sup_max_conns = max_connections.clone();
         let sup_max_conns_notify = max_connections_notify.clone();
+        let telem_for_task = telemetry.clone();
         let handle = tokio::spawn(async move {
+            let _exit_guard = RunningTaskExitGuard {
+                inner_weak: inner_weak.clone(),
+                id,
+                run_id,
+                done_tx,
+            };
             if source_kind == SourceKind::Torrent
                 && let Some(inner) = inner_weak.upgrade()
             {
@@ -4491,8 +4875,12 @@ impl EngineInner {
             .await;
 
             if let Some(inner) = inner_weak.upgrade() {
+                let current_queue_id = hook_queue_id
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 if let Ok(mut stats) = inner.queue_run_stats.lock()
-                    && let Some(entry) = stats.get_mut(&hook_queue_id)
+                    && let Some(entry) = stats.get_mut(&current_queue_id)
                 {
                     match final_summary.state {
                         DownloadState::Completed => {
@@ -4539,20 +4927,24 @@ impl EngineInner {
                         guard.shrink_to_fit();
                     }
                 }
-                if let Ok(mut guard) = inner.running.lock() {
+                if let Ok(mut guard) = inner.running.lock()
+                    && guard.get(&id).is_some_and(|t| t.run_id == run_id)
+                {
                     guard.remove(&id);
                 }
                 let became_idle = if is_seeding {
                     false
                 } else if let Ok(mut guard) = inner.active_telemetry.lock() {
-                    guard.remove(&id);
+                    if guard.get(&id).is_some_and(|stored| Arc::ptr_eq(stored, &telem_for_task)) {
+                        guard.remove(&id);
+                    }
                     guard.is_empty()
                 } else {
                     false
                 };
                 inner.telemetry_ctrl.notify_activity();
                 if !inner.shutdown.is_cancelled() {
-                    let _ = inner.promote_queue_by_id(&hook_queue_id).await;
+                    let _ = inner.promote_queue_by_id(&current_queue_id).await;
                 }
                 inner.scheduler_wake.notify_one();
                 if became_idle {
@@ -4564,10 +4956,12 @@ impl EngineInner {
         guard.insert(
             id,
             RunningTask {
-                queue_id,
+                run_id,
+                queue_id: shared_queue_id,
                 source_kind,
                 cancel,
-                handle,
+                handle: Some(handle),
+                done_rx,
                 item_limiter,
                 max_connections,
                 max_connections_notify,
@@ -4597,8 +4991,12 @@ impl EngineInner {
         for t in &tasks {
             t.cancel.cancel();
         }
-        for t in tasks {
-            let _ = t.handle.await;
+        for mut t in tasks {
+            if let Some(h) = t.handle.take() {
+                let _ = h.await;
+            } else {
+                let _ = t.done_rx.wait_for(|&done| done).await;
+            }
         }
         let rt_to_stop = {
             let mut rt_guard = self.torrent_runtime.lock().await;
@@ -4614,6 +5012,21 @@ impl EngineInner {
         }
         if let Ok(mut guard) = self.pending_torrent_selections.lock() {
             guard.clear();
+        }
+        for (eph_id, part_path, save_dir) in self.db.incomplete_ephemeral_cleanup_targets() {
+            if !part_path.is_empty() {
+                let _ = tokio::fs::remove_file(
+                    crate::storage::file::to_windows_extended_path(Path::new(&part_path)),
+                )
+                .await;
+            }
+            if !save_dir.is_empty() {
+                let scratch = PathBuf::from(&save_dir).join(format!(".zing_{eph_id}"));
+                let _ = tokio::fs::remove_dir_all(
+                    crate::storage::file::to_windows_extended_path(&scratch),
+                )
+                .await;
+            }
         }
         self.db.clear_ephemeral();
         crate::net::proxy::clear_http_client_cache();
@@ -4680,6 +5093,8 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
         let now_sched = Local::now();
         let now_sched_ms = now_sched.timestamp_millis();
         if let Ok(due_items) = inner.db.list_due_scheduled_downloads_async(now_sched_ms).await {
+            let mut disabled_queues_to_start: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for item in due_items {
                 let queue_opt = inner
                     .db
@@ -4703,21 +5118,16 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                 };
 
                 let decision = evaluate_schedule_window(&queue.schedule, now_sched);
-                let start_mode = match decision {
-                    ScheduleDecision::Disabled => StartMode::Now,
-                    ScheduleDecision::Active => {
-                        if let Ok(mut sup) = inner.suppressed_schedule_windows.lock() {
-                            sup.remove(&item.queue_id);
-                        }
-                        StartMode::Queue
-                    }
-                    ScheduleDecision::Inactive => StartMode::Queue,
-                };
+                if matches!(decision, ScheduleDecision::Active)
+                    && let Ok(mut sup) = inner.suppressed_schedule_windows.lock()
+                {
+                    sup.remove(&item.queue_id);
+                }
 
                 let mut add_params = AddDownloadParams::new(item.url.clone());
                 add_params.queue_id = item.queue_id.clone();
                 add_params.speed_limit_bps = item.speed_limit_bps;
-                add_params.start_mode = start_mode;
+                add_params.start_mode = StartMode::Queue;
 
                 match inner.add_download_async(add_params).await {
                     Ok(summary) => {
@@ -4729,6 +5139,9 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                                 now_sched_ms,
                             )
                             .await;
+                        if matches!(decision, ScheduleDecision::Disabled) {
+                            disabled_queues_to_start.insert(item.queue_id.clone());
+                        }
                     }
                     Err(err) => {
                         let _ = inner
@@ -4744,6 +5157,9 @@ async fn run_scheduler_loop(inner: Arc<EngineInner>) {
                 let _ = inner.events_tx.send(ServerEvent::ScheduledDownloadsUpdated {
                     queue_id: item.queue_id,
                 });
+            }
+            for qid in disabled_queues_to_start {
+                let _ = inner.start_queue_with_state(&qid).await;
             }
         }
 
@@ -5220,10 +5636,7 @@ async fn execute_sync_item(
     };
     let eff_proxy = prev_proxy.clone().or_else(|| inner.default_proxy());
 
-    let client = match eff_proxy {
-        Some(ref p) => build_http_client_with_proxy(Some(p))?,
-        None => inner.client.clone(),
-    };
+    let client = inner.http_client_for_proxy(eff_proxy.as_ref())?;
     let vault = inner.db.vault()?;
 
     // Determine whether the previously downloaded file still exists locally
@@ -5504,6 +5917,77 @@ fn schedule_debounced_idle_trim(inner: Arc<EngineInner>, delay: Duration) {
     });
 }
 
+impl EngineInner {
+    fn lifecycle_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(mut guard) = self.item_lifecycle_locks.lock() {
+            return guard
+                .entry(id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
+
+    fn prune_lifecycle_lock(&self, id: Uuid, lock: &Arc<tokio::sync::Mutex<()>>) {
+        if let Ok(mut guard) = self.item_lifecycle_locks.lock()
+            && let Some(existing) = guard.get(&id)
+            && Arc::ptr_eq(existing, lock)
+            && Arc::strong_count(existing) == 2
+        {
+            guard.remove(&id);
+        }
+    }
+
+    async fn start_queue_with_state(
+        self: &Arc<Self>,
+        queue_id: &str,
+    ) -> Result<(QueueConfig, Vec<Uuid>), CoreError> {
+        self.cancel_post_queue_action(queue_id);
+        let (queue, started) = {
+            let _promote_guard = self.promote_lock.lock().await;
+            let mut q = self
+                .db
+                .get_queue_async(queue_id)
+                .await?
+                .unwrap_or_else(|| QueueConfig {
+                    id: queue_id.to_string(),
+                    name: queue_id.to_string(),
+                    max_concurrent: 4,
+                    max_retries: self.cfg.max_retries,
+                    speed_limit_bps: None,
+                    schedule: Default::default(),
+                    post_action: PostQueueAction::None,
+                    post_action_grace_secs: 30,
+                    running: true,
+                });
+            q.running = true;
+            if let Ok(mut sup) = self.suppressed_schedule_windows.lock() {
+                sup.remove(&q.id);
+            }
+            self.db.upsert_queue_async(q.clone()).await?;
+            self.set_queue_speed_limit(&q.id, q.speed_limit_bps);
+            let _ = self
+                .events_tx
+                .send(ServerEvent::QueueUpdated { queue: q.clone() });
+
+            let started = self.promote_queue_slots_locked(&q).await?;
+            (q, started)
+        };
+        self.scheduler_wake.notify_one();
+        Ok((queue, started))
+    }
+
+    fn cancel_post_queue_action(&self, queue_id: &str) -> bool {
+        if let Ok(mut guard) = self.post_action_cancels.lock()
+            && let Some((_, tok)) = guard.remove(queue_id)
+        {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+}
+
 fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
     let gen_id = inner.post_action_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let grace_tok = inner.shutdown.child_token();
@@ -5527,15 +6011,12 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
             _ = tokio::time::sleep(grace) => false,
         };
 
-        // Only remove our own generation entry so a replaced old task can never delete
-        // a newer task's cancellation token.
-        if let Ok(mut guard) = inner.post_action_cancels.lock()
-            && guard.get(&queue.id).is_some_and(|(id, _)| *id == gen_id)
-        {
-            guard.remove(&queue.id);
-        }
-
         if cancelled || grace_tok.is_cancelled() {
+            if let Ok(mut guard) = inner.post_action_cancels.lock()
+                && guard.get(&queue.id).is_some_and(|(id, _)| *id == gen_id)
+            {
+                guard.remove(&queue.id);
+            }
             return;
         }
 
@@ -5545,15 +6026,56 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
                 | PostQueueAction::Hibernate
                 | PostQueueAction::Shutdown
                 | PostQueueAction::ExitApp
-        ) && let Some(rt) = inner.torrent_runtime.lock().await.as_ref().cloned()
+        ) {
+            let other_active = inner
+                .running
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if other_active {
+                tracing::warn!(
+                    queue_id = %queue.id,
+                    "deferring post-queue power action because other downloads are still active"
+                );
+                if let Ok(mut guard) = inner.post_action_cancels.lock()
+                    && guard.get(&queue.id).is_some_and(|(id, _)| *id == gen_id)
+                {
+                    guard.remove(&queue.id);
+                }
+                return;
+            }
+            if let Some(rt) = inner.torrent_runtime.lock().await.as_ref().cloned() {
+                rt.pause_all_seeders(&inner.db, &inner.active_telemetry, &inner.events_tx)
+                    .await;
+            }
+        }
+
+        // Keep the token registered across `pause_all_seeders` so a late cancel/restart/shutdown
+        // cancels `grace_tok` before the power action executes.
+        if let Ok(mut guard) = inner.post_action_cancels.lock()
+            && guard.get(&queue.id).is_some_and(|(id, _)| *id == gen_id)
         {
-            rt.pause_all_seeders(&inner.db, &inner.active_telemetry, &inner.events_tx)
-                .await;
+            guard.remove(&queue.id);
+        }
+        if grace_tok.is_cancelled() {
+            return;
+        }
+        if matches!(queue.post_action, PostQueueAction::Shutdown) {
+            inner.shutdown_graceful().await;
         }
 
         let executor = inner.cfg.power_executor.clone();
         let action = queue.post_action.clone();
-        let _ = tokio::task::spawn_blocking(move || executor.execute(&action)).await;
+        let queue_id = queue.id.clone();
+        match tokio::task::spawn_blocking(move || executor.execute(&action)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(queue_id = %queue_id, error = %err, "post-queue power action failed");
+            }
+            Err(join_err) => {
+                tracing::error!(queue_id = %queue_id, error = %join_err, "post-queue power action task panicked");
+            }
+        }
     });
 }
 
@@ -5562,6 +6084,19 @@ fn spawn_post_queue_action(inner: Arc<EngineInner>, queue: QueueConfig) {
 ///
 /// Clearing rules:
 /// - Switching `kind` to `None`/`System` clears the stored password.
+/// - Passing `password: ""` (empty string) or `has_password: false` explicitly clears it.
+/// - Passing `password: "new-secret"` replaces it.
+fn proxy_identity_matches(a: &zing_ipc::ProxyConfig, b: &zing_ipc::ProxyConfig) -> bool {
+    a.kind == b.kind
+        && a.host.trim().eq_ignore_ascii_case(b.host.trim())
+        && a.port == b.port
+        && a.username.as_deref().map(str::trim) == b.username.as_deref().map(str::trim)
+}
+
+/// Preserves redacted proxy passwords across settings updates unless explicitly cleared,
+/// replaced, or the proxy identity `(kind, host, port, username)` changed.
+/// - Passing `password: null` (or omitting `password`) preserves the existing password only
+///   when `(kind, host, port, username)` still matches.
 /// - Passing `password: ""` (empty string) or `has_password: false` explicitly clears it.
 /// - Passing `password: "new-secret"` replaces it.
 fn preserve_redacted_proxy_passwords(
@@ -5583,14 +6118,17 @@ fn preserve_redacted_proxy_passwords(
         if pw.is_empty() {
             new_proxy.password = None;
         }
-    } else if !explicit_clear {
+    } else if !explicit_clear && proxy_identity_matches(new_proxy, old_proxy) {
         new_proxy.password = old_proxy.password.clone();
     }
 
     if let Some(patch_fbs) = patch_val.get("fallback_proxies").and_then(Value::as_array) {
         for (idx, new_fb) in new_proxy.fallback_proxies.iter_mut().enumerate() {
-            if let (Some(old_fb), Some(patch_fb)) =
-                (old_proxy.fallback_proxies.get(idx), patch_fbs.get(idx))
+            if let Some(patch_fb) = patch_fbs.get(idx)
+                && let Some(old_fb) = old_proxy
+                    .fallback_proxies
+                    .iter()
+                    .find(|old_fb| proxy_identity_matches(new_fb, old_fb))
             {
                 preserve_redacted_proxy_passwords(new_fb, old_fb, patch_fb);
             } else if new_fb.password.as_deref() == Some("") {
@@ -5598,6 +6136,16 @@ fn preserve_redacted_proxy_passwords(
             }
         }
     }
+}
+
+fn compute_is_resume(
+    source_kind: SourceKind,
+    downloaded_bytes: u64,
+    media_scratch_exists: bool,
+    part_exists: bool,
+) -> bool {
+    ((downloaded_bytes > 0 || media_scratch_exists) && part_exists)
+        || (source_kind == SourceKind::Torrent && downloaded_bytes > 0)
 }
 
 const ORPHAN_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -5810,5 +6358,328 @@ mod hygiene_tests {
         assert!(!orphan_dir.exists());
         assert!(paused_dir.exists());
         assert!(queued_dir.exists());
+    }
+
+    #[test]
+    fn preserve_redacted_proxy_passwords_never_grafts_across_identity_changes() {
+        let fb1 = zing_ipc::ProxyConfig {
+            kind: zing_ipc::ProxyKind::Socks5,
+            host: "fb1.example.com".to_string(),
+            port: 1080,
+            username: Some("u1".to_string()),
+            password: Some("fb1-secret".to_string()),
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let fb2 = zing_ipc::ProxyConfig {
+            kind: zing_ipc::ProxyKind::Http,
+            host: "fb2.example.com".to_string(),
+            port: 8080,
+            username: Some("u2".to_string()),
+            password: Some("fb2-secret".to_string()),
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let old_proxy = zing_ipc::ProxyConfig {
+            kind: zing_ipc::ProxyKind::Http,
+            host: "corp-proxy.example.com".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: Some("corp-secret".to_string()),
+            no_proxy: Vec::new(),
+            fallback_proxies: vec![fb1.clone(), fb2.clone()],
+            fallback_to_direct: false,
+        };
+
+        // 1. Same identity with omitted password preserves password and reordered fallbacks match by identity.
+        let mut fb2_no_pw = fb2.clone();
+        fb2_no_pw.password = None;
+        let mut fb1_no_pw = fb1.clone();
+        fb1_no_pw.password = None;
+        let mut same_id = zing_ipc::ProxyConfig {
+            kind: zing_ipc::ProxyKind::Http,
+            host: "CORP-PROXY.example.com".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: vec![
+                fb2_no_pw,
+                fb1_no_pw,
+                zing_ipc::ProxyConfig {
+                    kind: zing_ipc::ProxyKind::Http,
+                    host: "fb3-new.example.com".to_string(),
+                    port: 3128,
+                    username: Some("u3".to_string()),
+                    password: None,
+                    no_proxy: Vec::new(),
+                    fallback_proxies: Vec::new(),
+                    fallback_to_direct: false,
+                },
+            ],
+            fallback_to_direct: false,
+        };
+        let patch = serde_json::json!({
+            "fallback_proxies": [{}, {}, {}]
+        });
+        preserve_redacted_proxy_passwords(&mut same_id, &old_proxy, &patch);
+        assert_eq!(same_id.password.as_deref(), Some("corp-secret"));
+        assert_eq!(same_id.fallback_proxies[0].password.as_deref(), Some("fb2-secret"));
+        assert_eq!(same_id.fallback_proxies[1].password.as_deref(), Some("fb1-secret"));
+        assert_eq!(same_id.fallback_proxies[2].password, None);
+
+        // 2. Changing host, port, kind, or username clears password instead of grafting.
+        let mut m1 = old_proxy.clone();
+        m1.host = "evil-proxy.example.com".to_string();
+        m1.password = None;
+        let mut m2 = old_proxy.clone();
+        m2.port = 8888;
+        m2.password = None;
+        let mut m3 = old_proxy.clone();
+        m3.kind = zing_ipc::ProxyKind::Socks5;
+        m3.password = None;
+        let mut m4 = old_proxy.clone();
+        m4.username = Some("bob".to_string());
+        m4.password = None;
+        for mut mutated in [m1, m2, m3, m4] {
+            preserve_redacted_proxy_passwords(&mut mutated, &old_proxy, &serde_json::json!({}));
+            assert_eq!(mutated.password, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn torrent_runtime_guards_skip_idle_teardown_during_preview_and_reject_after_shutdown() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let engine = DownloadEngine::new(EngineConfig::new(
+            tmp.path().join("state.db"),
+            tmp.path().to_path_buf(),
+        ))
+        .expect("engine");
+
+        let rt = engine.inner.ensure_torrent_runtime().await.expect("ensure rt");
+        {
+            let _preview_guard = rt.begin_preview();
+            engine.inner.maybe_teardown_idle_torrent_runtime().await;
+            assert!(
+                engine.inner.torrent_runtime.lock().await.is_some(),
+                "idle teardown must not drop TorrentRuntime while a preview guard is active"
+            );
+        }
+        engine.inner.maybe_teardown_idle_torrent_runtime().await;
+        assert!(engine.inner.torrent_runtime.lock().await.is_none());
+
+        engine.inner.shutdown.cancel();
+        assert!(matches!(
+            engine.inner.ensure_torrent_runtime().await,
+            Err(CoreError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheduled_downloads_in_disabled_schedule_queue_obey_max_concurrent_and_trigger_post_action() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req.starts_with("HEAD ");
+                    let body = b"hello-scheduled-queue";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let shutdown = CancellationToken::new();
+        let mut cfg = EngineConfig::new(tmp.path().join("state.db"), tmp.path().to_path_buf());
+        cfg.scheduler_tick_ms = 25;
+        cfg.power_executor =
+            crate::scheduler::WindowsPowerExecutor::with_shutdown(shutdown.clone());
+        let engine = DownloadEngine::new(cfg).expect("engine");
+
+        let mut q = engine
+            .get_queue("main")
+            .expect("get queue")
+            .expect("main queue");
+        q.max_concurrent = 1;
+        q.schedule.enabled = false;
+        q.post_action = PostQueueAction::ExitApp;
+        q.post_action_grace_secs = 0;
+        engine.upsert_queue(q).expect("upsert queue");
+
+        let due_ms = chrono::Utc::now().timestamp_millis() + 150;
+        for i in 0..3 {
+            engine
+                .schedule_download_async(zing_ipc::CreateScheduledDownloadParams {
+                    queue_id: "main".to_string(),
+                    url: format!("http://{addr}/item_{i}.bin"),
+                    scheduled_at_ms: due_ms,
+                    speed_limit_bps: None,
+                })
+                .await
+                .expect("schedule");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), shutdown.cancelled())
+            .await
+            .expect("ExitApp post_action should fire once all scheduled items finish");
+
+        engine.shutdown_graceful().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upsert_sync_item_rejects_active_ephemeral_download_url() {
+        let tmp = TempDir::new().expect("tmp");
+        let engine = DownloadEngine::new(EngineConfig::new(
+            tmp.path().join("state.db"),
+            tmp.path().to_path_buf(),
+        ))
+        .expect("engine");
+        let id = Uuid::now_v7();
+        let mut rec = dummy_record(id, tmp.path(), DownloadState::Paused);
+        rec.ephemeral_session = true;
+        rec.summary.ephemeral_session = true;
+        rec.summary.url = "https://private.example.com/secret.bin".to_string();
+        engine
+            .inner
+            .db
+            .upsert_download_async(rec)
+            .await
+            .expect("insert ephemeral");
+
+        let sync_item = zing_ipc::SyncTrackedUrl {
+            id: String::new(),
+            url: "https://private.example.com/secret.bin".to_string(),
+            filename: Some("secret.bin".to_string()),
+            save_dir: tmp.path().to_string_lossy().into_owned(),
+            queue_id: "sync".to_string(),
+            sync: Default::default(),
+            last_etag: None,
+            last_modified: None,
+            last_content_length: None,
+            last_status: "never".to_string(),
+            last_error: None,
+            last_download_id: Some(id),
+            created_at_ms: 0,
+        };
+        let err = engine
+            .upsert_sync_item_async(sync_item)
+            .await
+            .expect_err("ephemeral URL must not be tracked in SQLite periodic sync");
+        assert!(matches!(err, CoreError::InvalidUrl(_)));
+        engine.shutdown_graceful().await;
+    }
+
+    #[test]
+    fn compute_is_resume_treats_partially_downloaded_torrents_as_resume_without_zingpart() {
+        assert!(compute_is_resume(SourceKind::Torrent, 1024, false, false));
+        assert!(!compute_is_resume(SourceKind::Torrent, 0, false, false));
+        assert!(!compute_is_resume(SourceKind::Http, 1024, false, false));
+        assert!(compute_is_resume(SourceKind::Hls, 0, true, true));
+    }
+
+    #[tokio::test]
+    async fn extract_remote_zip_by_token_validates_token_and_entry_indices() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = EngineConfig::new(tmp.path().join("state.db"), tmp.path().to_path_buf());
+        let engine = DownloadEngine::new(cfg).expect("engine");
+
+        let unknown = engine
+            .extract_remote_zip_by_token_to_dir("missing-token", &[0], tmp.path())
+            .await
+            .expect_err("unknown preview token must fail");
+        assert!(matches!(unknown, CoreError::ZipPreview(_)));
+
+        let token = "tok-valid-1".to_string();
+        if let Ok(mut cache) = engine.inner.zip_previews.lock() {
+            cache.insert(
+                token.clone(),
+                CachedZipPreview {
+                    url: "https://example.com/archive.zip".to_string(),
+                    entries: vec![ZipEntryInfo {
+                        index: 0,
+                        name: "readme.txt".to_string(),
+                        compressed_size: 10,
+                        uncompressed_size: 10,
+                        compression_method: 0,
+                        crc32: 0,
+                        local_header_offset: 0,
+                        is_dir: false,
+                        modified_timestamp_ms: None,
+                    }],
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        let bad_idx = engine
+            .extract_remote_zip_by_token_to_dir(&token, &[99], tmp.path())
+            .await
+            .expect_err("out-of-bounds entry index must fail");
+        assert!(matches!(bad_idx, CoreError::ZipPreview(_)));
+
+        engine.shutdown_graceful().await;
+    }
+
+    #[tokio::test]
+    async fn running_task_exit_guard_does_not_evict_newer_run_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(tmp.path().join("state.db"), tmp.path().join("dl"));
+        let engine = DownloadEngine::new(cfg).unwrap();
+
+        let id = Uuid::now_v7();
+        let (done_tx_old, _done_rx_old) = tokio::sync::watch::channel(false);
+        let (done_tx_new, done_rx_new) = tokio::sync::watch::channel(false);
+        let old_guard = RunningTaskExitGuard {
+            inner_weak: Arc::downgrade(&engine.inner),
+            id,
+            run_id: 1,
+            done_tx: done_tx_old,
+        };
+        if let Ok(mut guard) = engine.inner.running.lock() {
+            guard.insert(
+                id,
+                RunningTask {
+                    run_id: 2,
+                    queue_id: Arc::new(Mutex::new("main".to_string())),
+                    source_kind: SourceKind::Http,
+                    cancel: CancellationToken::new(),
+                    handle: None,
+                    done_rx: done_rx_new,
+                    item_limiter: Arc::new(TokenBucket::new(None)),
+                    max_connections: Arc::new(AtomicU32::new(1)),
+                    max_connections_notify: Arc::new(Notify::new()),
+                },
+            );
+        }
+
+        drop(old_guard);
+        assert!(
+            engine.inner.running.lock().unwrap().get(&id).is_some_and(|t| t.run_id == 2),
+            "old RunningTaskExitGuard must not remove newer run_id"
+        );
+        let _ = done_tx_new.send(true);
+        engine.inner.running.lock().unwrap().remove(&id);
+        engine.shutdown_graceful().await;
     }
 }

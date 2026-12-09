@@ -9,11 +9,13 @@ pub use protocol::{
     ServerEvent, TelemetryMode, WireMessage,
 };
 pub use transport::{
-    IpcError, current_user_sid, default_mutex_name, default_pipe_name, read_frame, write_frame,
+    IpcError, current_session_id, current_user_sid, default_mutex_name, default_pipe_name,
+    normalize_db_path_for_pipe_hash, read_frame, write_frame,
 };
 #[cfg(windows)]
 pub use transport::{
-    PipeClient, PipePeerInfo, PipeServer, SingleInstanceGuard, query_pipe_peer_info,
+    PipeClient, PipePeerInfo, PipeServer, PipeServerPeerPolicy, SingleInstanceGuard,
+    query_pipe_peer_info, query_pipe_server_info,
 };
 pub use types::{
     AddDownloadParams, AntivirusConfig, AntivirusScanOutcome, AppSettings, AuthScheme,

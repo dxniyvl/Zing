@@ -56,12 +56,15 @@ async function buildTarget(target) {
     path.join(rootDir, "src", "popup", "popup.css"),
     path.join(outDir, "popup.css")
   );
-  if (fs.existsSync(icon32Src)) {
-    fs.copyFileSync(icon32Src, path.join(outDir, "icons", "32.png"));
+  if (!fs.existsSync(icon32Src)) {
+    throw new Error(`Missing required extension icon: ${icon32Src}`);
   }
-  if (fs.existsSync(icon128Src)) {
-    fs.copyFileSync(icon128Src, path.join(outDir, "icons", "128.png"));
+  fs.copyFileSync(icon32Src, path.join(outDir, "icons", "32.png"));
+
+  if (!fs.existsSync(icon128Src)) {
+    throw new Error(`Missing required extension icon: ${icon128Src}`);
   }
+  fs.copyFileSync(icon128Src, path.join(outDir, "icons", "128.png"));
 
   fs.writeFileSync(
     path.join(outDir, "manifest.json"),

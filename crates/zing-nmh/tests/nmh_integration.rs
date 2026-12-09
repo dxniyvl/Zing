@@ -210,6 +210,7 @@ async fn nmh_stdio_relay_end_to_end_expired_403_refresh_and_canary_guard() {
         desktop_exe_path: None,
         cold_start_timeout: Duration::from_secs(1),
         default_client: ClientKind::NmhChrome,
+        trust_same_process_for_test: true,
     };
     let relay_handle = tokio::spawn(async move {
         run_relay(nmh_stdin, nmh_stdout, relay_cfg)
@@ -493,6 +494,7 @@ async fn p0_1_nmh_and_pipe_enforce_allowlists_and_redact_proxy_passwords() {
         desktop_exe_path: None,
         cold_start_timeout: Duration::from_secs(1),
         default_client: ClientKind::NmhChrome,
+        trust_same_process_for_test: true,
     };
     let relay_handle = tokio::spawn(async move {
         run_relay(nmh_stdin, nmh_stdout, relay_cfg)
@@ -579,7 +581,7 @@ async fn p0_1_nmh_and_pipe_enforce_allowlists_and_redact_proxy_passwords() {
 
     // 5. Direct Named Pipe client (even spoofing `ClientKind::UiMain`) must ALSO be blocked
     //    from privileged UI-only methods & `overwrite`, while legitimate CLI methods succeed.
-    let pipe_client = PipeClient::new(pipe_name);
+    let pipe_client = PipeClient::new_for_test(pipe_name);
     for blocked in ["settings.get", "settings.update", "zip.extract", "queue.upsert", "grabber.run"] {
         let err = pipe_client
             .call(ClientKind::UiMain, blocked, json!({}))
@@ -647,6 +649,7 @@ async fn nmh_relays_incognito_torrent_prompt_and_respects_method_allowlist() {
         desktop_exe_path: None,
         cold_start_timeout: Duration::from_secs(1),
         default_client: ClientKind::NmhFirefox,
+        trust_same_process_for_test: true,
     };
     let relay_handle = tokio::spawn(async move {
         run_relay(nmh_stdin, nmh_stdout, relay_cfg)
@@ -775,6 +778,7 @@ async fn p1_3_nmh_70_idle_clients_and_relay_envelope_validation() {
         desktop_exe_path: None,
         cold_start_timeout: Duration::from_secs(2),
         default_client: ClientKind::NmhChrome,
+        trust_same_process_for_test: true,
     };
     let relay_handle = tokio::spawn(async move {
         let _ = run_relay(nmh_rx, nmh_tx, cfg).await;

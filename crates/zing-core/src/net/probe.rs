@@ -9,7 +9,7 @@ use reqwest::header::{
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 use zing_ipc::{
-    CategoryKind, CookieSpec, FfmpegDelegationHint, FtpMode, ProbeResult, ProxyConfig,
+    CategoryKind, CookieSpec, FfmpegDelegationHint, FtpMode, ProbeResult, ProxyConfig, ProxyKind,
     redact_url_userinfo, sanitize_error_text,
 };
 
@@ -115,6 +115,8 @@ pub fn apply_request_headers_for_origin(
                 let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
                 let domain_match = if dom.is_empty() {
                     same_as_initial
+                } else if c.host_only || c.name.starts_with("__Host-") {
+                    host == dom
                 } else {
                     host == dom || host.ends_with(&format!(".{dom}"))
                 };
@@ -146,6 +148,42 @@ pub fn apply_request_headers_for_origin(
     headers_out
 }
 
+fn should_preserve_proxy_auth_for_url(proxy: Option<&ProxyConfig>, url: &Url) -> bool {
+    if !url.scheme().eq_ignore_ascii_case("http") {
+        // HTTPS requests are tunneled via CONNECT; sending Proxy-Authorization on the inner
+        // request would leak proxy credentials to the destination origin.
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(p) = proxy else {
+        return false;
+    };
+    match p.kind {
+        ProxyKind::None | ProxyKind::Socks4 | ProxyKind::Socks5 => false,
+        ProxyKind::Http | ProxyKind::Https => {
+            !crate::net::proxy::should_bypass_proxy_host(Some(host), false, &p.no_proxy)
+        }
+        ProxyKind::System => {
+            let Some(rules) = crate::net::proxy::detect_windows_system_proxy_rules() else {
+                return false;
+            };
+            if crate::net::proxy::should_bypass_proxy_host(
+                Some(host),
+                rules.bypass_local,
+                &rules.no_proxy,
+            ) {
+                return false;
+            }
+            matches!(
+                rules.proxy_for_scheme("http").map(|cfg| cfg.kind),
+                Some(ProxyKind::Http | ProxyKind::Https)
+            )
+        }
+    }
+}
+
 fn strip_cross_origin_sensitive_headers(headers: &mut HeaderMap, preserve_proxy_auth: bool) {
     let to_remove: Vec<HeaderName> = headers
         .keys()
@@ -174,10 +212,94 @@ pub async fn send_http_with_auth(
     client: &Client,
     method: Method,
     url: &Url,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     proxy: Option<&ProxyConfig>,
     vault: Option<&CredentialVault>,
 ) -> Result<Response, CoreError> {
+    send_http_with_auth_impl(client, method, url, headers, proxy, vault, false).await
+}
+
+fn has_explicit_proxy(proxy: Option<&ProxyConfig>) -> bool {
+    proxy.is_some_and(|p| {
+        matches!(
+            p.kind,
+            ProxyKind::Http | ProxyKind::Https | ProxyKind::Socks4 | ProxyKind::Socks5
+        )
+    })
+}
+
+pub(crate) async fn validate_ssrf_url_host(url: &Url) -> Result<(), CoreError> {
+    validate_ssrf_url_host_with_proxy(url, None).await
+}
+
+pub(crate) async fn validate_ssrf_url_host_with_proxy(
+    url: &Url,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(), CoreError> {
+    let Some(host) = url.host_str() else {
+        return Err(CoreError::InvalidUrl("URL missing host".to_string()));
+    };
+    if crate::grabber::is_private_or_loopback_host(host) {
+        return Err(CoreError::InvalidUrl(format!(
+            "SSRF guard blocked private/loopback host '{host}'"
+        )));
+    }
+    if has_explicit_proxy(proxy) {
+        // Explicit proxies resolve hostnames remotely; skip local DNS to prevent DNS leaks and
+        // allow split-DNS hosts while still blocking literal private/loopback targets above.
+        return Ok(());
+    }
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if bare_host.parse::<std::net::IpAddr>().is_err() {
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, 0))
+            .await
+            .map_err(|e| {
+                CoreError::Network(format!(
+                    "SSRF guard DNS resolution failed for '{host}': {e}"
+                ))
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(CoreError::Network(format!(
+                "SSRF guard DNS resolution returned no addresses for '{host}'"
+            )));
+        }
+        for addr in addrs {
+            if crate::grabber::is_disallowed_ssrf_ip(addr.ip()) {
+                return Err(CoreError::InvalidUrl(format!(
+                    "SSRF guard blocked '{host}' resolving to private/loopback IP"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Variant of [`send_http_with_auth`] that blocks redirects or targets pointing to private,
+/// loopback, link-local, metadata, or CGNAT hosts (for public HLS/DASH manifest SSRF defense).
+pub async fn send_http_with_auth_ssrf(
+    client: &Client,
+    method: Method,
+    url: &Url,
+    headers: HeaderMap,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<Response, CoreError> {
+    send_http_with_auth_impl(client, method, url, headers, proxy, vault, true).await
+}
+
+async fn send_http_with_auth_impl(
+    client: &Client,
+    method: Method,
+    url: &Url,
+    mut headers: HeaderMap,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    enforce_ssrf: bool,
+) -> Result<Response, CoreError> {
+    let initial_origin_is_public = url
+        .host_str()
+        .is_some_and(|h| !crate::grabber::is_private_or_loopback_host(h));
     let mut tried_proxy_auth = false;
     let mut tried_origin_auth = false;
     let mut redirect_hops = 0usize;
@@ -185,7 +307,22 @@ pub async fn send_http_with_auth(
     let mut current_url = url.clone();
     let mut current_method = method.clone();
     loop {
-        let resp = client
+        if enforce_ssrf {
+            validate_ssrf_url_host_with_proxy(&current_url, proxy).await?;
+        }
+        let ssrf_pinned_client =
+            if (enforce_ssrf || (initial_origin_is_public && redirect_hops > 0))
+                && !has_explicit_proxy(proxy)
+            {
+                Some(crate::grabber::build_grabber_http_client(
+                    current_url.as_str(),
+                    proxy,
+                )?)
+            } else {
+                None
+            };
+        let active_client = ssrf_pinned_client.as_ref().unwrap_or(client);
+        let resp = active_client
             .request(current_method.clone(), current_url.clone())
             .headers(headers.clone())
             .send()
@@ -202,12 +339,18 @@ pub async fn send_http_with_auth(
                     next_url.scheme()
                 )));
             }
+            if enforce_ssrf || initial_origin_is_public {
+                validate_ssrf_url_host_with_proxy(&next_url, proxy).await?;
+            }
             redirect_hops += 1;
             if redirect_hops > 10 {
                 return Err(CoreError::Network("too many HTTP redirects".to_string()));
             }
             if next_url.origin() != current_url.origin() {
-                strip_cross_origin_sensitive_headers(&mut headers, proxy.is_some());
+                strip_cross_origin_sensitive_headers(
+                    &mut headers,
+                    should_preserve_proxy_auth_for_url(proxy, &next_url),
+                );
                 tried_origin_auth = false;
             }
             if resp.status() == StatusCode::SEE_OTHER
@@ -244,7 +387,7 @@ pub async fn send_http_with_auth(
                     }
                 }
 
-                if tried_proxy_auth {
+                if tried_proxy_auth || !should_preserve_proxy_auth_for_url(proxy, &current_url) {
                     return Ok(resp);
                 }
                 tried_proxy_auth = true;
@@ -727,7 +870,10 @@ fn parse_content_disposition_filename(cd: &str) -> Option<String> {
             let val = val.trim();
             if key_lower == "filename*" {
                 let unquoted = unquote_cd_value(val);
-                if let Some((_, encoded)) = unquoted.rsplit_once('\'') {
+                // RFC 5987 ext-value = charset "'" [ language ] "'" value-chars
+                if let Some((_, after_charset)) = unquoted.split_once('\'')
+                    && let Some((_, encoded)) = after_charset.split_once('\'')
+                {
                     let decoded = percent_decode(encoded);
                     if !decoded.is_empty() {
                         return Some(decoded);
@@ -737,7 +883,7 @@ fn parse_content_disposition_filename(cd: &str) -> Option<String> {
                 let unquoted = unquote_cd_value(val);
                 let unquoted = unquoted.trim();
                 if !unquoted.is_empty() {
-                    fallback_filename = Some(percent_decode(unquoted));
+                    fallback_filename = Some(unquoted.to_string());
                 }
             }
         }
@@ -932,6 +1078,16 @@ mod tests {
             &u,
         );
         assert_eq!(name, "my report_v1.pdf");
+        let apostrophe = resolve_filename(
+            Some("attachment; filename*=UTF-8''bob's%20file.pdf"),
+            &u,
+        );
+        assert_eq!(apostrophe, "bob's file.pdf");
+        let literal_pct = resolve_filename(
+            Some("attachment; filename=\"100%25_report.pdf\""),
+            &u,
+        );
+        assert_eq!(literal_pct, "100%25_report.pdf");
         assert_eq!(sanitize_windows_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_windows_filename("CON .txt"), "_CON .txt");
         assert_eq!(sanitize_windows_filename("NUL   .tar.gz"), "_NUL   .tar.gz");
@@ -993,5 +1149,260 @@ mod tests {
         assert!(parse_content_range("bytes 500-100/4096").is_none());
         assert!(parse_content_range("bytes 0-4096/4096").is_none());
         assert!(parse_content_range("items 0-10/20").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_http_with_auth_ssrf_blocks_loopback_and_metadata_targets() {
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+
+        for target in [
+            "http://127.0.0.1:80/test",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost./test",
+            "http://[64:ff9b::127.0.0.1]/test",
+        ] {
+            let url = Url::parse(target).expect("url");
+            let err = send_http_with_auth_ssrf(
+                &client,
+                Method::GET,
+                &url,
+                HeaderMap::new(),
+                None,
+                None,
+            )
+            .await
+            .expect_err("private/metadata target must be blocked");
+            assert!(matches!(err, CoreError::InvalidUrl(_)), "unexpected error: {err:?}");
+        }
+    }
+
+    #[test]
+    fn should_preserve_proxy_auth_for_url_scopes_https_bypass_and_socks5() {
+        let http_proxy = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "proxy.example.com".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            no_proxy: vec!["*.internal.local".to_string(), "127.0.0.1".to_string()],
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let socks5_proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "proxy.example.com".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+
+        let public_http = Url::parse("http://cdn.example.com/file.bin").expect("url");
+        let public_https = Url::parse("https://cdn.example.com/file.bin").expect("url");
+        let bypassed_wildcard = Url::parse("http://api.internal.local/file.bin").expect("url");
+        let bypassed_ip = Url::parse("http://127.0.0.1:8080/file.bin").expect("url");
+
+        assert!(should_preserve_proxy_auth_for_url(Some(&http_proxy), &public_http));
+        assert!(!should_preserve_proxy_auth_for_url(Some(&http_proxy), &public_https));
+        assert!(!should_preserve_proxy_auth_for_url(
+            Some(&http_proxy),
+            &bypassed_wildcard
+        ));
+        assert!(!should_preserve_proxy_auth_for_url(Some(&http_proxy), &bypassed_ip));
+        assert!(!should_preserve_proxy_auth_for_url(
+            Some(&socks5_proxy),
+            &public_http
+        ));
+        assert!(!should_preserve_proxy_auth_for_url(None, &public_http));
+    }
+
+    #[tokio::test]
+    async fn send_http_with_auth_strips_proxy_authorization_on_redirect_to_bypassed_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_task = tokio::spawn(async move {
+            let (mut sock, _) = target_listener.accept().await.expect("accept target");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read target");
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            req_text
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let origin_addr = origin_listener.local_addr().expect("origin addr");
+        let redirect_loc = format!("http://127.0.0.1:{}/final", target_addr.port());
+        let origin_task = tokio::spawn(async move {
+            // 1. 407 challenge
+            let (mut s1, _) = origin_listener.accept().await.expect("accept 1");
+            let mut buf = vec![0u8; 4096];
+            let _ = s1.read(&mut buf).await;
+            let _ = s1
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+
+            // 2. Authenticated retry -> 302 redirect to bypassed 127.0.0.1
+            let (mut s2, _) = origin_listener.accept().await.expect("accept 2");
+            let n2 = s2.read(&mut buf).await.expect("read 2");
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_ascii_lowercase();
+            assert!(
+                req2.contains("proxy-authorization: basic "),
+                "expected proxy-authorization on initial hop: {req2}"
+            );
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s2.write_all(resp.as_bytes()).await;
+        });
+
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".to_string(),
+            port: origin_addr.port(),
+            username: Some("proxyuser".to_string()),
+            password: Some("proxypass".to_string()),
+            no_proxy: vec!["127.0.0.1".to_string()],
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let start_url = Url::parse(&format!("http://localhost:{}/start", origin_addr.port()))
+            .expect("start url");
+        let resp = send_http_with_auth(
+            &client,
+            Method::GET,
+            &start_url,
+            HeaderMap::new(),
+            Some(&proxy_cfg),
+            None,
+        )
+        .await
+        .expect("redirect flow should succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let target_req = target_task.await.expect("target task").to_ascii_lowercase();
+        let _ = origin_task.await;
+        assert!(
+            !target_req.contains("proxy-authorization"),
+            "Proxy-Authorization leaked to bypassed redirect target: {target_req}"
+        );
+    }
+
+    #[test]
+    fn host_only_and_host_prefix_cookies_do_not_leak_to_subdomains() {
+        let cookies = vec![
+            CookieSpec {
+                name: "host_sid".to_string(),
+                value: "v1".to_string(),
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                host_only: true,
+                expires_at_ms: None,
+            },
+            CookieSpec {
+                name: "__Host-csrf".to_string(),
+                value: "v2".to_string(),
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                host_only: false,
+                expires_at_ms: None,
+            },
+            CookieSpec {
+                name: "dom_cookie".to_string(),
+                value: "v3".to_string(),
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                host_only: false,
+                expires_at_ms: None,
+            },
+        ];
+        let exact = Url::parse("https://example.com/file.bin").unwrap();
+        let sub = Url::parse("https://cdn.example.com/file.bin").unwrap();
+
+        let h_exact = apply_request_headers_for_origin(
+            HeaderMap::new(),
+            &HashMap::new(),
+            &cookies,
+            Some(&exact),
+            &exact,
+        );
+        let exact_cookie = h_exact.get(COOKIE).unwrap().to_str().unwrap();
+        assert!(exact_cookie.contains("host_sid=v1"));
+        assert!(exact_cookie.contains("__Host-csrf=v2"));
+        assert!(exact_cookie.contains("dom_cookie=v3"));
+
+        let h_sub = apply_request_headers_for_origin(
+            HeaderMap::new(),
+            &HashMap::new(),
+            &cookies,
+            Some(&exact),
+            &sub,
+        );
+        let sub_cookie = h_sub.get(COOKIE).unwrap().to_str().unwrap();
+        assert!(!sub_cookie.contains("host_sid=v1"));
+        assert!(!sub_cookie.contains("__Host-csrf=v2"));
+        assert!(sub_cookie.contains("dom_cookie=v3"));
+    }
+
+    #[tokio::test]
+    async fn validate_ssrf_url_host_allows_public_ipv6_literals_and_skips_local_dns_for_explicit_proxy() {
+        let public_v6 = Url::parse("https://[2606:4700:4700::1111]/file.bin").unwrap();
+        validate_ssrf_url_host_with_proxy(&public_v6, None)
+            .await
+            .expect("public bracketed IPv6 literal must pass SSRF validation");
+
+        for blocked in [
+            "http://[::1]/secret",
+            "http://[fe80::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+        ] {
+            let u = Url::parse(blocked).unwrap();
+            assert!(
+                validate_ssrf_url_host_with_proxy(&u, None).await.is_err(),
+                "{blocked} must be blocked"
+            );
+        }
+
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let split_dns_url = Url::parse("https://nonexistent.invalid/manifest.m3u8").unwrap();
+        validate_ssrf_url_host_with_proxy(&split_dns_url, Some(&proxy))
+            .await
+            .expect("explicit proxy must not resolve hostname via local DNS");
+        let literal_loopback = Url::parse("http://127.0.0.1/secret").unwrap();
+        assert!(
+            validate_ssrf_url_host_with_proxy(&literal_loopback, Some(&proxy))
+                .await
+                .is_err()
+        );
     }
 }

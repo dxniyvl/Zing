@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 
 fn sibling_zing_exe_from(current_exe: &Path) -> Option<PathBuf> {
     let dir = current_exe.parent()?;
@@ -56,21 +56,25 @@ fn run_wrapper(zing_exe: &Path, args: Vec<OsString>) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn main() -> ExitCode {
+fn exit_status_code(code: i32) -> i32 {
+    code
+}
+
+fn main() {
     let zing_exe = match resolve_sibling_zing_exe() {
         Ok(p) => p,
         Err(err) => {
             eprintln!("idmctl error: {err}");
-            return ExitCode::from(1);
+            std::process::exit(1);
         }
     };
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run_wrapper(&zing_exe, args) {
-        Ok(code) => ExitCode::from((code & 0xff) as u8),
+        Ok(code) => std::process::exit(exit_status_code(code)),
         Err(err) => {
             eprintln!("idmctl error: {err}");
-            ExitCode::from(1)
+            std::process::exit(1);
         }
     }
 }
@@ -88,5 +92,11 @@ mod tests {
             PathBuf::from(r"C:\Program Files\Zing\bin\zing")
         };
         assert_eq!(sibling_zing_exe_from(self_path), Some(expected));
+    }
+
+    #[test]
+    fn preserves_full_32bit_exit_codes_without_u8_truncation() {
+        assert_eq!(exit_status_code(256), 256);
+        assert_eq!(exit_status_code(-1_073_741_510), -1_073_741_510);
     }
 }

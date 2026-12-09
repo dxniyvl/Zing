@@ -160,7 +160,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
 
   return (
     <header
-      className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-titlebar)] pl-3"
+      className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-titlebar)] ps-3"
       data-tauri-drag-region
     >
       {/* Left: Brand mark + drag region */}
@@ -184,7 +184,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       <div className="mx-4 flex max-w-[340px] flex-1 items-center">
         <div className="relative flex w-full items-center">
           <Search
-            className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]"
+            className="pointer-events-none absolute start-2.5 h-3.5 w-3.5 text-[var(--text-muted)]"
             strokeWidth={1.5}
           />
           <input
@@ -193,14 +193,14 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder={t("titlebar.searchPlaceholder")}
-            className="h-[26px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-input)] pl-8 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            className="h-[26px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-input)] ps-8 pe-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
           {search && (
             <button
               type="button"
               onClick={() => onSearchChange("")}
               aria-label="Clear search"
-              className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              className="absolute end-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />
             </button>
@@ -226,7 +226,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             }`}
           >
             <Gauge className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
-            <span className="min-w-[68px] text-right">{formatSpeed(globalBps)}</span>
+            <span className="min-w-[68px] text-end">{formatSpeed(globalBps)}</span>
             {activeCount > 0 && (
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
             )}
@@ -344,7 +344,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={cycleTheme}
           title={t("titlebar.themeToggle")}
-          className="mr-1 flex h-[26px] w-[28px] items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
+          className="me-1 flex h-[26px] w-[28px] items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
         >
           <ThemeIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
         </button>

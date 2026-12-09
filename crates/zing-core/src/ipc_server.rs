@@ -85,6 +85,10 @@ fn classify_pipe_peer(
                     .ok()
                     .as_deref()
                     == Some(peer_d)
+                || std::fs::canonicalize(peer_d.join("bin"))
+                    .ok()
+                    .as_deref()
+                    == Some(srv_d)
         }
         _ => false,
     };
@@ -177,7 +181,7 @@ fn pipe_rpc_timeout(client: zing_ipc::ClientKind, method: &str) -> Duration {
                 Duration::from_millis(2000)
             }
             "ext.report_media_stream" | "media.probe_manifest" | "media.probe_playlist" => {
-                Duration::from_millis(9000)
+                Duration::from_secs(40)
             }
             "ext.intercept_download"
             | "ext.open_add_dialog"
@@ -258,16 +262,36 @@ pub async fn serve_bound_named_pipe_with_policy(
                 };
 
                 let WireMessage::Req {
+                    v,
                     id,
                     client,
                     method,
                     params,
-                    ..
                 } = msg
                 else {
                     // Close immediately on unexpected non-Req frames so peers cannot reset idle timers.
                     break;
                 };
+
+                if v != zing_ipc::PROTOCOL_VERSION {
+                    let frame = WireMessage::err_response(
+                        id,
+                        RpcError::new(
+                            ErrorCode::InvalidParams,
+                            format!(
+                                "unsupported IPC protocol version {v} (expected {})",
+                                zing_ipc::PROTOCOL_VERSION
+                            ),
+                            false,
+                        ),
+                    );
+                    let _ = tokio::time::timeout(
+                        idle_timeout.min(Duration::from_secs(2)),
+                        write_frame(&mut stream, &frame),
+                    )
+                    .await;
+                    break;
+                }
 
                 let peer_trust = classify_pipe_peer(peer_info.as_ref(), client, peer_policy);
                 let reply = match tokio::time::timeout(
@@ -302,7 +326,10 @@ pub async fn serve_bound_named_pipe_with_policy(
                 };
                 let write_res =
                     tokio::time::timeout(write_timeout, write_frame(&mut stream, &frame)).await;
-                if !matches!(write_res, Ok(Ok(()))) || shutdown_clone.is_cancelled() {
+                if !matches!(write_res, Ok(Ok(())))
+                    || peer_trust == PipePeerTrust::Unverified
+                    || shutdown_clone.is_cancelled()
+                {
                     break;
                 }
             }
@@ -424,7 +451,7 @@ pub fn is_pipe_method_allowed_for_peer(
             peer_trust == PipePeerTrust::VerifiedUiMain && is_pipe_method_allowed(client, method)
         }
         zing_ipc::ClientKind::NmhChrome | zing_ipc::ClientKind::NmhFirefox => {
-            is_nmh_method_allowed(method)
+            peer_trust == PipePeerTrust::VerifiedNmh && is_nmh_method_allowed(method)
         }
         zing_ipc::ClientKind::UiBasket | zing_ipc::ClientKind::UiDialog => false,
     }
@@ -438,6 +465,13 @@ fn validate_external_add_params(
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
             "conflict_policy 'overwrite' is not permitted over external IPC",
+            false,
+        ));
+    }
+    if p.session_token.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "session_token is not permitted over external IPC",
             false,
         ));
     }
@@ -473,16 +507,10 @@ fn validate_external_add_params(
                 false,
             ));
         }
-        if p.session_token.is_some() {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                "session_token is not permitted over external IPC",
-                false,
-            ));
-        }
         let trimmed = p.url.trim_start();
         let lower_prefix: String = trimmed.chars().take(12).collect::<String>().to_ascii_lowercase();
         if crate::torrent::is_magnet_uri(trimmed)
+            || crate::torrent::is_torrent_file_url(trimmed)
             || lower_prefix.starts_with("torrent://")
             || lower_prefix.starts_with("file://")
         {
@@ -542,18 +570,39 @@ pub async fn dispatch_pipe_rpc_with_peer(
                 validate_external_add_params(client, item)?;
             }
         }
-        "download.probe" | "media.probe_manifest" | "media.probe_playlist" if is_nmh => {
-            if params.get("proxy").is_some_and(|v| !v.is_null()) {
+        "download.probe" | "media.probe_manifest" | "media.probe_playlist" => {
+            if params.get("session_token").is_some_and(|v| !v.is_null()) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "session_token is not permitted over external IPC",
+                    false,
+                ));
+            }
+            if is_nmh && params.get("proxy").is_some_and(|v| !v.is_null()) {
                 return Err(RpcError::new(
                     ErrorCode::InvalidParams,
                     "proxy override is not permitted from browser Native Messaging",
                     false,
                 ));
             }
-            if params.get("session_token").is_some_and(|v| !v.is_null()) {
+        }
+        "download.refresh_address" if is_nmh => {
+            let has_new_url = params
+                .get("new_url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_new_url {
                 return Err(RpcError::new(
                     ErrorCode::InvalidParams,
-                    "session_token is not permitted from browser Native Messaging",
+                    "download.refresh_address requires 'new_url' from browser Native Messaging",
+                    false,
+                ));
+            }
+            let target_id = parse_uuid_field(&params, "id")?;
+            if !engine.is_link_refresh_armed_async(target_id).await {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidStateTransition,
+                    "download is not armed for browser link refresh",
                     false,
                 ));
             }
@@ -711,8 +760,12 @@ pub async fn dispatch_rpc(
             Ok(json!({ "accepted": accepted, "ok": true }))
         }
         "system.shutdown" => {
+            let graceful_timeout_ms = params
+                .get("graceful_timeout_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| ms.min(30_000));
             shutdown.cancel();
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "graceful_timeout_ms": graceful_timeout_ms }))
         }
         "download.probe" => {
             let req: ProbeParams = serde_json::from_value(params)
@@ -899,8 +952,16 @@ pub async fn dispatch_rpc(
                 .transpose()
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
             let resume = parse_optional_bool(&params, "resume", true)?;
+            let ephemeral_session = parse_optional_bool(&params, "ephemeral_session", false)?;
             let item = engine
-                .refresh_download_address_with_context_async(id, new_url, headers, cookies, resume)
+                .refresh_download_address_with_ephemeral_async(
+                    id,
+                    new_url,
+                    headers,
+                    cookies,
+                    resume,
+                    ephemeral_session,
+                )
                 .await
                 .map_err(core_err_to_rpc)?;
             serde_json::to_value(json!({ "item": item }))
@@ -1280,16 +1341,34 @@ pub async fn dispatch_rpc(
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
         "zip.extract" => {
-            let url = params
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'url'", false))?;
             let dest_dir = params
                 .get("dest_dir")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
                     RpcError::new(ErrorCode::InvalidParams, "missing 'dest_dir'", false)
                 })?;
+            let root = std::path::PathBuf::from(dest_dir);
+
+            if let Some(token) = params.get("preview_token").and_then(Value::as_str)
+                && let Some(raw_indices) = params.get("entry_indices")
+            {
+                let entry_indices: Vec<usize> = serde_json::from_value(raw_indices.clone())
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+                let paths = engine
+                    .extract_remote_zip_by_token_to_dir(token, &entry_indices, &root)
+                    .await
+                    .map_err(core_err_to_rpc)?;
+                let extracted: Vec<String> = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                return Ok(json!({ "extracted_paths": extracted }));
+            }
+
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'url'", false))?;
             let entries: Vec<zing_ipc::ZipEntryInfo> = serde_json::from_value(
                 params
                     .get("entries")
@@ -1297,7 +1376,7 @@ pub async fn dispatch_rpc(
                     .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'entries'", false))?,
             )
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
-            let root = std::path::PathBuf::from(dest_dir);
+            crate::zip_preview::validate_zip_extract_batch(&entries).map_err(core_err_to_rpc)?;
             let mut extracted = Vec::with_capacity(entries.len());
             for entry in &entries {
                 let path = engine
@@ -1493,6 +1572,21 @@ pub async fn dispatch_rpc(
             serde_json::to_value(summary)
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
         }
+        "torrent.set_seeding_policy" => {
+            let id = parse_uuid_field(&params, "id")?;
+            let raw_policy = params
+                .get("seeding_policy")
+                .cloned()
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing 'seeding_policy'", false))?;
+            let seeding_policy: zing_ipc::SeedingPolicy = serde_json::from_value(raw_policy)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string(), false))?;
+            let summary = engine
+                .set_torrent_seeding_policy_async(id, seeding_policy)
+                .await
+                .map_err(core_err_to_rpc)?;
+            serde_json::to_value(summary)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string(), false))
+        }
         _ => Err(RpcError::new(
             ErrorCode::InvalidParams,
             format!("unknown RPC method '{method}'"),
@@ -1580,6 +1674,27 @@ mod tests {
     use super::*;
     use crate::EngineConfig;
     use tempfile::TempDir;
+
+    #[test]
+    fn media_probe_pipe_rpc_timeout_allows_full_probe_budget() {
+        for client in [
+            zing_ipc::ClientKind::NmhChrome,
+            zing_ipc::ClientKind::NmhFirefox,
+        ] {
+            assert_eq!(
+                pipe_rpc_timeout(client, "ext.report_media_stream"),
+                Duration::from_secs(40)
+            );
+            assert_eq!(
+                pipe_rpc_timeout(client, "media.probe_manifest"),
+                Duration::from_secs(40)
+            );
+            assert_eq!(
+                pipe_rpc_timeout(client, "media.probe_playlist"),
+                Duration::from_secs(40)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn rejects_malformed_optional_typed_rpc_params_with_invalid_params() {

@@ -73,7 +73,7 @@ function classifyDisconnectReason(reason: string, hadMessage: boolean): NativeEr
 
 function classifyRpcError(message: string): NativeErrorKind {
   if (
-    /not reachable|failed to connect to Zing engine|Named Pipe relay is only supported|failed to launch Zing desktop/i.test(
+    /not reachable|failed to connect to Zing engine|Named Pipe relay is only supported|failed to launch Zing desktop|timed out before cold-start|timed out after cold-start|cold-start/i.test(
       message
     )
   ) {
@@ -275,14 +275,14 @@ class NativeHostClient {
   }
 
   focusUi(window: "main" | "basket" = "main"): Promise<{ ok?: boolean }> {
-    return this.call<{ ok?: boolean }>("system.focus_ui", { window }, 11000);
+    return this.call<{ ok?: boolean }>("system.focus_ui", { window }, 15000);
   }
 
   interceptDownload(params: ExtInterceptParams): Promise<ExtInterceptResult> {
     return this.call<ExtInterceptResult>(
       "ext.intercept_download",
       params as unknown as Record<string, unknown>,
-      11000
+      15000
     );
   }
 
@@ -290,12 +290,13 @@ class NativeHostClient {
     id: string,
     newUrl: string,
     headers: Record<string, string>,
-    cookies: CookieSpec[]
+    cookies: CookieSpec[],
+    ephemeralSession = false
   ): Promise<{ item: unknown }> {
     return this.call<{ item: unknown }>(
       "download.refresh_address",
-      { id, new_url: newUrl, headers, cookies, resume: true },
-      11000
+      { id, new_url: newUrl, headers, cookies, resume: true, ephemeral_session: ephemeralSession },
+      15000
     );
   }
 
@@ -303,7 +304,7 @@ class NativeHostClient {
     return this.call<{ added_ids: string[] }>(
       "download.add_batch",
       { items, queue_id: "main" },
-      11000
+      15000
     );
   }
 
@@ -311,7 +312,7 @@ class NativeHostClient {
     return this.call<{ item: unknown }>(
       "download.add",
       params as unknown as Record<string, unknown>,
-      11000
+      15000
     );
   }
 
@@ -319,7 +320,7 @@ class NativeHostClient {
     return this.call<{ ok?: boolean }>(
       "ext.open_add_dialog",
       params as unknown as Record<string, unknown>,
-      11000
+      15000
     );
   }
 

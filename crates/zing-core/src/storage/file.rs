@@ -10,55 +10,57 @@ const HASH_BUF_SIZE: usize = 256 * 1024;
 /// Windows legacy MAX_PATH threshold (260 chars minus room for `.zingpart` and null terminator).
 pub const WINDOWS_EXTENDED_PATH_THRESHOLD: usize = 240;
 
-/// Converts long absolute Windows paths (`>= 240` UTF-16 code units) into extended-length
-/// `\\?\` (or `\\?\UNC\`) paths so Win32 file APIs never fail with `ERROR_PATH_NOT_FOUND`
-/// on deep directories or long Unicode filenames.
+/// Converts long Windows paths (`>= 240` UTF-16 code units once resolved) into extended-length
+/// `\\?\` (or `\\?\UNC\`) paths using `std::path::absolute` + WTF-16 encoding so Win32 file APIs
+/// handle long relative paths, drive-relative paths (`C:foo`), and unpaired surrogates cleanly.
 pub fn to_windows_extended_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let raw = path.to_string_lossy();
-        if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let prefix_ext_disk: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        let prefix_dev: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+        if raw_wide.starts_with(&prefix_ext_disk) || raw_wide.starts_with(&prefix_dev) {
             return path.to_path_buf();
         }
-        let utf16_len = raw.encode_utf16().count();
-        if utf16_len < WINDOWS_EXTENDED_PATH_THRESHOLD {
-            return path.to_path_buf();
-        }
-        // Normalize `/` -> `\` and resolve `.` / `..` cleanly before adding `\\?\`
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(path)
-        } else {
+
+        let Ok(abs_raw) = std::path::absolute(path) else {
             return path.to_path_buf();
         };
-        let norm = normalize_windows_slashes(&abs);
-        if let Some(unc_tail) = norm.strip_prefix(r"\\") {
-            PathBuf::from(format!(r"\\?\UNC\{unc_tail}"))
+        let mut abs = PathBuf::new();
+        for comp in abs_raw.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    abs.pop();
+                }
+                other => abs.push(other.as_os_str()),
+            }
+        }
+        let abs_wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        if abs_wide.len() < WINDOWS_EXTENDED_PATH_THRESHOLD {
+            return path.to_path_buf();
+        }
+        if abs_wide.starts_with(&prefix_ext_disk) || abs_wide.starts_with(&prefix_dev) {
+            return abs;
+        }
+        let prefix_unc: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+        if abs_wide.starts_with(&prefix_unc) {
+            let mut ext: Vec<u16> = OsString::from(r"\\?\UNC\").encode_wide().collect();
+            ext.extend_from_slice(&abs_wide[2..]);
+            PathBuf::from(OsString::from_wide(&ext))
         } else {
-            PathBuf::from(format!(r"\\?\{norm}"))
+            let mut ext: Vec<u16> = OsString::from(r"\\?\").encode_wide().collect();
+            ext.extend_from_slice(&abs_wide);
+            PathBuf::from(OsString::from_wide(&ext))
         }
     }
     #[cfg(not(windows))]
     {
         path.to_path_buf()
     }
-}
-
-#[cfg(windows)]
-fn normalize_windows_slashes(path: &Path) -> String {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out.to_string_lossy().replace('/', r"\")
 }
 
 /// Writes `data` to `path`, creating parent directories and transparently supporting Windows
@@ -136,8 +138,22 @@ pub fn prepare_part_file(
         .write(true)
         .create(true)
         .truncate(!resume);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ (0x1): allow read-only inspection while blocking concurrent writers.
+        opts.share_mode(0x0000_0001);
+    }
     apply_windows_overlapped_flag(&mut opts);
-    let file = opts.open(&eff_path)?;
+    let file = opts.open(&eff_path).map_err(|e| {
+        if e.raw_os_error() == Some(32) {
+            CoreError::FileConflict {
+                path: part_path.display().to_string(),
+            }
+        } else {
+            CoreError::Io(e)
+        }
+    })?;
 
     configure_part_file(file, total_bytes, resume)
 }
@@ -158,33 +174,60 @@ impl Drop for OverlappedEvent {
 }
 
 #[cfg(windows)]
-fn with_thread_local_overlapped<F, R>(offset: u64, f: F) -> R
+fn with_overlapped_event<F, R>(
+    event: windows_sys::Win32::Foundation::HANDLE,
+    offset: u64,
+    f: F,
+) -> std::io::Result<R>
 where
-    F: FnOnce(&mut windows_sys::Win32::System::IO::OVERLAPPED) -> R,
+    F: FnOnce(&mut windows_sys::Win32::System::IO::OVERLAPPED) -> std::io::Result<R>,
 {
     use windows_sys::Win32::System::IO::OVERLAPPED;
-    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
+    use windows_sys::Win32::System::Threading::ResetEvent;
 
-    std::thread_local! {
-        static THREAD_OV_EVENT: OverlappedEvent = OverlappedEvent({
-            // SAFETY: Creating an unnamed manual-reset initially-unsignaled Win32 event is FFI-safe.
-            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+    if event.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error().unwrap_or(0) != 0 {
+            err
+        } else {
+            std::io::Error::other("Win32 CreateEventW returned null overlapped event handle")
         });
     }
-
-    THREAD_OV_EVENT.with(|ev| {
-        if !ev.0.is_null() {
-            // SAFETY: `ev.0` is a valid manual-reset event handle owned by this thread.
-            unsafe {
-                ResetEvent(ev.0);
-            }
+    // SAFETY: `event` is a valid manual-reset event handle owned by this thread.
+    unsafe {
+        if ResetEvent(event) == 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: Zero-initializing `OVERLAPPED` is valid for Win32 overlapped I/O.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.Anonymous.Anonymous.Offset = offset as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        ov.hEvent = ev.0;
-        f(&mut ov)
+    }
+    // SAFETY: Zero-initializing `OVERLAPPED` is valid for Win32 overlapped I/O.
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    ov.hEvent = event;
+    f(&mut ov)
+}
+
+#[cfg(windows)]
+fn with_thread_local_overlapped<F, R>(offset: u64, f: F) -> std::io::Result<R>
+where
+    F: FnOnce(&mut windows_sys::Win32::System::IO::OVERLAPPED) -> std::io::Result<R>,
+{
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    std::thread_local! {
+        static THREAD_OV_EVENT: std::cell::RefCell<OverlappedEvent> = std::cell::RefCell::new(OverlappedEvent({
+            // SAFETY: Creating an unnamed manual-reset initially-unsignaled Win32 event is FFI-safe.
+            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+        }));
+    }
+
+    THREAD_OV_EVENT.with(|cell| {
+        let mut ev = cell.borrow_mut();
+        if ev.0.is_null() {
+            // SAFETY: Retry event creation if an earlier transient handle exhaustion failed.
+            ev.0 = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        }
+        with_overlapped_event(ev.0, offset, f)
     })
 }
 
@@ -221,19 +264,20 @@ fn set_sparse_state(file: &File, enable: bool) -> bool {
                 ov,
             );
             if ok != 0 {
-                return true;
+                return Ok(true);
             }
             if GetLastError() == ERROR_IO_PENDING {
-                return GetOverlappedResult(
+                return Ok(GetOverlappedResult(
                     file.as_raw_handle() as HANDLE,
                     ov,
                     &mut bytes_returned,
                     1,
-                ) != 0;
+                ) != 0);
             }
-            false
+            Ok(false)
         }
     })
+    .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -266,7 +310,7 @@ pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::R
         while !data.is_empty() {
             let chunk_len = data.len().min(u32::MAX as usize) as u32;
             let mut written: u32 = 0;
-            let res: std::io::Result<u32> = with_thread_local_overlapped(offset, |ov| {
+            let written_bytes: u32 = with_thread_local_overlapped(offset, |ov| {
                 // SAFETY: `handle` is open and `data` remains valid until synchronous or overlapped completion.
                 unsafe {
                     let ok = WriteFile(
@@ -292,8 +336,8 @@ pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::R
                         }
                     }
                 }
-            });
-            let n = res? as usize;
+            })?;
+            let n = written_bytes as usize;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
@@ -456,6 +500,95 @@ pub fn move_file_ex_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Writes Windows Mark-of-the-Web (`:Zone.Identifier` NTFS Alternate Data Stream with `ZoneId=3`)
+/// onto `path`. For `ephemeral_session == true` (Incognito), omits `ReferrerUrl` and `HostUrl`.
+/// Best-effort: silently ignores errors on filesystems without ADS support (e.g., exFAT/FAT32).
+pub fn write_mark_of_the_web(
+    path: &Path,
+    source_url: Option<&str>,
+    referrer_url: Option<&str>,
+    ephemeral_session: bool,
+) {
+    #[cfg(windows)]
+    {
+        let ext = to_windows_extended_path(path);
+        if !std::fs::symlink_metadata(&ext).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+        if !ephemeral_session {
+            if let Some(raw_ref) = referrer_url.map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(parsed) = url::Url::parse(raw_ref)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                let safe = zing_ipc::redact_url_userinfo(parsed.as_str()).replace(['\r', '\n'], "");
+                content.push_str("ReferrerUrl=");
+                content.push_str(&safe);
+                content.push_str("\r\n");
+            }
+            if let Some(raw_src) = source_url.map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(parsed) = url::Url::parse(raw_src)
+                && matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps")
+            {
+                let safe = zing_ipc::redact_url_userinfo(parsed.as_str()).replace(['\r', '\n'], "");
+                content.push_str("HostUrl=");
+                content.push_str(&safe);
+                content.push_str("\r\n");
+            }
+        }
+        let mut ads_os = ext.into_os_string();
+        ads_os.push(":Zone.Identifier");
+        let _ = std::fs::write(PathBuf::from(ads_os), content.as_bytes());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, source_url, referrer_url, ephemeral_session);
+    }
+}
+
+/// Applies [`write_mark_of_the_web`] to a single file or recursively across a directory tree
+/// (for completed single-file and multi-file BitTorrent payloads).
+pub fn write_mark_of_the_web_tree(
+    path: &Path,
+    source_url: Option<&str>,
+    referrer_url: Option<&str>,
+    ephemeral_session: bool,
+) {
+    #[cfg(windows)]
+    {
+        let ext = to_windows_extended_path(path);
+        let Ok(meta) = std::fs::symlink_metadata(&ext) else {
+            return;
+        };
+        if meta.is_file() {
+            write_mark_of_the_web(&ext, source_url, referrer_url, ephemeral_session);
+            return;
+        }
+        if meta.is_dir() {
+            let mut stack = vec![ext];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_dir() {
+                            stack.push(p);
+                        } else if ft.is_file() {
+                            write_mark_of_the_web(&p, source_url, referrer_url, ephemeral_session);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, source_url, referrer_url, ephemeral_session);
+    }
+}
+
 /// Resolves the user's Downloads folder (`FOLDERID_Downloads` via Win32 `SHGetKnownFolderPath`
 /// on Windows, falling back to `USERPROFILE\Downloads` or current working directory).
 pub fn default_downloads_dir() -> PathBuf {
@@ -467,7 +600,7 @@ pub fn default_downloads_dir() -> PathBuf {
         let mut raw_ptr: *mut u16 = std::ptr::null_mut();
         // SAFETY: Valid KNOWNFOLDERID reference and output pointer; freed with CoTaskMemFree.
         let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw_ptr) };
-        if hr == 0 && !raw_ptr.is_null() {
+        let resolved = if hr == 0 && !raw_ptr.is_null() {
             let mut len = 0usize;
             // SAFETY: `SHGetKnownFolderPath` returns a null-terminated UTF-16 buffer when S_OK.
             while unsafe { *raw_ptr.add(len) } != 0 {
@@ -475,14 +608,20 @@ pub fn default_downloads_dir() -> PathBuf {
             }
             // SAFETY: Slice covers exact UTF-16 code units before the null terminator.
             let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
-            let resolved = PathBuf::from(String::from_utf16_lossy(slice));
-            // SAFETY: Allocated by Shell Known Folder API for `CoTaskMemFree`.
+            Some(PathBuf::from(String::from_utf16_lossy(slice)))
+        } else {
+            None
+        };
+        if !raw_ptr.is_null() {
+            // SAFETY: Allocated by Shell Known Folder API for `CoTaskMemFree` (even on non-zero HRESULT).
             unsafe {
                 CoTaskMemFree(raw_ptr.cast());
             }
-            if !resolved.as_os_str().is_empty() {
-                return resolved;
-            }
+        }
+        if let Some(path) = resolved
+            && !path.as_os_str().is_empty()
+        {
+            return path;
         }
     }
 
@@ -676,6 +815,19 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(windows)]
+    #[test]
+    fn with_overlapped_event_rejects_null_handle_without_invoking_io() {
+        let err = with_overlapped_event::<_, usize>(std::ptr::null_mut(), 0, |_ov| {
+            panic!("overlapped I/O closure must not run when hEvent is NULL");
+        })
+        .expect_err("null event handle must fail closed");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected descriptive OS or null-handle error"
+        );
+    }
+
     #[test]
     fn finalize_part_file_replaces_existing_atomically_and_preserves_target_on_missing_source() {
         let tmp = TempDir::new().expect("tmp");
@@ -755,5 +907,95 @@ mod tests {
                 "sparse flag should clear cleanly after writing all bytes"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn writes_zone_identifier_ads_for_normal_and_ephemeral_downloads() {
+        let tmp = TempDir::new().expect("tmp");
+        let normal = tmp.path().join("setup.exe");
+        std::fs::write(&normal, b"MZ").expect("write normal");
+        write_mark_of_the_web(
+            &normal,
+            Some("https://user:pass@cdn.example.com/setup.exe"),
+            Some("https://example.com/download"),
+            false,
+        );
+        let mut normal_ads = to_windows_extended_path(&normal).into_os_string();
+        normal_ads.push(":Zone.Identifier");
+        if let Ok(ads_text) = std::fs::read_to_string(PathBuf::from(normal_ads)) {
+            assert!(ads_text.contains("ZoneId=3"));
+            assert!(ads_text.contains("ReferrerUrl=https://example.com/download"));
+            assert!(ads_text.contains("HostUrl=https://cdn.example.com/setup.exe"));
+            assert!(!ads_text.contains("user:pass"));
+        }
+
+        let incog = tmp.path().join("incog.exe");
+        std::fs::write(&incog, b"MZ").expect("write incog");
+        write_mark_of_the_web(
+            &incog,
+            Some("https://secret.example.com/incog.exe"),
+            Some("https://secret.example.com/"),
+            true,
+        );
+        let mut incog_ads = to_windows_extended_path(&incog).into_os_string();
+        incog_ads.push(":Zone.Identifier");
+        if let Ok(ads_text) = std::fs::read_to_string(PathBuf::from(incog_ads)) {
+            assert!(ads_text.contains("ZoneId=3"));
+            assert!(!ads_text.contains("HostUrl="));
+            assert!(!ads_text.contains("ReferrerUrl="));
+            assert!(!ads_text.contains("secret.example.com"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_windows_extended_path_resolves_relative_drive_relative_unc_and_wtf8() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        // Long relative path (>= 240 UTF-16 once resolved)
+        let rel = PathBuf::from("sub").join("a".repeat(245));
+        let ext_rel = to_windows_extended_path(&rel);
+        let rel_w: Vec<u16> = ext_rel.as_os_str().encode_wide().collect();
+        let prefix_disk: Vec<u16> = OsString::from(r"\\?\").encode_wide().collect();
+        assert!(rel_w.starts_with(&prefix_disk));
+
+        // Drive-relative path `C:foo\...` must resolve cleanly to `\\?\C:\...`, never `\\?\C:foo`
+        let drv_rel = PathBuf::from(format!(r"C:rel_sub\{}", "b".repeat(245)));
+        let ext_drv = to_windows_extended_path(&drv_rel);
+        let drv_s = ext_drv.to_string_lossy();
+        assert!(drv_s.starts_with(r"\\?\C:\"), "got: {drv_s}");
+
+        // UNC path -> `\\?\UNC\server\share\...`
+        let unc = PathBuf::from(format!(r"\\fileserver\share\{}", "c".repeat(245)));
+        let ext_unc = to_windows_extended_path(&unc);
+        assert!(ext_unc.to_string_lossy().starts_with(r"\\?\UNC\fileserver\share\"));
+
+        // Unpaired surrogate (WTF-8) must survive round-trip intact
+        let mut wtf_units: Vec<u16> = OsString::from(r"C:\deep\").encode_wide().collect();
+        wtf_units.extend(std::iter::repeat_n(b'x' as u16, 240));
+        wtf_units.push(0xD800); // lone high surrogate
+        let wtf_path = PathBuf::from(OsString::from_wide(&wtf_units));
+        let ext_wtf = to_windows_extended_path(&wtf_path);
+        let out_units: Vec<u16> = ext_wtf.as_os_str().encode_wide().collect();
+        assert_eq!(out_units.last().copied(), Some(0xD800));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_windows_extended_path_collapses_parent_and_cur_dir_components() {
+        let leaf = "d".repeat(240);
+        let disk_dotdot = PathBuf::from(format!(r"C:\alpha\beta\..\gamma\.\{leaf}"));
+        let ext_disk = to_windows_extended_path(&disk_dotdot);
+        let ext_disk_s = ext_disk.to_string_lossy();
+        assert_eq!(ext_disk_s, format!(r"\\?\C:\alpha\gamma\{leaf}"));
+        assert!(!ext_disk_s.contains(r"\..\") && !ext_disk_s.contains(r"\.\"));
+
+        let unc_dotdot = PathBuf::from(format!(r"\\server\share\dir1\..\dir2\.\{leaf}"));
+        let ext_unc = to_windows_extended_path(&unc_dotdot);
+        let ext_unc_s = ext_unc.to_string_lossy();
+        assert_eq!(ext_unc_s, format!(r"\\?\UNC\server\share\dir2\{leaf}"));
+        assert!(!ext_unc_s.contains(r"\..\") && !ext_unc_s.contains(r"\.\"));
     }
 }

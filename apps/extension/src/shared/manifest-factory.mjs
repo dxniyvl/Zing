@@ -20,7 +20,7 @@ export function buildExtensionManifest(target) {
     manifest_version: 3,
     name: "Zing Download Manager",
     short_name: "Zing",
-    version: "1.2.20",
+    version: "1.2.21",
     author: "dxniyvl",
     homepage_url: "https://github.com/dxniyvl/Zing",
     description:
@@ -53,6 +53,7 @@ export function buildExtensionManifest(target) {
         matches: ["http://*/*", "https://*/*"],
         js: ["content.js"],
         run_at: "document_start",
+        all_frames: true,
       },
     ],
   };

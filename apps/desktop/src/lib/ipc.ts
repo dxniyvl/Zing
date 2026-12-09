@@ -118,16 +118,21 @@ export const api = {
   probeMediaManifest: (
     url: string,
     stream_type?: MediaStreamKind,
-    session_token?: string | null
+    session_token?: string | null,
+    ephemeral_session?: boolean
   ) =>
     rpcCall<MediaManifestSummary>("media.probe_manifest", {
       url,
       ...(stream_type ? { stream_type } : {}),
       ...(session_token ? { session_token } : {}),
+      ...(ephemeral_session ? { ephemeral_session: true } : {}),
     }),
 
-  probeMediaPlaylist: (url: string) =>
-    rpcCall<MediaPlaylistSummary>("media.probe_playlist", { url }),
+  probeMediaPlaylist: (url: string, ephemeral_session?: boolean) =>
+    rpcCall<MediaPlaylistSummary>("media.probe_playlist", {
+      url,
+      ...(ephemeral_session ? { ephemeral_session: true } : {}),
+    }),
 
   addDownload: (params: AddDownloadParams) =>
     rpcCall<{ item: DownloadSummary }>(
@@ -232,11 +237,28 @@ export const api = {
 
   previewZip: (url: string) => rpcCall<ZipArchivePreview>("zip.preview", { url }),
 
-  extractZipEntries: (url: string, entries: ZipEntryInfo[], dest_dir: string) =>
-    rpcCall<{ extracted_paths: string[] }>("zip.extract", { url, entries, dest_dir }),
+  extractZipEntries: (
+    url: string,
+    entries: ZipEntryInfo[],
+    dest_dir: string,
+    preview_token?: string | null
+  ) =>
+    rpcCall<{ extracted_paths: string[] }>(
+      "zip.extract",
+      preview_token
+        ? {
+            preview_token,
+            entry_indices: entries.map((e) => e.index),
+            dest_dir,
+          }
+        : { url, entries, dest_dir }
+    ),
 
-  previewTorrent: (params: { input?: string | null; torrent_base64?: string | null }) =>
-    rpcCall<TorrentPreview>("torrent.preview", params as Record<string, unknown>),
+  previewTorrent: (params: {
+    input?: string | null;
+    torrent_base64?: string | null;
+    ephemeral_session?: boolean;
+  }) => rpcCall<TorrentPreview>("torrent.preview", params as Record<string, unknown>),
 
   setTorrentFileSelection: (id: string, selected_indices: number[]) =>
     rpcCall<DownloadSummary>("torrent.set_file_selection", { id, selected_indices }),
@@ -248,6 +270,9 @@ export const api = {
     }),
 
   stopSeeding: (id: string) => rpcCall<DownloadSummary>("torrent.stop_seeding", { id }),
+
+  setTorrentSeedingPolicy: (id: string, seeding_policy: SeedingPolicy) =>
+    rpcCall<DownloadSummary>("torrent.set_seeding_policy", { id, seeding_policy }),
 
   listGrabberProjects: () => rpcCall<{ projects: GrabberProject[] }>("grabber.list"),
 

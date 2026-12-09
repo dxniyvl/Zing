@@ -136,7 +136,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside
-      className={`flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-sidebar)] transition-[width] duration-150 ${
+      className={`flex shrink-0 flex-col border-e border-[var(--border-subtle)] bg-[var(--surface-sidebar)] transition-[width] duration-150 ${
         collapsed ? "w-[56px]" : "w-[208px]"
       }`}
     >
@@ -277,9 +277,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="flex w-full items-center justify-center rounded-md py-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-row-hover)] hover:text-[var(--text-primary)]"
         >
           {collapsed ? (
-            <ChevronRight className="h-4 w-4" strokeWidth={1.5} />
+            <ChevronRight className="h-4 w-4 rtl:rotate-180" strokeWidth={1.5} />
           ) : (
-            <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
+            <ChevronLeft className="h-4 w-4 rtl:rotate-180" strokeWidth={1.5} />
           )}
         </button>
       </div>

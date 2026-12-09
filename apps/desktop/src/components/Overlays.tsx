@@ -20,7 +20,7 @@ import type {
   ToolsInstallProgressEvent,
 } from "@zing/protocol";
 import { formatBytes } from "../lib/format";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 
 export const TOOL_META: Record<MediaToolKind, { label: string; approxMb: number }> = {
@@ -52,7 +52,7 @@ export const ActionErrorToast: React.FC<{
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.96, transition: exit }}
       transition={silk}
-      className="zing-popover fixed bottom-4 left-4 z-50 w-[360px] rounded-2xl border-[var(--state-error)]/40 p-3.5 text-xs"
+      className="zing-popover fixed bottom-4 start-4 z-50 w-[360px] rounded-2xl border-[var(--state-error)]/40 p-3.5 text-xs"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2.5">
@@ -94,7 +94,7 @@ export const DownloadCompleteToast: React.FC<{
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.96, transition: exit }}
       transition={silk}
-      className="zing-popover fixed bottom-4 right-4 z-50 w-[340px] rounded-2xl p-3.5 text-xs"
+      className="zing-popover fixed bottom-4 end-4 z-50 w-[340px] rounded-2xl p-3.5 text-xs"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2.5">
@@ -148,6 +148,28 @@ export const DownloadCompleteToast: React.FC<{
   );
 };
 
+export function formatPostQueueActionLabel(
+  action: PostQueueAction,
+  t: (k: TranslationKey) => string
+): string {
+  switch (action.action) {
+    case "none":
+      return t("scheduler.actionNone");
+    case "exit_app":
+      return t("scheduler.actionExit");
+    case "sleep":
+      return t("scheduler.actionSleep");
+    case "hibernate":
+      return t("scheduler.actionHibernate");
+    case "shutdown":
+      return t("scheduler.actionShutdown");
+    case "disable_network_adapter":
+      return t("scheduler.actionDisableNetwork");
+    default:
+      return String((action as { action: string }).action).replace(/_/g, " ");
+  }
+}
+
 export const PostActionBanner: React.FC<{
   queueId: string;
   action: PostQueueAction;
@@ -175,7 +197,7 @@ export const PostActionBanner: React.FC<{
         <span className="font-medium">
           {t("postAction.pending", {
             queue: queueId,
-            action: action.action.replace("_", " "),
+            action: formatPostQueueActionLabel(action, t),
             secs: remaining,
           })}
         </span>
@@ -299,7 +321,7 @@ export const MissingToolsBanner: React.FC<{
         <div className="relative h-[3px] w-full overflow-hidden rounded-full bg-[var(--border-subtle)]">
           {ratio !== null && progress?.stage === "downloading" ? (
             <div
-              className="h-full w-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-100"
+              className="h-full w-full origin-left rtl:origin-right rounded-full bg-[var(--accent)] transition-transform duration-100"
               style={{ transform: `scaleX(${ratio})`, willChange: "transform" }}
             />
           ) : (
@@ -437,7 +459,7 @@ export const UpdateAvailableBanner: React.FC<{
         <div className="relative h-[3px] w-full overflow-hidden rounded-full bg-[var(--border-subtle)]">
           {ratio !== null && progress?.stage === "downloading" ? (
             <div
-              className="h-full w-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-100"
+              className="h-full w-full origin-left rtl:origin-right rounded-full bg-[var(--accent)] transition-transform duration-100"
               style={{ transform: `scaleX(${ratio})`, willChange: "transform" }}
             />
           ) : (

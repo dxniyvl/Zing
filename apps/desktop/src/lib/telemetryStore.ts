@@ -1,4 +1,9 @@
-import type { ProgressDelta, ProgressTick, InspectedSegments } from "@zing/protocol";
+import type {
+  DownloadSummary,
+  InspectedSegments,
+  ProgressDelta,
+  ProgressTick,
+} from "@zing/protocol";
 import { computeLerpAlpha } from "./format";
 
 export interface LiveItemMetrics {
@@ -500,6 +505,88 @@ class TelemetryStore {
     this.itemEtaEst.delete(id);
     this.speedHistory.delete(id);
     this.barNodes.delete(id);
+  }
+
+  /**
+   * Reconciles cached live metrics against an authoritative `download.list` snapshot
+   * (e.g. after WebView2 `TrySuspend()` wake or `zing://resync`), pruning removed or
+   * no-longer-active/seeding entries so stopped torrents never remain stuck "Seeding".
+   */
+  reconcileItems(downloads: DownloadSummary[]) {
+    const byId = new Map<string, DownloadSummary>();
+    let activeOrSeeding = 0;
+    for (const d of downloads) {
+      byId.set(d.id, d);
+      const active =
+        d.state === "downloading" ||
+        d.state === "probing" ||
+        d.state === "merging" ||
+        d.state === "scanning";
+      const seeding =
+        d.source_kind === "torrent" && d.state === "completed" && Boolean(d.torrent?.seeding);
+      if (active || seeding) {
+        activeOrSeeding += 1;
+      }
+    }
+
+    const trackedIds = new Set<string>([
+      ...this.items.keys(),
+      ...this.itemSpeedAvg.keys(),
+      ...this.itemEtaEst.keys(),
+      ...this.speedHistory.keys(),
+    ]);
+
+    for (const id of trackedIds) {
+      const dl = byId.get(id);
+      if (!dl) {
+        const listeners = this.itemListeners.get(id);
+        this.clearItem(id);
+        if (listeners) {
+          for (const fn of listeners) fn();
+        }
+        continue;
+      }
+      const active =
+        dl.state === "downloading" ||
+        dl.state === "probing" ||
+        dl.state === "merging" ||
+        dl.state === "scanning";
+      const seeding =
+        dl.source_kind === "torrent" && dl.state === "completed" && Boolean(dl.torrent?.seeding);
+      if (!active && !seeding) {
+        this.items.delete(id);
+        this.itemSpeedAvg.delete(id);
+        this.itemEtaEst.delete(id);
+        this.speedHistory.delete(id);
+        const node = this.barNodes.get(id);
+        if (node) {
+          const staticRatio =
+            dl.state === "completed"
+              ? 1
+              : dl.total_bytes && dl.total_bytes > 0
+              ? Math.max(0, Math.min(1, dl.downloaded_bytes / dl.total_bytes))
+              : 0;
+          node.currentRatio = staticRatio;
+          node.targetRatio = staticRatio;
+          node.el.style.transform = `scaleX(${staticRatio.toFixed(5)})`;
+        }
+        const listeners = this.itemListeners.get(id);
+        if (listeners) {
+          for (const fn of listeners) fn();
+        }
+      }
+    }
+
+    if (activeOrSeeding === 0) {
+      this.globalSpeedAvg.reset(0);
+      this.globalState = {
+        ...this.globalState,
+        globalBps: 0,
+        displayGlobalBps: 0,
+        activeCount: 0,
+      };
+      for (const fn of this.globalListeners) fn();
+    }
   }
 
   getItem(id: string): LiveItemMetrics | undefined {

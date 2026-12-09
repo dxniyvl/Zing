@@ -3,14 +3,17 @@ import {
   buildFallbackExtractorSummary,
   buildFallbackManifestSummary,
   classifyMediaRequest,
+  filterCookiesForMediaProbe,
   formatCaptionTitle,
   formatMediaBytes,
   formatVariantLabel,
   inferProgressiveExtension,
   isExtractorWatchUrl,
   isGenericMediaTitle,
+  isSameSiteUrl,
   normalizeExtractorWatchUrl,
   parseContentRangeTotalBytes,
+  shouldAutoProbeObservedMedia,
 } from "../shared/media-sniffer";
 
 describe("media stream sniffer", () => {
@@ -278,5 +281,100 @@ describe("media stream sniffer", () => {
     );
     expect(ytProbing.probing).toBe(true);
     expect(ytProbing.title).toBe("Rick Astley");
+  });
+
+  it("enforces schemeful SameSite cookie filtering and safe auto-probing gates (AUD-032)", () => {
+    expect(isSameSiteUrl("https://player.example.com/watch", "https://cdn.example.com/a.m3u8")).toBe(
+      true
+    );
+    expect(isSameSiteUrl("http://player.example.com/watch", "https://cdn.example.com/a.m3u8")).toBe(
+      false
+    );
+    expect(isSameSiteUrl("https://site.co.uk/watch", "https://cdn.site.co.uk/a.m3u8")).toBe(true);
+    expect(isSameSiteUrl("https://evil.com/watch", "https://victim.com/a.m3u8")).toBe(false);
+    expect(isSameSiteUrl(null, "https://victim.com/a.m3u8")).toBe(false);
+
+    // Rejects 3xx, cross-site without explicit manifest MIME, and HTML/JSON
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "hls",
+        statusCode: 302,
+        contentType: "application/vnd.apple.mpegurl",
+        requestUrl: "https://cdn.example.com/a.m3u8",
+        tabUrl: "https://player.example.com/watch",
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "hls",
+        statusCode: 200,
+        contentType: "text/plain",
+        requestUrl: "https://victim.com/account.m3u8",
+        tabUrl: "https://evil.com/page",
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "hls",
+        statusCode: 200,
+        contentType: "text/html",
+        requestUrl: "https://cdn.example.com/error.m3u8",
+        tabUrl: "https://player.example.com/watch",
+      })
+    ).toBe(false);
+    // Allows cross-site explicit manifest MIME and same-site text/plain
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "hls",
+        statusCode: 200,
+        contentType: "application/vnd.apple.mpegurl; charset=utf-8",
+        requestUrl: "https://cdn.other.com/master.m3u8",
+        tabUrl: "https://player.example.com/watch",
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "dash",
+        statusCode: 206,
+        contentType: "application/dash+xml",
+        requestUrl: "https://cdn.other.com/manifest.mpd",
+        tabUrl: "https://player.example.com/watch",
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoProbeObservedMedia({
+        streamKind: "hls",
+        statusCode: 200,
+        contentType: "text/plain",
+        requestUrl: "https://cdn.example.com/master.m3u8",
+        tabUrl: "https://player.example.com/watch",
+      })
+    ).toBe(true);
+
+    const cookies = [
+      { name: "sid", sameSite: "strict" },
+      { name: "csrf", sameSite: "lax" },
+      { name: "legacy", sameSite: "unspecified" },
+      { name: "cdn", sameSite: "no_restriction" },
+    ];
+    // Same-site keeps all
+    expect(
+      filterCookiesForMediaProbe(
+        cookies,
+        "https://player.example.com/watch",
+        "https://cdn.example.com/a.m3u8"
+      ).map((c) => c.name)
+    ).toEqual(["sid", "csrf", "legacy", "cdn"]);
+    // Cross-site or missing tabUrl keeps only SameSite=None ("no_restriction")
+    expect(
+      filterCookiesForMediaProbe(
+        cookies,
+        "https://evil.com/watch",
+        "https://victim.com/a.m3u8"
+      ).map((c) => c.name)
+    ).toEqual(["cdn"]);
+    expect(
+      filterCookiesForMediaProbe(cookies, null, "https://victim.com/a.m3u8").map((c) => c.name)
+    ).toEqual(["cdn"]);
   });
 });

@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -30,7 +30,9 @@ use crate::media::hls::{
     HlsKeyInfo, HlsSegment, effective_segment_iv, is_master_playlist, parse_master_playlist,
     parse_media_playlist,
 };
-use crate::net::probe::{apply_request_headers, parse_content_range, send_http_with_auth};
+use crate::net::probe::{
+    apply_request_headers, parse_content_range, send_http_with_auth, send_http_with_auth_ssrf,
+};
 use crate::storage::db::StateDb;
 use crate::storage::file::{to_windows_extended_path, write_bytes_to_path};
 use crate::storage::vault::CredentialVault;
@@ -92,17 +94,12 @@ pub fn scoped_headers_for_url(
         .collect()
 }
 
-const MEDIA_SSRF_CACHE_TTL: Duration = Duration::from_secs(30);
-const MEDIA_SSRF_CACHE_MAX_HOSTS: usize = 512;
-
-static MEDIA_SSRF_HOST_CACHE: LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
 /// Blocks SSRF from public HLS/DASH manifests into loopback, private, link-local, metadata, or
 /// CGNAT endpoints (including DNS-resolved targets), while still allowing local loopback manifests.
 async fn validate_media_target_ssrf(
     manifest_origin: &Url,
     target_url: &Url,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<(), CoreError> {
     let origin_is_local = manifest_origin
         .host_str()
@@ -110,49 +107,43 @@ async fn validate_media_target_ssrf(
     if origin_is_local {
         return Ok(());
     }
-    let Some(host) = target_url.host_str() else {
-        return Err(CoreError::InvalidUrl("media URL missing host".to_string()));
-    };
-    if crate::grabber::is_private_or_loopback_host(host) {
-        return Err(CoreError::InvalidUrl(format!(
-            "SSRF guard blocked private/loopback media target host '{host}'"
-        )));
+    crate::net::probe::validate_ssrf_url_host_with_proxy(target_url, proxy).await
+}
+
+async fn send_media_http_request(
+    client: &Client,
+    manifest_origin: &Url,
+    target_url: &Url,
+    headers: reqwest::header::HeaderMap,
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+) -> Result<reqwest::Response, CoreError> {
+    let origin_is_local = manifest_origin
+        .host_str()
+        .is_some_and(crate::grabber::is_private_or_loopback_host);
+    if origin_is_local {
+        send_http_with_auth(
+            client,
+            reqwest::Method::GET,
+            target_url,
+            headers,
+            proxy,
+            vault,
+        )
+        .await
+    } else {
+        let guarded_client =
+            crate::grabber::build_grabber_http_client(manifest_origin.as_str(), proxy)?;
+        send_http_with_auth_ssrf(
+            &guarded_client,
+            reqwest::Method::GET,
+            target_url,
+            headers,
+            proxy,
+            vault,
+        )
+        .await
     }
-    let host_key = host.to_ascii_lowercase();
-    if let Ok(mut cache) = MEDIA_SSRF_HOST_CACHE.lock()
-        && let Some(&verified_at) = cache.get(&host_key)
-    {
-        if verified_at.elapsed() < MEDIA_SSRF_CACHE_TTL {
-            return Ok(());
-        }
-        cache.remove(&host_key);
-    }
-    if host.parse::<std::net::IpAddr>().is_err()
-        && let Ok(addrs) = tokio::net::lookup_host((host, 0)).await
-    {
-        for addr in addrs {
-            if crate::grabber::is_disallowed_ssrf_ip(addr.ip()) {
-                return Err(CoreError::InvalidUrl(format!(
-                    "SSRF guard blocked media target '{host}' resolving to private/loopback IP"
-                )));
-            }
-        }
-        if let Ok(mut cache) = MEDIA_SSRF_HOST_CACHE.lock() {
-            let now = Instant::now();
-            cache.retain(|_, ts| now.duration_since(*ts) < MEDIA_SSRF_CACHE_TTL);
-            if cache.len() >= MEDIA_SSRF_CACHE_MAX_HOSTS && !cache.contains_key(&host_key) {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, ts)| *ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(host_key, now);
-        }
-    }
-    Ok(())
 }
 
 /// Drops host-only (empty-domain) cookies when crossing origins so they cannot leak to third-party hosts.
@@ -239,7 +230,7 @@ pub async fn fetch_text_with_limit_cancellable(
         return Err(CoreError::Cancelled);
     }
     let parsed_url = parse_http_url(url)?;
-    validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
+    validate_media_target_ssrf(manifest_origin, &parsed_url, proxy).await?;
     let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
     let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
     let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
@@ -258,9 +249,9 @@ pub async fn fetch_text_with_limit_cancellable(
             tokio::select! {
                 biased;
                 _ = tok.cancelled() => return Err(CoreError::Cancelled),
-                r = send_http_with_auth(
+                r = send_media_http_request(
                     client,
-                    reqwest::Method::GET,
+                    manifest_origin,
                     &parsed_url,
                     req_headers,
                     proxy,
@@ -269,9 +260,9 @@ pub async fn fetch_text_with_limit_cancellable(
             }
         }
         None => {
-            send_http_with_auth(
+            send_media_http_request(
                 client,
-                reqwest::Method::GET,
+                manifest_origin,
                 &parsed_url,
                 req_headers,
                 proxy,
@@ -408,7 +399,7 @@ async fn fetch_bytes_with_retry(
             return Err(CoreError::Cancelled);
         }
         let parsed_url = parse_http_url(url)?;
-        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
+        validate_media_target_ssrf(manifest_origin, &parsed_url, proxy).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
         let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
@@ -436,9 +427,9 @@ async fn fetch_bytes_with_retry(
         }
 
         let res = async {
-            let resp = send_http_with_auth(
+            let resp = send_media_http_request(
                 client,
-                reqwest::Method::GET,
+                manifest_origin,
                 &parsed_url,
                 req_headers,
                 proxy,
@@ -557,7 +548,7 @@ async fn fetch_to_file_with_retry(
             return Err(CoreError::Cancelled);
         }
         let parsed_url = parse_http_url(url)?;
-        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
+        validate_media_target_ssrf(manifest_origin, &parsed_url, proxy).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
         let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
@@ -585,9 +576,9 @@ async fn fetch_to_file_with_retry(
         }
 
         let res = async {
-            let resp = send_http_with_auth(
+            let resp = send_media_http_request(
                 client,
-                reqwest::Method::GET,
+                manifest_origin,
                 &parsed_url,
                 req_headers,
                 proxy,
@@ -798,7 +789,7 @@ where
             return Err(CoreError::Cancelled);
         }
 
-        validate_media_target_ssrf(manifest_origin, &parsed_url).await?;
+        validate_media_target_ssrf(manifest_origin, &parsed_url, proxy).await?;
         let scoped_hdrs = scoped_headers_for_url(manifest_origin, &parsed_url, headers);
         let scoped_ck = scoped_cookies_for_url(manifest_origin, &parsed_url, cookies);
         let scoped_vault = if is_same_origin(manifest_origin, &parsed_url) {
@@ -826,9 +817,9 @@ where
         }
 
         let res = async {
-            let resp = send_http_with_auth(
+            let resp = send_media_http_request(
                 client,
-                reqwest::Method::GET,
+                manifest_origin,
                 &parsed_url,
                 req_headers,
                 proxy,
@@ -1529,7 +1520,9 @@ async fn download_segment_list(
         Arc::new(Mutex::new(HashMap::new()));
 
     // Fetch all distinct init maps (supports `#EXT-X-MAP`, AES-128 encrypted maps, DASH init, and mid-stream changes).
+    const MAX_INIT_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
     let mut init_cache: HashMap<(String, Option<(u64, u64)>), Vec<u8>> = HashMap::new();
+    let mut init_cache_total_bytes: usize = 0;
     for task in &tasks {
         if let Some(ref init_key) = task.init_map
             && !init_cache.contains_key(init_key)
@@ -1590,6 +1583,13 @@ async fn download_segment_list(
                         mk.method
                     )));
                 }
+            }
+            init_cache_total_bytes = init_cache_total_bytes.saturating_add(map_bytes.len());
+            if init_cache_total_bytes > MAX_INIT_CACHE_TOTAL_BYTES {
+                return Err(CoreError::Media(format!(
+                    "media init map cache exceeds {} MiB safety limit",
+                    MAX_INIT_CACHE_TOTAL_BYTES / (1024 * 1024)
+                )));
             }
             init_cache.insert(init_key.clone(), map_bytes);
         }
@@ -3000,6 +3000,7 @@ mod p0_4_tests {
             path: "/".to_string(),
             secure: false,
             http_only: true,
+            host_only: false,
             expires_at_ms: None,
         }];
         vault
@@ -3440,5 +3441,33 @@ mod p0_4_tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn validate_media_target_ssrf_enforces_public_origin_and_fails_closed() {
+        let public_origin = Url::parse("https://cdn.example.com/master.m3u8").expect("origin");
+        let local_origin = Url::parse("http://127.0.0.1:8080/master.m3u8").expect("local origin");
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1/seg.ts",
+        ] {
+            let target = Url::parse(blocked).expect("target");
+            let err = validate_media_target_ssrf(&public_origin, &target, None)
+                .await
+                .expect_err("public origin must block private/loopback target");
+            assert!(matches!(err, CoreError::InvalidUrl(_)), "unexpected error: {err:?}");
+        }
+
+        let unresolvable = Url::parse("https://nonexistent.invalid/seg.ts").expect("target");
+        let err = validate_media_target_ssrf(&public_origin, &unresolvable, None)
+            .await
+            .expect_err("public origin must fail closed on unresolvable host");
+        assert!(matches!(err, CoreError::Network(_)), "unexpected error: {err:?}");
+
+        let loopback_target = Url::parse("http://127.0.0.1/seg.ts").expect("target");
+        validate_media_target_ssrf(&local_origin, &loopback_target, None)
+            .await
+            .expect("loopback manifest origin must still allow loopback targets");
     }
 }

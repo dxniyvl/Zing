@@ -20,7 +20,7 @@ export function formatBytes(bytes: number | null | undefined): string {
 
 /**
  * Formats an estimated total size with a `~` prefix and coarse rounding (e.g. `~140 MB`)
- * so partial clip or HLS/DASH estimates look clean and steady while downloading.
+ * so trimmed/clipped video estimates look clean and steady while downloading.
  */
 export function formatEstimatedBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "--";

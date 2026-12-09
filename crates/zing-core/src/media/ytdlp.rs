@@ -41,6 +41,8 @@ use crate::storage::file::{finalize_part_file, to_windows_extended_path};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// Maximum JSON output buffered from `yt-dlp --dump-single-json` (32 MiB).
 const MAX_YTDLP_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -117,13 +119,21 @@ fn ytdlp_info_cache_key(
     for (k, v) in sorted_hdrs {
         ctx.push_str(&format!("h={}={};", k.to_ascii_lowercase(), v));
     }
-    let mut sorted_cookies: Vec<(&str, &str, &str, &str)> = cookies
+    let mut sorted_cookies: Vec<(&str, &str, &str, &str, bool)> = cookies
         .iter()
-        .map(|c| (c.domain.as_str(), c.path.as_str(), c.name.as_str(), c.value.as_str()))
+        .map(|c| {
+            (
+                c.domain.as_str(),
+                c.path.as_str(),
+                c.name.as_str(),
+                c.value.as_str(),
+                c.host_only,
+            )
+        })
         .collect();
     sorted_cookies.sort_unstable();
-    for (d, p, n, v) in sorted_cookies {
-        ctx.push_str(&format!("c={d}:{p}:{n}={v};"));
+    for (d, p, n, v, host_only) in sorted_cookies {
+        ctx.push_str(&format!("c={d}:{p}:{n}={v}:{host_only};"));
     }
     YtDlpInfoCacheKey {
         url: url.to_string(),
@@ -218,16 +228,36 @@ impl TempInfoJsonFile {
 
 impl Drop for TempInfoJsonFile {
     fn drop(&mut self) {
-        let eff = to_windows_extended_path(&self.path);
-        for attempt in 0..6u32 {
-            match std::fs::remove_file(&eff) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 5 => {
-                    std::thread::sleep(Duration::from_millis(15 * u64::from(attempt + 1)));
+        zero_overwrite_and_remove_file(&self.path, 6);
+    }
+}
+
+fn zero_overwrite_and_remove_file(path: &Path, retries: u32) {
+    let eff = to_windows_extended_path(path);
+    let zeros = [0u8; 64 * 1024];
+    for attempt in 0..retries.max(1) {
+        if let Ok(meta) = std::fs::metadata(&eff) {
+            let mut remaining = meta.len().min(8 * 1024 * 1024) as usize;
+            if remaining > 0
+                && let Ok(mut f) = OpenOptions::new().write(true).open(&eff)
+            {
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    if f.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk;
                 }
-                Err(_) => break,
+                let _ = f.sync_data();
             }
+        }
+        match std::fs::remove_file(&eff) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) if attempt + 1 < retries => {
+                std::thread::sleep(Duration::from_millis(15 * u64::from(attempt + 1)));
+            }
+            Err(_) => break,
         }
     }
 }
@@ -286,6 +316,11 @@ fn validate_ytdlp_path_syntax(exe: &Path) -> Result<(), CoreError> {
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(CoreError::InvalidUrl(
             "yt-dlp executable path is empty or invalid".to_string(),
+        ));
+    }
+    if !exe.is_absolute() {
+        return Err(CoreError::InvalidUrl(
+            "yt-dlp executable path must be absolute".to_string(),
         ));
     }
 
@@ -466,26 +501,72 @@ pub async fn verify_ytdlp_binary(bin: &Path) -> Result<String, CoreError> {
     Ok(version)
 }
 
-/// Synchronous version probe for fast engine startup caching.
-pub fn probe_ytdlp_version_sync(bin: &Path) -> Option<String> {
-    validate_ytdlp_executable(bin).ok()?;
-    let mut cmd = std::process::Command::new(bin);
+fn run_bounded_sync_version_probe(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+
+    cmd.current_dir(std::env::temp_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
-    let output = cmd
-        .args(["--ignore-config", "--version"])
-        .current_dir(std::env::temp_dir())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+
+    let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    let _job = {
+        let Some(job) = crate::media::ffmpeg::assign_std_child_to_kill_on_close_job(&child) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        if crate::media::ffmpeg::resume_process_threads(child.id()).is_err() {
+            let _ = child.kill();
+            drop(job);
+            let _ = child.wait();
+            return None;
+        }
+        job
+    };
+
+    let stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(4096).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    #[cfg(windows)]
+                    drop(_job);
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let stdout_bytes = reader_handle.join().ok()?;
+    if !status.success() {
         return None;
     }
-    let version = String::from_utf8_lossy(&output.stdout)
+    let version = String::from_utf8_lossy(&stdout_bytes)
         .lines()
         .next()
         .unwrap_or("")
@@ -498,13 +579,30 @@ pub fn probe_ytdlp_version_sync(bin: &Path) -> Option<String> {
     }
 }
 
+/// Synchronous version probe for fast engine startup caching.
+pub fn probe_ytdlp_version_sync(bin: &Path) -> Option<String> {
+    validate_ytdlp_executable(bin).ok()?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["--ignore-config", "--version"]);
+    run_bounded_sync_version_probe(&mut cmd, Duration::from_secs(6))
+}
+
 /// Resolves `yt-dlp` binary path and source in strict priority:
 /// 1. Explicit user-configured path (`AppSettings.ytdlp_path`)
 /// 2. Managed directory (`%LOCALAPPDATA%\Zing\bin\yt-dlp.exe`)
-/// 3. System `PATH`
+/// 3. System `PATH` (absolute entries only)
 pub fn resolve_ytdlp_binary_in(
     configured_path: Option<&str>,
     managed_dir: Option<&Path>,
+) -> Option<(PathBuf, MediaToolSource)> {
+    let path_env = std::env::var_os("PATH");
+    resolve_ytdlp_binary_in_with_path(configured_path, managed_dir, path_env.as_deref())
+}
+
+fn resolve_ytdlp_binary_in_with_path(
+    configured_path: Option<&str>,
+    managed_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, MediaToolSource)> {
     let exe_name = if cfg!(windows) {
         "yt-dlp.exe"
@@ -533,8 +631,11 @@ pub fn resolve_ytdlp_binary_in(
         return Some((managed, MediaToolSource::Managed));
     }
 
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(exe_name);
             if candidate.is_file() && validate_ytdlp_executable(&candidate).is_ok() {
                 return Some((candidate, MediaToolSource::Path));
@@ -932,36 +1033,52 @@ impl TempCookieFile {
         let path = dir.join(format!(".zing_cookies_{}.txt", uuid::Uuid::now_v7()));
         let eff_path = to_windows_extended_path(&path);
 
-        let mut buf = String::from("# Netscape HTTP Cookie File\n");
+        let mut buf = zeroize::Zeroizing::new(String::from("# Netscape HTTP Cookie File\n"));
         for c in cookies {
             // Strip tabs/newlines to prevent Netscape record injection
-            let clean = |s: &str| s.replace(['\r', '\n', '\t'], "");
-            let domain = clean(&c.domain);
+            let clean = |s: &str| zeroize::Zeroizing::new(s.replace(['\r', '\n', '\t'], ""));
+            let raw_domain = clean(&c.domain);
+            if raw_domain.is_empty() {
+                continue;
+            }
+            let name = clean(&c.name);
+            let is_host_only = c.host_only || name.starts_with("__Host-");
+            let domain = if is_host_only {
+                zeroize::Zeroizing::new(raw_domain.trim_start_matches('.').to_string())
+            } else {
+                raw_domain
+            };
             if domain.is_empty() {
                 continue;
             }
-            let include_subdomains = if domain.starts_with('.') {
+            let include_subdomains = if !is_host_only && domain.starts_with('.') {
                 "TRUE"
             } else {
                 "FALSE"
             };
-            let cookie_path = {
-                let p = clean(&c.path);
-                if p.is_empty() { "/".to_string() } else { p }
+            let cookie_path = clean(&c.path);
+            let effective_path = if cookie_path.is_empty() {
+                "/"
+            } else {
+                cookie_path.as_str()
             };
             let secure = if c.secure { "TRUE" } else { "FALSE" };
             let expires_secs = c
                 .expires_at_ms
                 .map(|ms| (ms / 1000).max(0))
                 .unwrap_or(0);
-            let name = clean(&c.name);
             let value = clean(&c.value);
             if name.is_empty() {
                 continue;
             }
-            buf.push_str(&format!(
-                "{domain}\t{include_subdomains}\t{cookie_path}\t{secure}\t{expires_secs}\t{name}\t{value}\n"
-            ));
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                *buf,
+                "{}\t{include_subdomains}\t{effective_path}\t{secure}\t{expires_secs}\t{}\t{}",
+                domain.as_str(),
+                name.as_str(),
+                value.as_str()
+            );
         }
 
         let mut file = create_restricted_file(&eff_path)?;
@@ -979,34 +1096,14 @@ impl TempCookieFile {
 
 impl Drop for TempCookieFile {
     fn drop(&mut self) {
-        let eff = to_windows_extended_path(&self.path);
-        // Retry briefly in case a terminating child process or AV scanner momentarily holds a handle.
-        for attempt in 0..6u32 {
-            if let Ok(meta) = std::fs::metadata(&eff) {
-                let len = meta.len().min(4 * 1024 * 1024) as usize;
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&eff) {
-                    let zeros = vec![0u8; len];
-                    let _ = f.write_all(&zeros);
-                    let _ = f.sync_data();
-                }
-            }
-            match std::fs::remove_file(&eff) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 5 => {
-                    std::thread::sleep(Duration::from_millis(15 * u64::from(attempt + 1)));
-                }
-                Err(_) => break,
-            }
-        }
+        zero_overwrite_and_remove_file(&self.path, 6);
     }
 }
 
-/// Startup sweep that zero-overwrites and deletes any stale `.zing_cookies_*.txt` files left in
-/// the private cookie temp dir after a previous crash or `panic = "abort"`.
-pub fn cleanup_stale_temp_cookie_files() {
-    let dir = private_cookie_temp_dir();
-    let Ok(entries) = std::fs::read_dir(to_windows_extended_path(&dir)) else {
+/// Startup sweep that zero-overwrites and deletes any stale `.zing_cookies_*.txt` or
+/// `.zing_info_*.json` files left in `dir` after a previous crash or `panic = "abort"`.
+pub fn cleanup_stale_temp_files_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(to_windows_extended_path(dir)) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1015,20 +1112,19 @@ pub fn cleanup_stale_temp_cookie_files() {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if !name.starts_with(".zing_cookies_") || !name.ends_with(".txt") {
+        let is_cookie_tmp = name.starts_with(".zing_cookies_") && name.ends_with(".txt");
+        let is_info_tmp = name.starts_with(".zing_info_") && name.ends_with(".json");
+        if !is_cookie_tmp && !is_info_tmp {
             continue;
         }
-        let eff = to_windows_extended_path(&p);
-        if let Ok(meta) = std::fs::metadata(&eff) {
-            let len = meta.len().min(4 * 1024 * 1024) as usize;
-            if let Ok(mut f) = OpenOptions::new().write(true).open(&eff) {
-                let zeros = vec![0u8; len];
-                let _ = f.write_all(&zeros);
-                let _ = f.sync_data();
-            }
-        }
-        let _ = std::fs::remove_file(&eff);
+        zero_overwrite_and_remove_file(&p, 2);
     }
+}
+
+/// Startup sweep that zero-overwrites and deletes any stale `.zing_cookies_*.txt` or
+/// `.zing_info_*.json` files left in the private cookie temp dir after a previous crash or `panic = "abort"`.
+pub fn cleanup_stale_temp_cookie_files() {
+    cleanup_stale_temp_files_in(&private_cookie_temp_dir());
 }
 
 fn validate_http_target_url(raw_url: &str) -> Result<Url, CoreError> {
@@ -1056,7 +1152,7 @@ fn format_ytdlp_proxy_arg(proxy: &ProxyConfig) -> Result<Option<String>, CoreErr
         ProxyKind::Http => "http",
         ProxyKind::Https => "https",
         ProxyKind::Socks4 => "socks4",
-        ProxyKind::Socks5 => "socks5",
+        ProxyKind::Socks5 => "socks5h",
     };
     if proxy.port == 0 {
         return Err(CoreError::Proxy("proxy port must be non-zero".to_string()));
@@ -1077,7 +1173,7 @@ fn format_ytdlp_proxy_arg(proxy: &ProxyConfig) -> Result<Option<String>, CoreErr
     Ok(Some(uri))
 }
 
-fn has_executable_on_path_or_bin(stem: &str) -> bool {
+fn resolve_executable_on_path_or_bin(stem: &str) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         format!("{stem}.exe")
     } else {
@@ -1086,18 +1182,24 @@ fn has_executable_on_path_or_bin(stem: &str) -> bool {
     if let Ok(current_exe) = std::env::current_exe()
         && let Some(dir) = current_exe.parent()
     {
-        if dir.join(&exe_name).is_file() || dir.join("bin").join(&exe_name).is_file() {
-            return true;
+        for candidate in [dir.join(&exe_name), dir.join("bin").join(&exe_name)] {
+            if candidate.is_absolute() && candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            if dir.join(&exe_name).is_file() {
-                return true;
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
-    false
+    None
 }
 
 /// Computes the `--js-runtimes` argument for `yt-dlp`, checking custom, managed, bundled
@@ -1113,14 +1215,10 @@ pub fn detect_ytdlp_js_runtime_arg_with_resources(
     {
         return Some(format!("quickjs:{}", qjs_bin.display()));
     }
-    if has_executable_on_path_or_bin("deno") {
-        return Some("deno".to_string());
-    }
-    if has_executable_on_path_or_bin("node") {
-        return Some("node".to_string());
-    }
-    if has_executable_on_path_or_bin("bun") {
-        return Some("bun".to_string());
+    for stem in ["deno", "node", "bun"] {
+        if let Some(bin) = resolve_executable_on_path_or_bin(stem) {
+            return Some(format!("{stem}:{}", bin.display()));
+        }
     }
     None
 }
@@ -1624,6 +1722,8 @@ struct YtDlpFormatRaw {
     acodec: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     ext: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    protocol: Option<String>,
     #[serde(default, deserialize_with = "de_opt_f64")]
     tbr: Option<f64>,
     #[serde(default, deserialize_with = "de_opt_f64")]
@@ -1703,6 +1803,14 @@ fn is_cacheable_ytdlp_manifest(raw: &YtDlpManifestRaw, byte_len: usize) -> bool 
                 .as_deref()
                 .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
         })
+}
+
+fn is_direct_http_protocol(protocol: Option<&str>) -> bool {
+    let Some(p) = protocol.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = p.to_ascii_lowercase();
+    matches!(lower.as_str(), "http" | "https" | "http_dash_segments")
 }
 
 /// Pure JSON parser converting `yt-dlp --dump-single-json` output into `MediaManifestSummary`.
@@ -1903,8 +2011,8 @@ fn parse_ytdlp_manifest_raw(
     let is_live = raw.is_live;
     let root_drm = raw._has_drm;
 
-    let mut video_variants: Vec<MediaVideoVariant> = Vec::new();
-    let mut audio_tracks: Vec<MediaAudioTrack> = Vec::new();
+    let mut video_candidates: Vec<(MediaVideoVariant, bool, bool)> = Vec::new();
+    let mut audio_candidates: Vec<(MediaAudioTrack, Option<u64>)> = Vec::new();
     let mut any_non_drm_format = false;
     let mut any_drm_format = root_drm;
 
@@ -1928,6 +2036,8 @@ fn parse_ytdlp_manifest_raw(
 
         let tbr_kbps = fmt.tbr.or(fmt.vbr).or(fmt.abr).unwrap_or(0.0);
         let bandwidth_bps = (tbr_kbps.max(0.0) * 1000.0).round() as u64;
+        let has_exact_filesize = fmt.filesize.is_some();
+        let is_direct_http = is_direct_http_protocol(fmt.protocol.as_deref());
 
         let estimated_bytes = fmt.filesize.or(fmt.filesize_approx).or_else(|| {
             duration_seconds
@@ -1943,20 +2053,24 @@ fn parse_ytdlp_manifest_raw(
             let width = fmt.width.unwrap_or(0) as u32;
             let height = fmt.height.unwrap_or(0) as u32;
             let fps = fmt.fps.filter(|f| f.is_finite() && *f > 0.0);
-            video_variants.push(MediaVideoVariant {
-                variant_id: fmt_id.to_string(),
-                width,
-                height,
-                fps,
-                vcodec: vcodec.to_string(),
-                acodec: if has_audio {
-                    Some(acodec.to_string())
-                } else {
-                    None
+            video_candidates.push((
+                MediaVideoVariant {
+                    variant_id: fmt_id.to_string(),
+                    width,
+                    height,
+                    fps,
+                    vcodec: vcodec.to_string(),
+                    acodec: if has_audio {
+                        Some(acodec.to_string())
+                    } else {
+                        None
+                    },
+                    bandwidth_bps,
+                    estimated_bytes,
                 },
-                bandwidth_bps,
-                estimated_bytes,
-            });
+                has_exact_filesize,
+                is_direct_http,
+            ));
         } else if has_audio {
             any_non_drm_format = true;
             let abr_kbps = fmt.abr.unwrap_or(tbr_kbps);
@@ -1968,30 +2082,42 @@ fn parse_ytdlp_manifest_raw(
             } else {
                 format!("{ext} ({}k)", audio_bps / 1000)
             };
-            audio_tracks.push(MediaAudioTrack {
-                track_id: fmt_id.to_string(),
-                language: lang,
-                label,
-                acodec: acodec.to_string(),
-                bandwidth_bps: audio_bps,
+            let audio_est = fmt.filesize.or(fmt.filesize_approx).or_else(|| {
+                duration_seconds
+                    .filter(|_| audio_bps > 0)
+                    .map(|dur| ((dur * audio_bps as f64) / 8.0) as u64)
             });
+            audio_candidates.push((
+                MediaAudioTrack {
+                    track_id: fmt_id.to_string(),
+                    language: lang,
+                    label,
+                    acodec: acodec.to_string(),
+                    bandwidth_bps: audio_bps,
+                },
+                audio_est,
+            ));
         }
     }
 
-    // Sort video variants descending: resolution (height) -> fps -> bandwidth
-    video_variants.sort_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| {
-                b.fps
-                    .unwrap_or(0.0)
-                    .partial_cmp(&a.fps.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| b.bandwidth_bps.cmp(&a.bandwidth_bps))
+    // Sort video variants descending: resolution (height) -> fps -> direct-HTTP + exact filesize ->
+    // exact filesize -> direct-HTTP -> bandwidth so m3u8 HLS streams do not displace exact HTTP
+    // DASH/progressive formats at the same resolution/codec.
+    video_candidates.sort_by(|a, b| {
+        let a_fps = a.0.fps.map(|f| f.round() as u32).unwrap_or(0);
+        let b_fps = b.0.fps.map(|f| f.round() as u32).unwrap_or(0);
+        b.0.height
+            .cmp(&a.0.height)
+            .then_with(|| b_fps.cmp(&a_fps))
+            .then_with(|| (b.2 && b.1).cmp(&(a.2 && a.1)))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.0.bandwidth_bps.cmp(&a.0.bandwidth_bps))
     });
+    let mut video_variants: Vec<MediaVideoVariant> =
+        video_candidates.into_iter().map(|(v, _, _)| v).collect();
 
-    // Deduplicate identical (height, fps_bucket, codec_family) keeping the highest-bitrate stream
+    // Deduplicate identical (height, fps_bucket, codec_family) keeping the preferred stream
     let mut seen_video = HashSet::new();
     video_variants.retain(|v| {
         let fps_key = v.fps.map(|f| f.round() as u32).unwrap_or(0);
@@ -2000,17 +2126,12 @@ fn parse_ytdlp_manifest_raw(
     });
 
     // Sort audio tracks descending by bitrate
-    audio_tracks.sort_by(|a, b| b.bandwidth_bps.cmp(&a.bandwidth_bps));
+    audio_candidates.sort_by(|a, b| b.0.bandwidth_bps.cmp(&a.0.bandwidth_bps));
+    let best_audio_bytes = audio_candidates.first().and_then(|(_, est)| *est).unwrap_or(0);
+    let audio_tracks: Vec<MediaAudioTrack> =
+        audio_candidates.into_iter().map(|(a, _)| a).collect();
 
     // Add best audio size estimate onto video-only variants so the user sees accurate final muxed size
-    let best_audio_bytes = audio_tracks
-        .first()
-        .and_then(|a| {
-            duration_seconds
-                .filter(|_| a.bandwidth_bps > 0)
-                .map(|dur| ((dur * a.bandwidth_bps as f64) / 8.0) as u64)
-        })
-        .unwrap_or(0);
     for v in &mut video_variants {
         if v.acodec.is_none()
             && let Some(vb) = v.estimated_bytes
@@ -2286,6 +2407,7 @@ pub enum YtDlpProgressLine {
         total_is_estimated: bool,
         speed_bps: u64,
         eta_seconds: Option<u64>,
+        stream_key: Option<String>,
     },
     ClipProgress {
         out_time_secs: f64,
@@ -2544,12 +2666,28 @@ fn parse_ytdlp_line_with_nonce(line: &str, final_nonce: Option<&str>) -> Option<
             };
             let speed_bps = parse_opt_u64(parts[3]).unwrap_or(0);
             let eta_seconds = parse_opt_u64(parts[4]);
+            let stream_key = if parts.len() >= 6 {
+                let raw_name = parts[5..].join("|");
+                let name = raw_name.trim();
+                if name.is_empty()
+                    || name.eq_ignore_ascii_case("na")
+                    || name.eq_ignore_ascii_case("n/a")
+                    || name.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(name.to_string())
+                }
+            } else {
+                None
+            };
             return Some(YtDlpProgressLine::Download {
                 downloaded_bytes,
                 total_bytes,
                 total_is_estimated,
                 speed_bps,
                 eta_seconds,
+                stream_key,
             });
         }
     } else if let Some(status) = trimmed.strip_prefix("ZING_PP|") {
@@ -2662,6 +2800,313 @@ impl EstimatedSizeStabilizer {
                 }
             }
         }
+    }
+}
+
+/// Expected stream byte sizes extracted from a cached `yt-dlp` info-json manifest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ManifestStreamPlan {
+    expected_video_bytes: Option<u64>,
+    expected_audio_bytes: Option<u64>,
+}
+
+impl ManifestStreamPlan {
+    fn total_expected_bytes(&self) -> Option<u64> {
+        match (self.expected_video_bytes, self.expected_audio_bytes) {
+            (Some(v), Some(a)) => Some(v.saturating_add(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
+fn format_expected_bytes(fmt: &YtDlpFormatRaw, duration_seconds: Option<f64>) -> Option<u64> {
+    fmt.filesize.or(fmt.filesize_approx).or_else(|| {
+        let tbr_kbps = fmt.tbr.or(fmt.vbr).or(fmt.abr).unwrap_or(0.0);
+        let bps = (tbr_kbps.max(0.0) * 1000.0).round() as u64;
+        duration_seconds
+            .filter(|_| bps > 0)
+            .map(|dur| ((dur * bps as f64) / 8.0) as u64)
+    })
+}
+
+fn extract_manifest_stream_plan(
+    info_json: &[u8],
+    video_id: Option<&str>,
+    audio_id: Option<&str>,
+    is_audio_only: bool,
+) -> ManifestStreamPlan {
+    let Ok(raw) = serde_json::from_slice::<YtDlpManifestRaw>(info_json) else {
+        return ManifestStreamPlan::default();
+    };
+    let duration_seconds = raw.duration.filter(|d| d.is_finite() && *d > 0.0);
+
+    let find_fmt = |id: &str| {
+        raw.formats
+            .iter()
+            .find(|f| f.format_id.as_deref() == Some(id))
+    };
+
+    let best_audio_bytes = audio_id
+        .and_then(find_fmt)
+        .and_then(|f| format_expected_bytes(f, duration_seconds))
+        .or_else(|| {
+            raw.formats
+                .iter()
+                .filter(|f| {
+                    let v = f.vcodec.as_deref().unwrap_or("none");
+                    let a = f.acodec.as_deref().unwrap_or("none");
+                    (v == "none" || v.is_empty()) && a != "none" && !a.is_empty()
+                })
+                .max_by(|a, b| {
+                    let ab = a.abr.or(a.tbr).unwrap_or(0.0);
+                    let bb = b.abr.or(b.tbr).unwrap_or(0.0);
+                    ab.partial_cmp(&bb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .and_then(|f| format_expected_bytes(f, duration_seconds))
+        });
+
+    if is_audio_only {
+        return ManifestStreamPlan {
+            expected_video_bytes: None,
+            expected_audio_bytes: best_audio_bytes,
+        };
+    }
+
+    let video_fmt = video_id.and_then(find_fmt);
+    let expected_video_bytes = video_fmt.and_then(|f| format_expected_bytes(f, duration_seconds));
+    let needs_separate_audio = video_fmt.is_some_and(|f| {
+        let a = f.acodec.as_deref().unwrap_or("none");
+        a == "none" || a.is_empty()
+    });
+
+    ManifestStreamPlan {
+        expected_video_bytes,
+        expected_audio_bytes: if needs_separate_audio {
+            best_audio_bytes
+        } else {
+            None
+        },
+    }
+}
+
+fn is_subtitle_stream_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    [
+        ".vtt", ".srt", ".ass", ".ssa", ".ttml", ".srv1", ".srv2", ".srv3", ".json3",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+#[derive(Debug, Default)]
+struct FullSizeDamper {
+    ewma_bytes: Option<f64>,
+    published_bytes: Option<u64>,
+    last_published_at: Option<Instant>,
+}
+
+impl FullSizeDamper {
+    fn update(
+        &mut self,
+        raw_est: u64,
+        min_floor_bytes: u64,
+        seed_hint: Option<u64>,
+        now: Instant,
+    ) -> u64 {
+        if raw_est == 0 {
+            return self.published_bytes.unwrap_or(min_floor_bytes);
+        }
+        let ewma = match self.ewma_bytes {
+            Some(prev) => prev * 0.85 + (raw_est as f64) * 0.15,
+            None => seed_hint.unwrap_or(raw_est) as f64,
+        };
+        self.ewma_bytes = Some(ewma);
+
+        match self.published_bytes {
+            None => {
+                let initial = seed_hint.unwrap_or(raw_est).max(min_floor_bytes);
+                self.published_bytes = Some(initial);
+                self.last_published_at = Some(now);
+                initial
+            }
+            Some(pub_b) if min_floor_bytes > pub_b => {
+                self.published_bytes = Some(min_floor_bytes);
+                self.last_published_at = Some(now);
+                min_floor_bytes
+            }
+            Some(pub_b) => {
+                let drift = (ewma - pub_b as f64).abs() / (pub_b as f64).max(1.0);
+                let elapsed_ok = self
+                    .last_published_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+                if drift >= 0.10 && elapsed_ok {
+                    let next = (ewma.round().max(0.0) as u64).max(min_floor_bytes);
+                    self.published_bytes = Some(next);
+                    self.last_published_at = Some(now);
+                    next
+                } else {
+                    pub_b
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct YtDlpStreamProgress {
+    downloaded: u64,
+    exact_total: Option<u64>,
+    estimated_total: Option<u64>,
+    clip_stabilizer: EstimatedSizeStabilizer,
+    full_damper: FullSizeDamper,
+    is_subtitle: bool,
+}
+
+impl YtDlpStreamProgress {
+    fn resolved_total(&self) -> Option<u64> {
+        self.exact_total
+            .or(self.estimated_total)
+            .map(|t| t.max(self.downloaded))
+    }
+}
+
+/// Aggregates `yt-dlp` download progress across concurrent fragments and sequential
+/// video/audio/subtitle streams without double-counting or bouncing totals.
+struct YtDlpProgressAccumulator {
+    is_clip_run: bool,
+    manifest_plan: ManifestStreamPlan,
+    streams: HashMap<String, YtDlpStreamProgress>,
+    stream_order: Vec<String>,
+}
+
+impl YtDlpProgressAccumulator {
+    fn new(is_clip_run: bool, manifest_plan: ManifestStreamPlan) -> Self {
+        Self {
+            is_clip_run,
+            manifest_plan: if is_clip_run {
+                ManifestStreamPlan::default()
+            } else {
+                manifest_plan
+            },
+            streams: HashMap::new(),
+            stream_order: Vec::new(),
+        }
+    }
+
+    fn seed_hint_for_new_stream(&self, is_subtitle: bool) -> Option<u64> {
+        if is_subtitle || self.is_clip_run {
+            return None;
+        }
+        let media_count = self
+            .stream_order
+            .iter()
+            .filter(|k| self.streams.get(*k).is_some_and(|s| !s.is_subtitle))
+            .count();
+        match media_count {
+            0 => self
+                .manifest_plan
+                .expected_video_bytes
+                .or(self.manifest_plan.expected_audio_bytes),
+            1 if self.manifest_plan.expected_video_bytes.is_some() => {
+                self.manifest_plan.expected_audio_bytes
+            }
+            _ => None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        stream_key: Option<&str>,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        total_is_estimated: bool,
+        now: Instant,
+    ) -> (u64, Option<u64>, bool) {
+        let key = stream_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_string();
+        let is_new = !self.streams.contains_key(&key);
+        let is_subtitle = is_subtitle_stream_key(&key);
+        let seed_hint = if is_new {
+            self.seed_hint_for_new_stream(is_subtitle)
+        } else {
+            None
+        };
+
+        if is_new {
+            self.stream_order.push(key.clone());
+        }
+        let entry = self.streams.entry(key).or_default();
+        entry.is_subtitle = is_subtitle;
+        entry.downloaded = entry.downloaded.max(downloaded_bytes);
+
+        if let Some(tot) = total_bytes {
+            if !total_is_estimated {
+                entry.exact_total = Some(tot);
+                entry.estimated_total = None;
+            } else if entry.exact_total.is_none() {
+                if self.is_clip_run {
+                    if let Some(stable) = entry.clip_stabilizer.update(tot, entry.downloaded, now) {
+                        entry.estimated_total = Some(stable);
+                    }
+                } else {
+                    let damped =
+                        entry
+                            .full_damper
+                            .update(tot, entry.downloaded, seed_hint, now);
+                    entry.estimated_total = Some(damped);
+                }
+            }
+        }
+
+        let agg_dl: u64 = self.streams.values().map(|s| s.downloaded).sum();
+
+        let mut media_streams_count = 0usize;
+        let mut media_total_sum = 0u64;
+        let mut any_media_total = false;
+        let mut any_media_estimated = false;
+
+        for k in &self.stream_order {
+            if let Some(s) = self.streams.get(k)
+                && !s.is_subtitle
+            {
+                media_streams_count += 1;
+                if let Some(t) = s.resolved_total() {
+                    media_total_sum = media_total_sum.saturating_add(t);
+                    any_media_total = true;
+                } else if s.downloaded > 0 {
+                    media_total_sum = media_total_sum.saturating_add(s.downloaded);
+                }
+                if self.is_clip_run && s.exact_total.is_none() && s.estimated_total.is_some() {
+                    any_media_estimated = true;
+                }
+            }
+        }
+
+        // If only the first media stream (e.g. video) has started and we know a separate audio
+        // stream's expected size from the manifest, include it so the total doesn't jump later.
+        if !self.is_clip_run
+            && any_media_total
+            && media_streams_count == 1
+            && self.manifest_plan.expected_video_bytes.is_some()
+            && let Some(audio_b) = self.manifest_plan.expected_audio_bytes
+        {
+            media_total_sum = media_total_sum.saturating_add(audio_b);
+        }
+
+        let agg_total = if any_media_total {
+            Some(media_total_sum.max(agg_dl))
+        } else {
+            self.manifest_plan
+                .total_expected_bytes()
+                .map(|m| m.max(agg_dl))
+        };
+
+        (agg_dl, agg_total, self.is_clip_run && any_media_estimated)
     }
 }
 
@@ -2818,6 +3263,27 @@ pub async fn run_ytdlp_download(
     } else {
         get_cached_ytdlp_info_json(&info_cache_key)
     };
+    let manifest_plan = if validated_clip_range.is_none() {
+        cached_info_json
+            .as_deref()
+            .map(|bytes| {
+                extract_manifest_stream_plan(
+                    bytes,
+                    validated_video_id.as_deref(),
+                    validated_audio_id.as_deref(),
+                    is_audio_only,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        ManifestStreamPlan::default()
+    };
+    if summary.total_bytes.is_none()
+        && let Some(planned_total) = manifest_plan.total_expected_bytes()
+    {
+        summary.total_bytes = Some(planned_total);
+        telemetry.set_total_bytes(Some(planned_total));
+    }
 
     // Loop allows seamless `--continue` restart when global/queue/item speed limits change mid-download,
     // or fallback to live `-- <url>` extraction if cached `--load-info-json` fails.
@@ -2863,7 +3329,7 @@ pub async fn run_ytdlp_download(
         }
         cmd.args([
             "--progress-template",
-            "download:ZING_DL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+            "download:ZING_DL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.filename)s",
             "--progress-template",
             "postprocess:ZING_PP|%(progress.status)s",
             "--print",
@@ -3059,15 +3525,11 @@ pub async fn run_ytdlp_download(
         let mut raw_line = Vec::with_capacity(256);
         let mut stdout_done = stdout_reader.is_none();
         let mut stderr_done = false;
-        let mut completed_streams_dl = 0u64;
-        let mut completed_streams_total = 0u64;
-        let mut stream_dl = 0u64;
-        let mut stream_total: Option<u64> = None;
+        let mut progress_acc = YtDlpProgressAccumulator::new(is_clip_run, manifest_plan);
         let clip_started_at = Instant::now();
         let mut prev_clip_dl = 0u64;
         let mut prev_clip_sample_at: Option<Instant> = None;
         let mut clip_size_stabilizer = EstimatedSizeStabilizer::default();
-        let mut dl_est_stabilizer = EstimatedSizeStabilizer::default();
 
         while !stdout_done || !stderr_done {
             let parsed_event: Option<YtDlpProgressLine> = tokio::select! {
@@ -3147,47 +3609,25 @@ pub async fn run_ytdlp_download(
                     total_is_estimated,
                     speed_bps,
                     eta_seconds,
+                    stream_key,
                 }) => {
-                    // Detect multi-stream boundary (e.g. video finished -> audio started)
-                    // so `downloaded_bytes` and `total_bytes` remain monotonically cumulative.
-                    let stream_switched = downloaded_bytes < stream_dl
-                        || (!total_is_estimated
-                            && stream_total.is_some()
-                            && total_bytes.is_some()
-                            && stream_total != total_bytes
-                            && stream_dl >= stream_total.unwrap_or(u64::MAX));
-                    if stream_switched {
-                        completed_streams_dl = completed_streams_dl.saturating_add(stream_dl);
-                        completed_streams_total = completed_streams_total
-                            .saturating_add(stream_total.unwrap_or(stream_dl));
-                        stream_dl = 0;
-                        stream_total = None;
-                        dl_est_stabilizer = EstimatedSizeStabilizer::default();
-                    }
-                    stream_dl = stream_dl.max(downloaded_bytes);
-                    if let Some(tot) = total_bytes {
-                        if total_is_estimated {
-                            if let Some(stable) =
-                                dl_est_stabilizer.update(tot, stream_dl, Instant::now())
-                            {
-                                stream_total = Some(stable);
-                                telemetry.total_is_estimated.store(true, Ordering::Relaxed);
-                            }
-                        } else {
-                            stream_total = Some(tot);
-                            telemetry.total_is_estimated.store(false, Ordering::Relaxed);
-                        }
-                    }
-                    let agg_dl = completed_streams_dl
-                        .saturating_add(stream_dl)
-                        .max(summary.downloaded_bytes);
-                    let agg_total = stream_total
-                        .map(|st| completed_streams_total.saturating_add(st).max(agg_dl));
+                    let (raw_agg_dl, agg_total, mark_estimated) = progress_acc.update(
+                        stream_key.as_deref(),
+                        downloaded_bytes,
+                        total_bytes,
+                        total_is_estimated,
+                        Instant::now(),
+                    );
+                    let agg_dl = raw_agg_dl.max(summary.downloaded_bytes);
 
                     summary.downloaded_bytes = agg_dl;
                     if let Some(tot) = agg_total {
+                        let tot = tot.max(agg_dl);
                         summary.total_bytes = Some(tot);
                         telemetry.set_total_bytes(Some(tot));
+                        telemetry
+                            .total_is_estimated
+                            .store(mark_estimated, Ordering::Relaxed);
                     }
                     summary.resumable = true;
                     telemetry.set_downloaded_bytes(agg_dl);
@@ -3481,7 +3921,45 @@ mod tests {
                     .is_err()
             );
             assert!(validate_ytdlp_executable(Path::new(r"C:\tools\not-ytdlp.exe")).is_err());
+            assert!(validate_ytdlp_executable(Path::new("yt-dlp.exe")).is_err());
         }
+    }
+
+    #[test]
+    fn socks5_proxy_uses_socks5h_and_skips_relative_path_entries() {
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        assert_eq!(
+            format_ytdlp_proxy_arg(&proxy).expect("socks5h"),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+
+        let missing_managed = std::env::temp_dir().join("zing_missing_managed_dir_aud040");
+        let rel_path = std::ffi::OsStr::new(".;");
+        assert!(resolve_ytdlp_binary_in_with_path(None, Some(&missing_managed), Some(rel_path)).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_sync_version_probe_times_out_and_reaps_stalled_child() {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", "ping", "-n", "10", "127.0.0.1", ">nul"]);
+        let started = Instant::now();
+        let res = run_bounded_sync_version_probe(&mut cmd, Duration::from_millis(300));
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sync probe took too long to time out: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -3528,10 +4006,13 @@ mod tests {
                 total_is_estimated: false,
                 speed_bps: 262_145,
                 eta_seconds: Some(2),
+                stream_key: None,
             })
         );
 
-        let dl_est = parse_ytdlp_stdout_line("ZING_DL|524288|NA|~146800640|262144|5");
+        let dl_est = parse_ytdlp_stdout_line(
+            "ZING_DL|524288|NA|~146800640|262144|5|output.f137.mp4",
+        );
         assert_eq!(
             dl_est,
             Some(YtDlpProgressLine::Download {
@@ -3540,6 +4021,7 @@ mod tests {
                 total_is_estimated: true,
                 speed_bps: 262_144,
                 eta_seconds: Some(5),
+                stream_key: Some("output.f137.mp4".to_string()),
             })
         );
 
@@ -3600,6 +4082,161 @@ mod tests {
     }
 
     #[test]
+    fn parse_ytdlp_manifest_prefers_direct_http_exact_filesize_over_hls_m3u8() {
+        let json = serde_json::json!({
+            "title": "Test Video",
+            "duration": 120.0,
+            "formats": [
+                {
+                    "format_id": "270",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30.0,
+                    "tbr": 4500.0,
+                    "filesize_approx": 67_500_000
+                },
+                {
+                    "format_id": "137",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30.0,
+                    "tbr": 3200.0,
+                    "filesize": 48_000_000
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "abr": 128.0,
+                    "filesize": 2_000_000
+                }
+            ]
+        });
+        let summary = parse_ytdlp_manifest_json(&json, "https://www.youtube.com/watch?v=abc", None)
+            .expect("manifest");
+        assert_eq!(summary.video_variants.len(), 1);
+        assert_eq!(summary.video_variants[0].variant_id, "137");
+        assert_eq!(summary.video_variants[0].estimated_bytes, Some(50_000_000));
+    }
+
+    #[test]
+    fn progress_accumulator_never_double_counts_out_of_order_fragments() {
+        let t0 = Instant::now();
+        let mut acc = YtDlpProgressAccumulator::new(false, ManifestStreamPlan::default());
+
+        let (dl1, tot1, est1) = acc.update(
+            Some("output.f137.mp4"),
+            10_000_000,
+            Some(50_000_000),
+            false,
+            t0,
+        );
+        assert_eq!((dl1, tot1, est1), (10_000_000, Some(50_000_000), false));
+
+        // Concurrent fragment worker emits a smaller downloaded_bytes value for the same stream_key
+        let (dl2, tot2, est2) = acc.update(
+            Some("output.f137.mp4"),
+            6_000_000,
+            Some(50_000_000),
+            false,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!((dl2, tot2, est2), (10_000_000, Some(50_000_000), false));
+    }
+
+    #[test]
+    fn progress_accumulator_keeps_combined_video_audio_steady_and_ignores_subtitles() {
+        let t0 = Instant::now();
+        let plan = ManifestStreamPlan {
+            expected_video_bytes: Some(50_000_000),
+            expected_audio_bytes: Some(2_000_000),
+        };
+        let mut acc = YtDlpProgressAccumulator::new(false, plan);
+
+        // Video stream active: total includes manifest audio size upfront (52 MB)
+        let (dl1, tot1, est1) = acc.update(
+            Some("output.f137.mp4"),
+            20_000_000,
+            Some(50_000_000),
+            false,
+            t0,
+        );
+        assert_eq!((dl1, tot1, est1), (20_000_000, Some(52_000_000), false));
+
+        // Subtitle (.vtt) downloads: must not replace or shrink the 52 MB video+audio total
+        let (dl_sub, tot_sub, est_sub) = acc.update(
+            Some("output.en.vtt"),
+            4_000,
+            Some(4_000),
+            false,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!((dl_sub, tot_sub, est_sub), (20_004_000, Some(52_000_000), false));
+
+        // Video finishes and audio stream starts: total remains 52 MB without jumping
+        let (_, _, _) = acc.update(
+            Some("output.f137.mp4"),
+            50_000_000,
+            Some(50_000_000),
+            false,
+            t0 + Duration::from_secs(1),
+        );
+        let (dl_aud, tot_aud, est_aud) = acc.update(
+            Some("output.f140.m4a"),
+            500_000,
+            Some(2_000_000),
+            false,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!((dl_aud, tot_aud, est_aud), (50_504_000, Some(52_000_000), false));
+    }
+
+    #[test]
+    fn progress_accumulator_damps_hls_estimates_on_full_videos_without_marking_estimated() {
+        let t0 = Instant::now();
+        let mut full_acc = YtDlpProgressAccumulator::new(false, ManifestStreamPlan::default());
+        let (_, tot1, est1) = full_acc.update(
+            Some("output.mp4"),
+            1_000_000,
+            Some(100_000_000),
+            true,
+            t0,
+        );
+        assert_eq!((tot1, est1), (Some(100_000_000), false));
+
+        // Wild bounce within <3s or <10% EWMA drift must NOT jump the displayed total
+        let (_, tot2, est2) = full_acc.update(
+            Some("output.mp4"),
+            2_000_000,
+            Some(180_000_000),
+            true,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!((tot2, est2), (Some(100_000_000), false));
+
+        // Clip runs still use EstimatedSizeStabilizer and report total_is_estimated = true
+        let mut clip_acc = YtDlpProgressAccumulator::new(true, ManifestStreamPlan::default());
+        let (_, clip_tot, clip_est) = clip_acc.update(
+            Some("output.mp4"),
+            1_000_000,
+            Some(142_345_678),
+            true,
+            t0,
+        );
+        assert_eq!((clip_tot, clip_est), (Some(round_estimated_size_bytes(142_345_678)), true));
+    }
+
+    #[test]
     fn temp_cookie_file_is_deleted_on_drop() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let path = {
@@ -3612,6 +4249,17 @@ mod tests {
                     path: "/".to_string(),
                     secure: true,
                     http_only: true,
+                    host_only: false,
+                    expires_at_ms: Some(1_900_000_000_000),
+                },
+                CookieSpec {
+                    name: "__Host-token".to_string(),
+                    value: "host_secret".to_string(),
+                    domain: ".youtube.com".to_string(),
+                    path: "/".to_string(),
+                    secure: true,
+                    http_only: true,
+                    host_only: true,
                     expires_at_ms: Some(1_900_000_000_000),
                 }],
             )
@@ -3622,6 +4270,7 @@ mod tests {
             let body = std::fs::read_to_string(&p).expect("read cookies");
             assert!(body.contains("# Netscape HTTP Cookie File"));
             assert!(body.contains(".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tsuper_secret_token"));
+            assert!(body.contains("youtube.com\tFALSE\t/\tTRUE\t1900000000\t__Host-token\thost_secret"));
             p
         };
         assert!(!path.exists(), "cookie file must be deleted immediately on Drop");
@@ -3665,6 +4314,7 @@ mod tests {
                 path: "/".to_string(),
                 secure: true,
                 http_only: true,
+                host_only: false,
                 expires_at_ms: None,
             }],
         )
@@ -4144,5 +4794,25 @@ mod tests {
         assert!(!is_youtube_host_url("https://vimeo.com/123456"));
         assert!(!is_youtube_host_url("https://example.com/youtube.com/video.mp4"));
         assert!(!is_youtube_host_url("not-a-url"));
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_sweeps_both_cookies_and_info_json() {
+        let tmp = std::env::temp_dir().join(format!("zing_sweep_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let stale_cookie = tmp.join(".zing_cookies_test.txt");
+        let stale_info = tmp.join(".zing_info_test.json");
+        let keep_other = tmp.join("keep.txt");
+        std::fs::write(&stale_cookie, b"secret-cookie").expect("write cookie");
+        std::fs::write(&stale_info, br#"{"url":"https://cdn.example/token=secret"}"#)
+            .expect("write info");
+        std::fs::write(&keep_other, b"unrelated").expect("write keep");
+
+        cleanup_stale_temp_files_in(&tmp);
+        assert!(!stale_cookie.exists());
+        assert!(!stale_info.exists());
+        assert!(keep_other.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

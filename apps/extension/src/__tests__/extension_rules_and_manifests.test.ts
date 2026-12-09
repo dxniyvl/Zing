@@ -11,11 +11,21 @@ import {
   deduplicatePageLinks,
   extractUrlExtension,
   findMatchingRefreshWatcher,
+  groupUrlsByOrigin,
+  hostsShareSite,
+  isAllowedIncognitoMediaRehydration,
   isHostBypassed,
   isMagnetUri,
   isTorrentCandidate,
+  mergeDesktopInterceptionConfig,
+  OBSERVED_WEBREQUEST_TYPES,
   parseExtensionList,
+  removeBypassRulesForHost,
+  resolveBypassModifierHeld,
+  shouldFailClosedCookieQuery,
   shouldInterceptDownload,
+  shouldPersistTabMedia,
+  shouldSyncRefreshWatchersOnCandidate,
 } from "../shared/rules";
 
 describe("@zing/extension capture rules & bypasses", () => {
@@ -237,5 +247,242 @@ describe("@zing/extension Manifest V3 & Firefox Manifest Generation", () => {
     expect(
       ((firefox.browser_specific_settings as Record<string, Record<string, unknown>>).gecko).id
     ).toBe(FIREFOX_ADDON_ID);
+  });
+
+  it("fails closed on Firefox Private/Container and incognito cookie queries when storeId is unresolved", () => {
+    expect(
+      shouldFailClosedCookieQuery({
+        isFirefox: true,
+        isIncognito: true,
+        tab: null,
+        storeId: undefined,
+      })
+    ).toBe(true);
+    expect(
+      shouldFailClosedCookieQuery({
+        isFirefox: true,
+        isIncognito: false,
+        tab: null,
+        storeId: undefined,
+      })
+    ).toBe(true);
+    expect(
+      shouldFailClosedCookieQuery({
+        isFirefox: false,
+        isIncognito: true,
+        tab: null,
+        storeId: undefined,
+      })
+    ).toBe(true);
+    expect(
+      shouldFailClosedCookieQuery({
+        isFirefox: true,
+        isIncognito: true,
+        tab: null,
+        storeId: "firefox-private",
+      })
+    ).toBe(false);
+    expect(
+      shouldFailClosedCookieQuery({
+        isFirefox: true,
+        isIncognito: false,
+        tab: { incognito: false, cookieStoreId: "firefox-container-1" },
+        storeId: "firefox-container-1",
+      })
+    ).toBe(false);
+  });
+
+  it("never matches persistent link-refresh watchers when incognito suppresses watcher list", () => {
+    const watchers: LinkRefreshWatcherInfo[] = [
+      {
+        download_id: "01950000-0000-7000-8000-000000000001",
+        source_page_url: "https://example.com/files",
+        filename: "archive.zip",
+        total_bytes: 10_000,
+        etag: null,
+        armed_at_ms: Date.now() - 1000,
+        expires_at_ms: Date.now() + 60_000,
+      },
+    ];
+    const normalDecision = shouldInterceptDownload(
+      {
+        url: "https://cdn.example.com/archive.zip?sig=new",
+        tabUrl: "https://example.com/files",
+        filename: "archive.zip",
+        fileSize: 10_000,
+      },
+      DEFAULT_EXTENSION_CONFIG,
+      false,
+      watchers
+    );
+    expect(normalDecision.matchedRefreshId).toBe("01950000-0000-7000-8000-000000000001");
+
+    const incognitoDecision = shouldInterceptDownload(
+      {
+        url: "https://cdn.example.com/archive.zip?sig=new",
+        tabUrl: "https://example.com/files",
+        filename: "archive.zip",
+        fileSize: 10_000,
+      },
+      DEFAULT_EXTENSION_CONFIG,
+      false,
+      []
+    );
+    expect(incognitoDecision.matchedRefreshId).toBeUndefined();
+  });
+
+  it("includes xmlhttprequest and sub_frame in shared OBSERVED_WEBREQUEST_TYPES (AUD-034)", () => {
+    expect(OBSERVED_WEBREQUEST_TYPES).toEqual([
+      "main_frame",
+      "sub_frame",
+      "xmlhttprequest",
+      "media",
+      "other",
+    ]);
+  });
+
+  it("enables all_frames content script and inherits Hold-to-Bypass across target=_blank tabs (AUD-063)", () => {
+    const chrome = buildExtensionManifest("chrome");
+    const firefox = buildExtensionManifest("firefox");
+    const chromeScripts = chrome.content_scripts as Array<{ all_frames?: boolean }>;
+    const firefoxScripts = firefox.content_scripts as Array<{ all_frames?: boolean }>;
+    expect(chromeScripts[0].all_frames).toBe(true);
+    expect(firefoxScripts[0].all_frames).toBe(true);
+
+    const byTab = new Map([[10, { held: true, modifier: "alt" as const }]]);
+    const lastGlobal = { held: true, modifier: "alt" as const, updatedAt: 1000, windowId: 1 };
+
+    // New tab id=99 opened via target="_blank" in same window inherits modifier
+    expect(
+      resolveBypassModifierHeld({
+        tabId: 99,
+        windowId: 1,
+        configuredModifier: "alt",
+        byTab,
+        lastGlobal,
+        nowMs: 1500,
+      })
+    ).toBe(true);
+
+    // Different browser window does not inherit
+    expect(
+      resolveBypassModifierHeld({
+        tabId: 99,
+        windowId: 2,
+        configuredModifier: "alt",
+        byTab,
+        lastGlobal,
+        nowMs: 1500,
+      })
+    ).toBe(false);
+
+    // Expired released modifier past 1500ms grace window is rejected
+    expect(
+      resolveBypassModifierHeld({
+        tabId: 99,
+        windowId: 1,
+        configuredModifier: "alt",
+        byTab,
+        lastGlobal: { held: false, modifier: "alt", updatedAt: 1000, windowId: 1 },
+        nowMs: 3000,
+      })
+    ).toBe(false);
+  });
+
+  it("groups batch download URLs by target origin instead of reusing tab.url cookies (AUD-064)", () => {
+    const grouped = groupUrlsByOrigin([
+      "https://cdn1.example.com/a.zip",
+      "https://cdn1.example.com/b.zip",
+      "https://other.org/c.iso",
+      "not-a-url",
+    ]);
+    expect(Array.from(grouped.keys())).toEqual([
+      "https://cdn1.example.com",
+      "https://other.org",
+    ]);
+    expect(grouped.get("https://cdn1.example.com")).toHaveLength(2);
+    expect(grouped.get("https://other.org")).toEqual(["https://other.org/c.iso"]);
+  });
+
+  it("enforces fail-closed incognito persistence, MV3 idle pill recovery, and watcher sync without popup (AUD-065)", () => {
+    const normalTabs = new Set([1]);
+    const incognitoTabs = new Set([2]);
+    // Confirmed normal tab persists; unknown cold-wake tab (3) and incognito tab (2) never persist
+    expect(shouldPersistTabMedia(1, normalTabs, incognitoTabs)).toBe(true);
+    expect(shouldPersistTabMedia(2, normalTabs, incognitoTabs)).toBe(false);
+    expect(shouldPersistTabMedia(3, normalTabs, incognitoTabs)).toBe(false);
+
+    // MV3 idle termination recovery for Incognito pill
+    expect(
+      isAllowedIncognitoMediaRehydration(
+        "https://www.youtube.com/watch?v=abc123",
+        "https://www.youtube.com/watch?v=abc123&t=12s"
+      )
+    ).toBe(true);
+    expect(
+      isAllowedIncognitoMediaRehydration(
+        "https://cdn.example.net/video/clip.mp4?token=1",
+        "https://example.com/player"
+      )
+    ).toBe(true);
+    expect(
+      isAllowedIncognitoMediaRehydration("file:///C:/Windows/win.ini", "https://example.com/")
+    ).toBe(false);
+    expect(
+      isAllowedIncognitoMediaRehydration(
+        "https://unrelated.example.net/page.html",
+        "https://example.com/"
+      )
+    ).toBe(false);
+
+    // Refresh watcher sync runs on cold start even when activeRefreshWatchers is initially empty
+    expect(
+      shouldSyncRefreshWatchersOnCandidate({
+        isEphemeral: false,
+        lastWatchersSyncMs: 0,
+        nowMs: 100_000,
+        ttlMs: 30_000,
+        desktopOffline: false,
+      })
+    ).toBe(true);
+    expect(
+      shouldSyncRefreshWatchersOnCandidate({
+        isEphemeral: true,
+        lastWatchersSyncMs: 0,
+        nowMs: 100_000,
+        ttlMs: 30_000,
+        desktopOffline: false,
+      })
+    ).toBe(false);
+  });
+
+  it("removes parent/suffix bypass rules for a subdomain and merges desktop interception config", () => {
+    const cleaned = removeBypassRulesForHost(
+      ["example.com", "*.example.com", "other.org"],
+      "cdn.example.com"
+    );
+    expect(cleaned).toEqual(["other.org"]);
+    expect(isHostBypassed("cdn.example.com", cleaned)).toBe(false);
+
+    const merged = mergeDesktopInterceptionConfig(
+      {
+        ...DEFAULT_EXTENSION_CONFIG,
+        bypassDomains: ["local.test"],
+        interceptExtensions: ["zip"],
+      },
+      {
+        bypass_domains: ["DesktopSite.org", "local.test"],
+        capture_extensions: [".tar.gz", "zip"],
+      }
+    );
+    expect(merged.bypassDomains).toEqual(["local.test", "desktopsite.org"]);
+    expect(merged.interceptExtensions).toEqual(["zip", "tar.gz"]);
+  });
+
+  it("handles multi-label public suffixes accurately in hostsShareSite", () => {
+    expect(hostsShareSite("cdn.site.com.au", "www.site.com.au")).toBe(true);
+    expect(hostsShareSite("a.com.au", "b.com.au")).toBe(false);
+    expect(hostsShareSite("dl.example.co.uk", "static.example.co.uk")).toBe(true);
+    expect(hostsShareSite("alpha.co.uk", "beta.co.uk")).toBe(false);
   });
 });

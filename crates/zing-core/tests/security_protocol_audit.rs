@@ -482,7 +482,8 @@ async fn auth_401_origin_basic_digest_407_proxy_vault_and_ntlm_unsupported() {
         username: None,
         password: None,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     });
     let d_pb = engine.add_download(p_pbasic).expect("add proxy basic");
     let done_pb = engine
@@ -507,7 +508,8 @@ async fn auth_401_origin_basic_digest_407_proxy_vault_and_ntlm_unsupported() {
         username: None,
         password: None,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     });
     let d_pd = engine.add_download(p_pdigest).expect("add proxy digest");
     let done_pd = engine
@@ -611,6 +613,7 @@ async fn dpapi_encrypts_sqlite_secrets_ephemeral_mode_redacts_debug_and_strips_u
         path: "/".to_string(),
         secure: false,
         http_only: true,
+        host_only: false,
         expires_at_ms: None,
     };
     let mut headers = HashMap::new();
@@ -722,6 +725,7 @@ async fn dpapi_encrypts_sqlite_secrets_ephemeral_mode_redacts_debug_and_strips_u
         path: "/".to_string(),
         secure: false,
         http_only: true,
+        host_only: false,
         expires_at_ms: None,
     });
     eph.filename_override = Some("ephemeral.bin".to_string());
@@ -1872,7 +1876,8 @@ async fn ftp_ftps_explicit_implicit_rest_order_percent_decode_crlf_cancel_and_pr
             username: None,
             password: None,
             no_proxy: Vec::new(),
-            ..Default::default()
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         }),
         ..Default::default()
     };
@@ -2106,7 +2111,8 @@ async fn proxies_socks4_https_and_windows_multi_scheme_routing() {
         username: Some("alice@corp:1".to_string()),
         password: None,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     });
     let d_s4 = engine.add_download(p_s4).expect("add socks4");
     let done_s4 = engine
@@ -2131,7 +2137,8 @@ async fn proxies_socks4_https_and_windows_multi_scheme_routing() {
         username: None,
         password: None,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     };
     let tls_client = build_http_client_with_proxy_and_roots(Some(&https_proxy_cfg), &[&ca_der])
         .expect("build https proxy client");
@@ -2837,7 +2844,7 @@ async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refr
     // 1. Over production `serve_named_pipe`, the Cargo test runner executable is NOT `zing.exe`,
     //    `zing-cli.exe`, `idmctl.exe`, or `zing-desktop.exe`, so claiming `Cli` or `UiMain` MUST
     //    be denied by OS `GetNamedPipeClientProcessId` image verification.
-    let pipe_client = PipeClient::new(pipe_name);
+    let pipe_client = PipeClient::new_for_test(pipe_name);
     for (method, params) in [
         ("system.shutdown", json!({})),
         ("download.list", json!({})),
@@ -2866,6 +2873,18 @@ async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refr
         ui_err_s.contains("permission") || ui_err_s.contains("not permitted"),
         "unexpected error for spoofed UiMain: {ui_err}"
     );
+
+    for nmh_client in [ClientKind::NmhChrome, ClientKind::NmhFirefox] {
+        let nmh_err = pipe_client
+            .call(nmh_client, "system.ping", json!({}))
+            .await
+            .expect_err("spoofed NMH over pipe must be rejected");
+        let nmh_err_s = nmh_err.to_string().to_ascii_lowercase();
+        assert!(
+            nmh_err_s.contains("permission") || nmh_err_s.contains("not permitted"),
+            "unexpected error for spoofed {nmh_client:?}: {nmh_err}"
+        );
+    }
 
     // 2. Even authenticated `NmhChrome` must fail `InvalidParams` on tightened external rules.
     let proxy_val = json!({
@@ -2902,6 +2921,14 @@ async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refr
         (
             "download.add",
             json!({ "url": "torrent://local/test.torrent" }),
+        ),
+        (
+            "download.add",
+            json!({ "url": "https://example.com/archive.torrent" }),
+        ),
+        (
+            "download.refresh_address",
+            json!({ "id": Uuid::now_v7().to_string() }),
         ),
         (
             "download.probe",
@@ -2946,17 +2973,69 @@ async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refr
     .expect_err("NmhChrome >200 batch items must reject");
     assert_eq!(batch_err.code, ErrorCode::InvalidParams);
 
-    // 3. `download.refresh_address` on a 0-byte download must reject cross-origin URL swaps.
+    // Cli must also be blocked from supplying internal `session_token` over external pipe IPC.
+    for (method, params) in [
+        (
+            "download.add",
+            json!({
+                "url": "https://example.com/file.bin",
+                "session_token": "internal-tok"
+            }),
+        ),
+        (
+            "media.probe_manifest",
+            json!({
+                "url": "https://example.com/master.m3u8",
+                "session_token": "internal-tok"
+            }),
+        ),
+    ] {
+        let cli_tok_err = dispatch_pipe_rpc(
+            &engine,
+            ClientKind::Cli,
+            method,
+            params,
+            Instant::now(),
+            &shutdown,
+        )
+        .await
+        .expect_err(&format!("Cli {method} must reject session_token"));
+        assert_eq!(cli_tok_err.code, ErrorCode::InvalidParams);
+    }
+
+    // 3. `download.refresh_address` from NMH must reject unarmed downloads, and once armed,
+    //    a 0-byte download must still reject cross-origin URL swaps.
     let mut p0 = AddDownloadParams::new("http://127.0.0.1:41001/original.bin");
     p0.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
     p0.start_mode = StartMode::Paused;
     let zero_added = engine.add_download_async(p0).await.expect("add 0-byte");
+    let unarmed_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "download.refresh_address",
+        json!({
+            "id": zero_added.id.to_string(),
+            "new_url": "http://127.0.0.1:41002/swapped.bin",
+            "headers": {},
+            "cookies": []
+        }),
+        Instant::now(),
+        &shutdown,
+    )
+    .await
+    .expect_err("unarmed NMH refresh must fail");
+    assert_eq!(unarmed_err.code, ErrorCode::InvalidStateTransition);
+
+    engine
+        .arm_link_refresh_async(zero_added.id)
+        .await
+        .expect("arm 0-byte");
     let refresh_err = dispatch_pipe_rpc(
         &engine,
         ClientKind::NmhChrome,
         "download.refresh_address",
         json!({
-            "download_id": zero_added.id.to_string(),
+            "id": zero_added.id.to_string(),
             "new_url": "http://127.0.0.1:41002/swapped.bin",
             "headers": {},
             "cookies": []
@@ -2967,6 +3046,72 @@ async fn p0_2_named_pipe_client_verification_nmh_restrictions_and_zero_byte_refr
     .await
     .expect_err("0-byte cross-origin refresh must fail");
     assert_eq!(refresh_err.code, ErrorCode::InvalidParams);
+
+    // 4. `download.refresh_address` on a >0-byte HTTP download must reject cross-origin FTP swaps.
+    let partial_part = save_dir.join("partial_http.bin.zingpart");
+    std::fs::write(&partial_part, b"0123456789abcdef").expect("write partial");
+    let mut p_part = AddDownloadParams::new("http://127.0.0.1:41001/partial_http.bin");
+    p_part.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    p_part.filename_override = Some("partial_http.bin".to_string());
+    p_part.start_mode = StartMode::Paused;
+    let partial_id = engine.add_download_async(p_part).await.expect("add partial").id;
+    let partial_db = StateDb::open(&tmp.path().join("state.db")).expect("open db");
+    let mut rec_partial = partial_db
+        .load_download_async(partial_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    rec_partial.summary.state = DownloadState::Error;
+    rec_partial.summary.downloaded_bytes = 16;
+    rec_partial.summary.total_bytes = Some(1024);
+    rec_partial.part_path = partial_part.to_string_lossy().into_owned();
+    partial_db
+        .upsert_download_async(rec_partial)
+        .await
+        .expect("update partial");
+    engine
+        .arm_link_refresh_async(partial_id)
+        .await
+        .expect("arm partial");
+    let ftp_swap_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "download.refresh_address",
+        json!({
+            "id": partial_id.to_string(),
+            "new_url": "ftp://127.0.0.1:41002/evil.bin",
+            "resume": false
+        }),
+        Instant::now(),
+        &shutdown,
+    )
+    .await
+    .expect_err("partial HTTP download must reject cross-origin FTP refresh");
+    assert_eq!(ftp_swap_err.code, ErrorCode::InvalidParams);
+
+    // 5. `download.refresh_address` with `ephemeral_session: true` targeting a persistent download must fail.
+    let incog_refresh_err = dispatch_pipe_rpc(
+        &engine,
+        ClientKind::NmhChrome,
+        "download.refresh_address",
+        json!({
+            "id": partial_id.to_string(),
+            "new_url": "http://127.0.0.1:41001/partial_http.bin?sig=incog",
+            "resume": true,
+            "ephemeral_session": true
+        }),
+        Instant::now(),
+        &shutdown,
+    )
+    .await
+    .expect_err("incognito refresh targeting persistent download must be rejected");
+    assert_eq!(incog_refresh_err.code, ErrorCode::InvalidParams);
+    let unchanged = partial_db
+        .load_download_async(partial_id)
+        .await
+        .expect("reload")
+        .expect("exists");
+    assert_eq!(unchanged.summary.url, "http://127.0.0.1:41001/partial_http.bin");
 
     shutdown.cancel();
     let _ = srv_handle.await;

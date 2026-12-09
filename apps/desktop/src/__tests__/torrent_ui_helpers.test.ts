@@ -6,6 +6,7 @@ import {
   isTorrentUrlOrMagnet,
 } from "../lib/format";
 import { telemetryStore } from "../lib/telemetryStore";
+import { advanceTorrentPromptQueue, enqueueTorrentPromptRequests } from "../App";
 
 describe("Torrent UI Helpers", () => {
   it("formats share ratios cleanly without float drift", () => {
@@ -73,5 +74,19 @@ describe("Torrent UI Helpers", () => {
     expect(m?.peers).toBe(12);
     expect(m?.seeds).toBe(4);
     expect(m?.seeding).toBe(true);
+  });
+
+  it("enqueues and advances multiple dropped torrent prompts in strict FIFO order (AUD-062)", () => {
+    const q1 = enqueueTorrentPromptRequests([], [
+      { filename: "first.torrent", torrent_base64: "AAA=" },
+      { filename: "second.torrent", torrent_base64: "BBB=" },
+      { filename: "third.torrent", torrent_base64: "CCC=" },
+    ]);
+    expect(q1.map((x) => x.filename)).toEqual(["first.torrent", "second.torrent", "third.torrent"]);
+    const q2 = advanceTorrentPromptQueue(q1);
+    expect(q2.map((x) => x.filename)).toEqual(["second.torrent", "third.torrent"]);
+    const q3 = advanceTorrentPromptQueue(q2);
+    expect(q3.map((x) => x.filename)).toEqual(["third.torrent"]);
+    expect(advanceTorrentPromptQueue(q3)).toEqual([]);
   });
 });

@@ -914,7 +914,8 @@ async fn http_proxy_and_socks5_proxy_forwarding_verified() {
         username: Some("proxyu".to_string()),
         password: Some("proxyp!".to_string()),
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     });
 
     let d1 = engine.add_download(p_http).expect("add http proxy dl");
@@ -940,7 +941,8 @@ async fn http_proxy_and_socks5_proxy_forwarding_verified() {
         username: Some("socksu".to_string()),
         password: Some("socksp!".to_string()),
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     });
 
     let d2 = engine.add_download(p_socks).expect("add socks5 dl");

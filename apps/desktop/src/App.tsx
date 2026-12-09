@@ -256,6 +256,30 @@ function loadSavedUiState(): PersistedUiState {
   }
 }
 
+export function enqueueTorrentPromptRequests(
+  queue: TorrentPromptRequest[],
+  incoming: TorrentPromptRequest[]
+): TorrentPromptRequest[] {
+  if (incoming.length === 0) return queue;
+  return [...queue, ...incoming];
+}
+
+export function advanceTorrentPromptQueue(
+  queue: TorrentPromptRequest[]
+): TorrentPromptRequest[] {
+  return queue.length <= 1 ? [] : queue.slice(1);
+}
+
+export function resolvePersistedInspectedId(
+  inspectedId: string | null,
+  downloads: DownloadSummary[]
+): string | null {
+  if (!inspectedId) return null;
+  const target = downloads.find((d) => d.id === inspectedId);
+  if (target?.ephemeral_session) return null;
+  return inspectedId;
+}
+
 export const App: React.FC = () => {
   const initialUi = useMemo(() => loadSavedUiState(), []);
   const [downloads, setDownloads] = useState<DownloadSummary[]>([]);
@@ -288,15 +312,19 @@ export const App: React.FC = () => {
         statusFilter,
         sortCol,
         sortDir,
-        inspectedId,
+        inspectedId: resolvePersistedInspectedId(inspectedId, downloads),
       };
       localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(stateToSave));
     } catch {}
-  }, [sidebarCollapsed, sidebarFilter, statusFilter, sortCol, sortDir, inspectedId]);
+  }, [sidebarCollapsed, sidebarFilter, statusFilter, sortCol, sortDir, inspectedId, downloads]);
 
   // Modals & Overlays
   const [addModalPrompt, setAddModalPrompt] = useState<AddDownloadPromptPayload | null>(null);
-  const [torrentPrompt, setTorrentPrompt] = useState<TorrentPromptRequest | null>(null);
+  const [torrentPromptQueue, setTorrentPromptQueue] = useState<TorrentPromptRequest[]>([]);
+  const torrentPrompt = torrentPromptQueue[0] ?? null;
+  const enqueueTorrentPrompts = useCallback((reqs: TorrentPromptRequest[]) => {
+    setTorrentPromptQueue((prev) => enqueueTorrentPromptRequests(prev, reqs));
+  }, []);
   const [zipPreviewUrl, setZipPreviewUrl] = useState<string | null>(null);
   const [refreshItem, setRefreshItem] = useState<DownloadSummary | null>(null);
   const [showBatch, setShowBatch] = useState(false);
@@ -432,6 +460,7 @@ export const App: React.FC = () => {
       const eventTouchedDownloads = new Set<string>();
       const eventRemovedDownloads = new Set<string>();
       const handleEngineEvent = (evt: ServerEvent) => {
+        if (cancelled) return;
         switch (evt.topic) {
           case "evt.item_added":
             eventRemovedDownloads.delete(evt.payload.item.id);
@@ -530,14 +559,6 @@ export const App: React.FC = () => {
             setToolsInstallProgress(evt.payload);
             if (evt.payload.stage === "error" && evt.payload.error) {
               setToolsInstallError(evt.payload.error);
-            }
-            break;
-          case "evt.torrent_prompt_requested":
-            if (isTorrentUrlOrMagnet(evt.payload.input)) {
-              setTorrentPrompt({
-                input: evt.payload.input,
-                ephemeral_session: evt.payload.ephemeral_session,
-              });
             }
             break;
           default:
@@ -668,21 +689,38 @@ export const App: React.FC = () => {
         })
       );
       await register(
-        listen<string[]>("zing://open-torrent-inputs", (ev) => {
-          if (ev.payload.length > 0) {
-            setTorrentPrompt({ input: ev.payload[0] });
+        listen<{ inputs: string[]; ephemeral_session?: boolean } | string[]>(
+          "zing://open-torrent-inputs",
+          (ev) => {
+            const inputs = Array.isArray(ev.payload) ? ev.payload : ev.payload.inputs;
+            const ephemeral_session = Array.isArray(ev.payload)
+              ? false
+              : Boolean(ev.payload.ephemeral_session);
+            if (inputs.length > 0) {
+              enqueueTorrentPrompts(inputs.map((input) => ({ input, ephemeral_session })));
+            }
           }
-        })
+        )
       );
       await register(
-        listen<PickedTorrentFile[]>("zing://open-torrent-files", (ev) => {
-          if (ev.payload.length > 0) {
-            setTorrentPrompt({
-              torrent_base64: ev.payload[0].base64,
-              filename: ev.payload[0].filename,
-            });
+        listen<{ files: PickedTorrentFile[]; ephemeral_session?: boolean } | PickedTorrentFile[]>(
+          "zing://open-torrent-files",
+          (ev) => {
+            const files = Array.isArray(ev.payload) ? ev.payload : ev.payload.files;
+            const ephemeral_session = Array.isArray(ev.payload)
+              ? false
+              : Boolean(ev.payload.ephemeral_session);
+            if (files.length > 0) {
+              enqueueTorrentPrompts(
+                files.map((f) => ({
+                  torrent_base64: f.base64,
+                  filename: f.filename,
+                  ephemeral_session,
+                }))
+              );
+            }
           }
-        })
+        )
       );
       await register(
         listen<AddDownloadPromptPayload>("zing://open-add-download-prompt", (ev) => {
@@ -696,7 +734,7 @@ export const App: React.FC = () => {
           const torrents = ev.payload.filter(isTorrentUrlOrMagnet);
           const regular = ev.payload.filter((u) => !isTorrentUrlOrMagnet(u));
           if (torrents.length > 0) {
-            setTorrentPrompt({ input: torrents[0] });
+            enqueueTorrentPrompts(torrents.map((input) => ({ input })));
           }
           if (regular.length === 1 && torrents.length === 0) {
             setAddModalPrompt({ url: regular[0] });
@@ -715,7 +753,7 @@ export const App: React.FC = () => {
           const torrents = ev.payload.filter(isTorrentUrlOrMagnet);
           const regular = ev.payload.filter((u) => !isTorrentUrlOrMagnet(u));
           if (torrents.length > 0) {
-            setTorrentPrompt({ input: torrents[0] });
+            enqueueTorrentPrompts(torrents.map((input) => ({ input })));
           }
           if (regular.length === 1 && torrents.length === 0) {
             setAddModalPrompt({ url: regular[0] });
@@ -745,7 +783,17 @@ export const App: React.FC = () => {
               api.listSyncItems().catch(() => ({ items: [] })),
             ]);
             if (cancelled) return;
+            const liveIds = new Set(dlRes.items.map((d) => d.id));
+            telemetryStore.reconcileItems(dlRes.items);
             setDownloads(dlRes.items);
+            setSelectedIds((prev) => {
+              const next = new Set<string>();
+              for (const id of prev) {
+                if (liveIds.has(id)) next.add(id);
+              }
+              return next.size === prev.size ? prev : next;
+            });
+            setInspectedId((prev) => (prev && !liveIds.has(prev) ? null : prev));
             setQueues(qRes.queues);
             setGrabberProjects(grabRes.projects);
             setSyncItems(syncRes.items);
@@ -972,7 +1020,7 @@ export const App: React.FC = () => {
   const handleOpenAddModal = useCallback(async (prefill?: string) => {
     if (prefill !== undefined) {
       if (isTorrentUrlOrMagnet(prefill)) {
-        setTorrentPrompt({ input: prefill });
+        enqueueTorrentPrompts([{ input: prefill }]);
       } else {
         setAddModalPrompt({ url: prefill });
       }
@@ -983,13 +1031,13 @@ export const App: React.FC = () => {
       try {
         const clip = (await readText())?.trim() ?? "";
         if (/^magnet:\?/i.test(clip)) {
-          setTorrentPrompt({ input: clip.split(/\s+/)[0] });
+          enqueueTorrentPrompts([{ input: clip.split(/\s+/)[0] }]);
           return;
         }
         if (/^(https?|ftps?):\/\//i.test(clip)) {
           const candidate = clip.split(/\s+/)[0];
           if (isTorrentUrlOrMagnet(candidate)) {
-            setTorrentPrompt({ input: candidate });
+            enqueueTorrentPrompts([{ input: candidate }]);
             return;
           }
           clipUrl = candidate;
@@ -997,7 +1045,7 @@ export const App: React.FC = () => {
       } catch {}
     }
     setAddModalPrompt({ url: clipUrl });
-  }, []);
+  }, [enqueueTorrentPrompts]);
 
   const hasOpenModal =
     addModalPrompt !== null ||
@@ -1030,7 +1078,7 @@ export const App: React.FC = () => {
           return;
         }
         setAddModalPrompt(null);
-        setTorrentPrompt(null);
+        setTorrentPromptQueue((prev) => advanceTorrentPromptQueue(prev));
         setZipPreviewUrl(null);
         setRefreshItem(null);
         setShowBatch(false);
@@ -1218,7 +1266,7 @@ export const App: React.FC = () => {
       const m = payload.match(/magnet:\?[^\s"'<>]+|https?:\/\/[^\s"'<>]+|ftps?:\/\/[^\s"'<>]+/i);
       if (m) {
         if (isTorrentUrlOrMagnet(m[0])) {
-          setTorrentPrompt({ input: m[0] });
+          enqueueTorrentPrompts([{ input: m[0] }]);
         } else {
           setAddModalPrompt({ url: m[0] });
         }
@@ -1543,6 +1591,7 @@ export const App: React.FC = () => {
                 onOpenFolder={handleOpenFolder}
                 onZipPreview={(item) => setZipPreviewUrl(item.url)}
                 onTrackSync={async (item) => {
+                  if (item.ephemeral_session) return;
                   try {
                     const res = await api.upsertSyncItem({
                       id: "",
@@ -1671,19 +1720,19 @@ export const App: React.FC = () => {
                 }
               }}
               onOpenZipPreview={(u) => setZipPreviewUrl(u)}
-              onOpenTorrentPreview={(req) => setTorrentPrompt(req)}
+              onOpenTorrentPreview={(req) => enqueueTorrentPrompts([req])}
             />
           )}
 
           {torrentPrompt && (
             <TorrentPreviewModal
-              key="torrent-preview-modal"
+              key={`torrent-preview-modal-${torrentPrompt.input ?? torrentPrompt.filename ?? "file"}-${torrentPromptQueue.length}`}
               target={torrentPrompt}
               defaultSaveDir={settings.default_save_dir}
               defaultTorrentSettings={settings.torrent}
               queues={queues}
               reducedMotion={settings.reduced_motion}
-              onClose={() => setTorrentPrompt(null)}
+              onClose={() => setTorrentPromptQueue((prev) => advanceTorrentPromptQueue(prev))}
               onSubmitted={async (params: AddDownloadParams) => {
                 await api.addDownload(params);
               }}

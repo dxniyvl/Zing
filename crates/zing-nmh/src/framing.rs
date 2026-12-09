@@ -9,6 +9,8 @@ pub const MAX_OUTBOUND_BROWSER_BYTES: usize = 1024 * 1024;
 /// Maximum inbound message size accepted from the browser (`stdin`) — matches Named Pipe cap.
 pub const MAX_INBOUND_BROWSER_BYTES: usize = 16 * 1024 * 1024;
 
+const NATIVE_READ_CHUNK_CAP: usize = 64 * 1024;
+
 #[derive(Debug, Error)]
 pub enum NativeFramingError {
     #[error("native message exceeds limit ({len} > {limit} bytes)")]
@@ -96,13 +98,20 @@ impl<R: AsyncRead + Unpin> NativeFrameReader<R> {
             }
 
             self.expected_len = Some(frame_len);
-            self.body_buf = vec![0u8; frame_len];
+            self.body_buf = Vec::with_capacity(frame_len.min(NATIVE_READ_CHUNK_CAP));
             self.body_pos = 0;
         }
 
         let frame_len = self.expected_len.unwrap_or(0);
+        let mut scratch = zeroize::Zeroizing::new(vec![
+            0u8;
+            frame_len
+                .saturating_sub(self.body_pos)
+                .min(NATIVE_READ_CHUNK_CAP)
+        ]);
         while self.body_pos < frame_len {
-            let n = self.reader.read(&mut self.body_buf[self.body_pos..]).await?;
+            let to_read = (frame_len - self.body_pos).min(scratch.len());
+            let n = self.reader.read(&mut scratch[..to_read]).await?;
             if n == 0 {
                 self.reset_state();
                 return Err(NativeFramingError::Io(std::io::Error::new(
@@ -110,6 +119,7 @@ impl<R: AsyncRead + Unpin> NativeFrameReader<R> {
                     "truncated native messaging body",
                 )));
             }
+            self.body_buf.extend_from_slice(&scratch[..n]);
             self.body_pos += n;
         }
 
@@ -148,43 +158,44 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
         });
     }
 
-    let mut body = vec![0u8; frame_len];
-    if let Err(e) = reader.read_exact(&mut body).await {
-        zeroize::Zeroize::zeroize(&mut body);
-        return Err(NativeFramingError::Io(e));
+    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(frame_len.min(NATIVE_READ_CHUNK_CAP)));
+    let mut scratch = zeroize::Zeroizing::new(vec![0u8; frame_len.min(NATIVE_READ_CHUNK_CAP)]);
+    let mut remaining = frame_len;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        let n = reader.read(&mut scratch[..to_read]).await?;
+        if n == 0 {
+            return Err(NativeFramingError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated native messaging body",
+            )));
+        }
+        body.extend_from_slice(&scratch[..n]);
+        remaining -= n;
     }
     let val = serde_json::from_slice::<Value>(&body);
-    zeroize::Zeroize::zeroize(&mut body);
     Ok(Some(val?))
 }
 
 /// Writes one WebExtension Native Messaging length-prefixed (`u32` little-endian) UTF-8 JSON
 /// message to `writer` in a single syscall, enforcing the strict 1 MiB browser outbound frame limit
-/// and zeroizing the transient buffer before drop.
+/// and zeroizing the transient buffer before drop (including on async cancellation).
 pub async fn write_native_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &Value,
 ) -> Result<(), NativeFramingError> {
-    use zeroize::Zeroize;
-
-    let mut frame = Vec::with_capacity(256);
+    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(256));
     frame.extend_from_slice(&[0u8; 4]);
-    if let Err(e) = serde_json::to_writer(&mut frame, msg) {
-        frame.zeroize();
-        return Err(NativeFramingError::Json(e));
-    }
+    serde_json::to_writer(&mut *frame, msg)?;
     let payload_len = frame.len() - 4;
     if payload_len > MAX_OUTBOUND_BROWSER_BYTES {
-        frame.zeroize();
         return Err(NativeFramingError::MessageTooLarge {
             len: payload_len,
             limit: MAX_OUTBOUND_BROWSER_BYTES,
         });
     }
     frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    let io_res = writer.write_all(&frame).await;
-    frame.zeroize();
-    io_res?;
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -297,5 +308,20 @@ mod tests {
 
         drop(tx);
         assert!(reader.read_next().await.expect("eof").is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_reader_does_not_preallocate_16mib_on_truncated_header() {
+        let huge_header = (MAX_INBOUND_BROWSER_BYTES as u32).to_le_bytes();
+        let mut reader = NativeFrameReader::new(&huge_header[..]);
+        let err = reader.read_next().await.expect_err("truncated 16 MiB body");
+        assert!(matches!(err, NativeFramingError::Io(_)));
+        assert!(reader.body_buf.capacity() <= NATIVE_READ_CHUNK_CAP);
+
+        let mut slice = &huge_header[..];
+        let err2 = read_native_message(&mut slice)
+            .await
+            .expect_err("truncated 16 MiB body");
+        assert!(matches!(err2, NativeFramingError::Io(_)));
     }
 }

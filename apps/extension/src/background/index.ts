@@ -16,6 +16,7 @@ import {
   buildFallbackExtractorSummary,
   buildFallbackManifestSummary,
   classifyMediaRequest,
+  filterCookiesForMediaProbe,
   inferProgressiveExtension,
   isExtractorWatchUrl,
   isGenericMediaTitle,
@@ -23,15 +24,26 @@ import {
   isInstagramHost,
   normalizeExtractorWatchUrl,
   parseContentRangeTotalBytes,
+  shouldAutoProbeObservedMedia,
 } from "../shared/media-sniffer";
 import { nativeHost, NativeHostError } from "../shared/native";
 import {
   DEFAULT_EXTENSION_CONFIG,
+  groupUrlsByOrigin,
+  isAllowedIncognitoMediaRehydration,
   isHostBypassed,
   isMagnetUri,
   isTorrentCandidate,
+  mergeDesktopInterceptionConfig,
   normalizeDomain,
+  OBSERVED_WEBREQUEST_TYPES,
+  removeBypassRulesForHost,
+  resolveBypassModifierHeld,
+  shouldFailClosedCookieQuery,
   shouldInterceptDownload,
+  shouldPersistTabMedia,
+  shouldSyncRefreshWatchersOnCandidate,
+  type GlobalModifierSnapshot,
 } from "../shared/rules";
 import type {
   BypassModifier,
@@ -47,11 +59,16 @@ const CONFIG_STORAGE_KEY = "zing.ext.config";
 const HEADER_CACHE_MAX = 256;
 const IS_FIREFOX =
   typeof navigator !== "undefined" && /firefox/i.test(navigator.userAgent);
+const IS_INCOGNITO_CTX = Boolean(
+  (browser.extension as { inIncognitoContext?: boolean } | undefined)?.inIncognitoContext
+);
+const ephemeralBypassDomains = new Set<string>();
 
 interface CachedRequestHeaders {
   headers: Record<string, string>;
   tabId: number;
   incognito: boolean | null;
+  cookieStoreId?: string;
   capturedAt: number;
 }
 
@@ -64,6 +81,7 @@ interface DownloadCandidateLike {
   totalBytes?: number;
   referrer?: string;
   incognito?: boolean;
+  cookieStoreId?: string;
 }
 
 let cachedConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
@@ -78,6 +96,7 @@ const WATCHER_BG_REFRESH_TTL_MS = 30_000;
 const TAB_MEDIA_SESSION_KEY = "zing.ext.tab_media";
 const EXT_STATE_SESSION_KEY = "zing.ext.session_state";
 const modifierHeldByTab = new Map<number, { held: boolean; modifier: BypassModifier }>();
+let lastGlobalModifier: GlobalModifierSnapshot | null = null;
 const processedDownloadIds = new Set<number>();
 const mediaStreamsByTab = new Map<number, Map<string, ExtensionMediaSummary>>();
 const incognitoTabIds = new Set<number>();
@@ -88,10 +107,13 @@ const activeExtractorTargetByTab = new Map<number, string>();
 const igProbeTimersByTab = new Map<number, ReturnType<typeof setTimeout>>();
 const captionHintsByTabUrl = new Map<string, string>();
 const INSTAGRAM_PROBE_DEBOUNCE_MS = 450;
-let mediaSessionHydrated = false;
-let extSessionHydrated = false;
+let mediaSessionHydrationPromise: Promise<void> | null = null;
+let extSessionHydrationPromise: Promise<void> | null = null;
+let configLoadPromise: Promise<ExtensionConfig> | null = null;
 let cachedDesktopTheme = "system";
 let cachedDesktopAccent = "#71717A";
+let cachedDesktopBypassDomains: string[] = [];
+let cachedDesktopCaptureExtensions: string[] = [];
 let lastAppearanceRefreshMs = 0;
 let lastWatchersSyncMs = 0;
 let desktopOfflineUntil = 0;
@@ -100,41 +122,56 @@ let persistSessionTimer: ReturnType<typeof setTimeout> | null = null;
 interface PersistedExtensionSessionState {
   cachedDesktopTheme?: string;
   cachedDesktopAccent?: string;
+  cachedDesktopBypassDomains?: string[];
+  cachedDesktopCaptureExtensions?: string[];
   lastAppearanceRefreshMs?: number;
   activeRefreshWatchers?: LinkRefreshWatcherInfo[];
   desktopOfflineUntil?: number;
 }
 
 async function hydrateExtensionSessionState(): Promise<void> {
-  if (extSessionHydrated) return;
-  extSessionHydrated = true;
-  const session = getSessionStorage();
-  if (!session) return;
-  try {
-    const data = await session.get(EXT_STATE_SESSION_KEY);
-    const raw = data?.[EXT_STATE_SESSION_KEY] as PersistedExtensionSessionState | undefined;
-    if (!raw || typeof raw !== "object") return;
-    if (typeof raw.cachedDesktopTheme === "string" && raw.cachedDesktopTheme) {
-      cachedDesktopTheme = raw.cachedDesktopTheme;
-    }
-    if (typeof raw.cachedDesktopAccent === "string" && raw.cachedDesktopAccent) {
-      cachedDesktopAccent = raw.cachedDesktopAccent;
-    }
-    if (typeof raw.lastAppearanceRefreshMs === "number") {
-      lastAppearanceRefreshMs = raw.lastAppearanceRefreshMs;
-    }
-    if (typeof raw.desktopOfflineUntil === "number") {
-      desktopOfflineUntil = raw.desktopOfflineUntil;
-    }
-    if (Array.isArray(raw.activeRefreshWatchers)) {
-      const now = Date.now();
-      activeRefreshWatchers = raw.activeRefreshWatchers.filter(
-        (w) => w && (w.expires_at_ms <= 0 || w.expires_at_ms > now)
-      );
-    }
-  } catch {
-    // Ignore session storage errors in restricted contexts
+  if (!extSessionHydrationPromise) {
+    extSessionHydrationPromise = (async () => {
+      const session = getSessionStorage();
+      if (!session) return;
+      try {
+        const data = await session.get(EXT_STATE_SESSION_KEY);
+        const raw = data?.[EXT_STATE_SESSION_KEY] as PersistedExtensionSessionState | undefined;
+        if (!raw || typeof raw !== "object") return;
+        if (typeof raw.cachedDesktopTheme === "string" && raw.cachedDesktopTheme) {
+          cachedDesktopTheme = raw.cachedDesktopTheme;
+        }
+        if (typeof raw.cachedDesktopAccent === "string" && raw.cachedDesktopAccent) {
+          cachedDesktopAccent = raw.cachedDesktopAccent;
+        }
+        if (Array.isArray(raw.cachedDesktopBypassDomains)) {
+          cachedDesktopBypassDomains = raw.cachedDesktopBypassDomains.filter(
+            (d): d is string => typeof d === "string"
+          );
+        }
+        if (Array.isArray(raw.cachedDesktopCaptureExtensions)) {
+          cachedDesktopCaptureExtensions = raw.cachedDesktopCaptureExtensions.filter(
+            (e): e is string => typeof e === "string"
+          );
+        }
+        if (typeof raw.lastAppearanceRefreshMs === "number") {
+          lastAppearanceRefreshMs = raw.lastAppearanceRefreshMs;
+        }
+        if (typeof raw.desktopOfflineUntil === "number") {
+          desktopOfflineUntil = raw.desktopOfflineUntil;
+        }
+        if (Array.isArray(raw.activeRefreshWatchers)) {
+          const now = Date.now();
+          activeRefreshWatchers = raw.activeRefreshWatchers.filter(
+            (w) => w && (w.expires_at_ms <= 0 || w.expires_at_ms > now)
+          );
+        }
+      } catch {
+        extSessionHydrationPromise = null;
+      }
+    })();
   }
+  return extSessionHydrationPromise;
 }
 
 function persistExtensionSessionState(): void {
@@ -143,6 +180,8 @@ function persistExtensionSessionState(): void {
   const payload: PersistedExtensionSessionState = {
     cachedDesktopTheme,
     cachedDesktopAccent,
+    cachedDesktopBypassDomains,
+    cachedDesktopCaptureExtensions,
     lastAppearanceRefreshMs,
     activeRefreshWatchers,
     desktopOfflineUntil,
@@ -193,31 +232,34 @@ function getSessionStorage(): SessionStorageLike | null {
 }
 
 async function hydrateTabMediaStreams(): Promise<void> {
-  if (mediaSessionHydrated) return;
-  mediaSessionHydrated = true;
-  const session = getSessionStorage();
-  if (!session) return;
-  try {
-    const data = await session.get(TAB_MEDIA_SESSION_KEY);
-    const raw = data?.[TAB_MEDIA_SESSION_KEY] as
-      | Record<string, Array<[string, MediaManifestSummary]>>
-      | undefined;
-    if (!raw || typeof raw !== "object") return;
-    for (const [tabIdStr, entries] of Object.entries(raw)) {
-      const tabId = Number.parseInt(tabIdStr, 10);
-      if (!Number.isFinite(tabId) || !Array.isArray(entries)) continue;
-      let tabMap = mediaStreamsByTab.get(tabId);
-      if (!tabMap) {
-        tabMap = new Map<string, MediaManifestSummary>();
-        mediaStreamsByTab.set(tabId, tabMap);
+  if (!mediaSessionHydrationPromise) {
+    mediaSessionHydrationPromise = (async () => {
+      const session = getSessionStorage();
+      if (!session) return;
+      try {
+        const data = await session.get(TAB_MEDIA_SESSION_KEY);
+        const raw = data?.[TAB_MEDIA_SESSION_KEY] as
+          | Record<string, Array<[string, MediaManifestSummary]>>
+          | undefined;
+        if (!raw || typeof raw !== "object") return;
+        for (const [tabIdStr, entries] of Object.entries(raw)) {
+          const tabId = Number.parseInt(tabIdStr, 10);
+          if (!Number.isFinite(tabId) || !Array.isArray(entries)) continue;
+          let tabMap = mediaStreamsByTab.get(tabId);
+          if (!tabMap) {
+            tabMap = new Map<string, MediaManifestSummary>();
+            mediaStreamsByTab.set(tabId, tabMap);
+          }
+          for (const [url, summary] of entries) {
+            if (!tabMap.has(url)) tabMap.set(url, summary);
+          }
+        }
+      } catch {
+        mediaSessionHydrationPromise = null;
       }
-      for (const [url, summary] of entries) {
-        if (!tabMap.has(url)) tabMap.set(url, summary);
-      }
-    }
-  } catch {
-    // Ignore session storage errors in restricted contexts
+    })();
   }
+  return mediaSessionHydrationPromise;
 }
 
 let persistSessionResolvers: Array<() => void> = [];
@@ -240,22 +282,24 @@ function persistTabMediaStreams(): Promise<void> {
         flush();
         return;
       }
-      const serialized: Record<string, Array<[string, ExtensionMediaSummary]>> = {};
-      for (const [tabId, map] of mediaStreamsByTab.entries()) {
-        // Never persist Incognito / Private Window media URLs or titles into browser.storage.session.
-        if (incognitoTabIds.has(tabId)) continue;
-        if (map.size > 0) {
-          serialized[String(tabId)] = Array.from(map.entries()).map(([k, v]) => {
-            if (!v.probing) return [k, v];
-            const { probing: _ignored, ...rest } = v;
-            return [k, rest];
-          });
+      void tabsInitPromise.finally(() => {
+        const serialized: Record<string, Array<[string, ExtensionMediaSummary]>> = {};
+        for (const [tabId, map] of mediaStreamsByTab.entries()) {
+          // Fail closed: persist ONLY positively confirmed non-incognito tabs into browser.storage.session.
+          if (!shouldPersistTabMedia(tabId, normalTabIds, incognitoTabIds)) continue;
+          if (map.size > 0) {
+            serialized[String(tabId)] = Array.from(map.entries()).map(([k, v]) => {
+              if (!v.probing) return [k, v];
+              const { probing: _ignored, ...rest } = v;
+              return [k, rest];
+            });
+          }
         }
-      }
-      session
-        .set({ [TAB_MEDIA_SESSION_KEY]: serialized })
-        .catch(() => {})
-        .finally(flush);
+        session
+          .set({ [TAB_MEDIA_SESSION_KEY]: serialized })
+          .catch(() => {})
+          .finally(flush);
+      });
     }, 350);
   });
 }
@@ -352,7 +396,7 @@ async function handleObservedMediaResponse(
   details: WebRequest.OnHeadersReceivedDetailsType
 ) {
   if (details.tabId < 0) return;
-  if (details.statusCode < 200 || details.statusCode >= 400) return;
+  if (details.statusCode < 200 || details.statusCode >= 300) return;
 
   let contentType: string | null = null;
   let contentLength: number | null = null;
@@ -434,10 +478,22 @@ async function handleObservedMediaResponse(
 
     await hydrateExtensionSessionState();
     const headerEntry = getTabRequestHeaders(details.tabId, details.url);
-    const cookies = await collectCookiesWithTabFallback(details.url, tab);
+    const canAutoProbe = shouldAutoProbeObservedMedia({
+      streamKind,
+      statusCode: details.statusCode,
+      contentType,
+      requestUrl: details.url,
+      tabUrl: tab.url,
+    });
 
     let summary: ExtensionMediaSummary;
-    if ((streamKind === "hls" || streamKind === "dash") && !isDesktopOfflineCooldownActive()) {
+    if (canAutoProbe && !isDesktopOfflineCooldownActive()) {
+      const cookies = await collectCookiesWithTabFallback(
+        details.url,
+        tab,
+        Boolean(tab.incognito),
+        tab.url ?? null
+      );
       const probingSummary: ExtensionMediaSummary = {
         ...buildFallbackManifestSummary(
           details.url,
@@ -486,9 +542,7 @@ async function handleObservedMediaResponse(
       );
     }
 
-    if (tab.incognito) {
-      incognitoTabIds.add(details.tabId);
-    }
+    updateTabIncognitoCache(tab);
     addStreamToTabMap(tabMap, details.url, summary);
     void persistTabMediaStreams();
     void refreshDesktopAppearanceCache();
@@ -499,20 +553,12 @@ async function handleObservedMediaResponse(
   }
 }
 
-const OBSERVED_WEBREQUEST_TYPES: WebRequest.ResourceType[] = [
-  "main_frame",
-  "sub_frame",
-  "xmlhttprequest",
-  "media",
-  "other",
-];
-
 if (browser.webRequest?.onHeadersReceived) {
   browser.webRequest.onHeadersReceived.addListener(
     (details) => {
       void handleObservedMediaResponse(details);
     },
-    { urls: ["http://*/*", "https://*/*"], types: OBSERVED_WEBREQUEST_TYPES },
+    { urls: ["http://*/*", "https://*/*"], types: [...OBSERVED_WEBREQUEST_TYPES] },
     ["responseHeaders"]
   );
 }
@@ -676,7 +722,7 @@ async function probeExtractorWatchPage(
     } catch {}
     if (isHostBypassed(host, config.bypassDomains)) return;
 
-    const cookies = await collectCookiesForUrl(rawUrl, tab);
+    const cookies = await collectCookiesForUrl(rawUrl, tab, Boolean(tab.incognito), tab.url ?? rawUrl);
     const headers: Record<string, string> = {
       Referer: rawUrl,
       "User-Agent": navigator.userAgent,
@@ -753,9 +799,7 @@ async function probeExtractorWatchPage(
         tabMap.delete(k);
       }
     }
-    if (tab.incognito) {
-      incognitoTabIds.add(tabId);
-    }
+    updateTabIncognitoCache(tab);
     addStreamToTabMap(tabMap, normalizedUrl, summary);
     void persistTabMediaStreams();
     void refreshDesktopAppearanceCache();
@@ -865,27 +909,35 @@ if (browser.storage?.onChanged) {
 
 async function loadConfig(): Promise<ExtensionConfig> {
   if (configLoaded) return cachedConfig;
-  try {
-    const res = await browser.storage.local.get(CONFIG_STORAGE_KEY);
-    const saved = res[CONFIG_STORAGE_KEY] as Partial<ExtensionConfig> | undefined;
-    cachedConfig = {
-      ...DEFAULT_EXTENSION_CONFIG,
-      ...(saved ?? {}),
-      interceptExtensions:
-        saved?.interceptExtensions ?? DEFAULT_EXTENSION_CONFIG.interceptExtensions,
-      bypassDomains: saved?.bypassDomains ?? DEFAULT_EXTENSION_CONFIG.bypassDomains,
-    };
-    configLoaded = true;
-  } catch {
-    cachedConfig = { ...DEFAULT_EXTENSION_CONFIG };
+  if (!configLoadPromise) {
+    configLoadPromise = (async () => {
+      try {
+        const res = await browser.storage.local.get(CONFIG_STORAGE_KEY);
+        const saved = res[CONFIG_STORAGE_KEY] as Partial<ExtensionConfig> | undefined;
+        cachedConfig = {
+          ...DEFAULT_EXTENSION_CONFIG,
+          ...(saved ?? {}),
+          interceptExtensions:
+            saved?.interceptExtensions ?? DEFAULT_EXTENSION_CONFIG.interceptExtensions,
+          bypassDomains: saved?.bypassDomains ?? DEFAULT_EXTENSION_CONFIG.bypassDomains,
+        };
+        configLoaded = true;
+      } catch {
+        cachedConfig = { ...DEFAULT_EXTENSION_CONFIG };
+        configLoadPromise = null;
+      }
+      return cachedConfig;
+    })();
   }
-  return cachedConfig;
+  return configLoadPromise;
 }
 
 async function saveConfig(patch: Partial<ExtensionConfig>): Promise<ExtensionConfig> {
   const current = await loadConfig();
   const next: ExtensionConfig = { ...current, ...patch };
   cachedConfig = next;
+  configLoaded = true;
+  configLoadPromise = Promise.resolve(next);
   await browser.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
   return next;
 }
@@ -922,7 +974,8 @@ function getTabRequestHeaders(
 function recordRequestHeaders(
   url: string,
   tabId: number,
-  headers?: WebRequest.HttpHeaders | chrome.webRequest.HttpHeader[]
+  headers?: WebRequest.HttpHeaders | chrome.webRequest.HttpHeader[],
+  cookieStoreId?: string
 ) {
   if (!headers || headers.length === 0 || tabId < 0) return;
   const captured: Record<string, string> = {};
@@ -957,14 +1010,24 @@ function recordRequestHeaders(
     : null;
   const key = headerCacheKey(tabId, url);
   recentHeaders.delete(key);
-  recentHeaders.set(key, { headers: captured, tabId, incognito, capturedAt: now });
+  recentHeaders.set(key, {
+    headers: captured,
+    tabId,
+    incognito,
+    ...(cookieStoreId ? { cookieStoreId } : {}),
+    capturedAt: now,
+  });
   if (recentHeaders.size > HEADER_CACHE_MAX) {
     const oldestKey = recentHeaders.keys().next().value;
     if (oldestKey) recentHeaders.delete(oldestKey);
   }
 }
 
-async function resolveCookieStoreId(tab?: Tabs.Tab | null): Promise<string | undefined> {
+async function resolveCookieStoreId(
+  tab?: Tabs.Tab | null,
+  overrideStoreId?: string
+): Promise<string | undefined> {
+  if (overrideStoreId) return overrideStoreId;
   if (tab?.cookieStoreId) return tab.cookieStoreId;
   if (tab?.id != null && typeof browser.cookies?.getAllCookieStores === "function") {
     try {
@@ -978,25 +1041,65 @@ async function resolveCookieStoreId(tab?: Tabs.Tab | null): Promise<string | und
 
 async function collectCookiesForUrl(
   url: string,
-  tab?: Tabs.Tab | null
+  tab?: Tabs.Tab | null,
+  isIncognito = false,
+  filterCrossSiteForTabUrl?: string | null,
+  overrideStoreId?: string
 ): Promise<CookieSpec[]> {
   try {
-    const storeId = await resolveCookieStoreId(tab);
-    // Fail closed for Incognito/Private tabs: never query the default normal-profile cookie store
-    // when the Incognito cookie store ID could not be resolved.
-    if (tab?.incognito && !storeId) {
+    const storeId = await resolveCookieStoreId(tab, overrideStoreId);
+    // Fail closed for Incognito/Private tabs and unresolved Firefox tabless/Container queries:
+    // never query `firefox-default` when a private or container storeId cannot be resolved.
+    if (
+      shouldFailClosedCookieQuery({
+        isFirefox: IS_FIREFOX,
+        isIncognito,
+        tab,
+        storeId,
+      })
+    ) {
       return [];
     }
     const query: Cookies.GetAllDetailsType = { url };
     if (storeId) query.storeId = storeId;
     const raw = await browser.cookies.getAll(query);
-    return raw.map((c) => ({
+
+    // Also query partitioned cookies (CHIPS / Firefox dFPI) when tab top-level site is known.
+    let partitionedRaw: Cookies.Cookie[] = [];
+    if (tab?.url) {
+      try {
+        const topLevelSite = new URL(tab.url).origin;
+        if (topLevelSite.startsWith("http://") || topLevelSite.startsWith("https://")) {
+          const partQuery = {
+            ...query,
+            partitionKey: { topLevelSite },
+          } as unknown as Cookies.GetAllDetailsType;
+          partitionedRaw = await browser.cookies.getAll(partQuery);
+        }
+      } catch {
+        // Browsers without partitionKey support reject unknown query properties; ignore safely.
+      }
+    }
+
+    const deduped = new Map<string, Cookies.Cookie>();
+    for (const c of [...raw, ...partitionedRaw]) {
+      const key = `${c.name}\0${c.domain}\0${c.path}\0${Boolean(c.hostOnly)}`;
+      if (!deduped.has(key)) deduped.set(key, c);
+    }
+
+    const merged = Array.from(deduped.values());
+    const filtered =
+      filterCrossSiteForTabUrl !== undefined
+        ? filterCookiesForMediaProbe(merged, filterCrossSiteForTabUrl, url)
+        : merged;
+    return filtered.map((c) => ({
       name: c.name,
       value: c.value,
       domain: c.domain,
       path: c.path,
       secure: c.secure,
       http_only: c.httpOnly,
+      host_only: Boolean(c.hostOnly),
       expires_at_ms: c.expirationDate ? Math.round(c.expirationDate * 1000) : null,
     }));
   } catch {
@@ -1004,18 +1107,45 @@ async function collectCookiesForUrl(
   }
 }
 
+async function collectCookiesByOrigin(
+  urls: string[],
+  tab?: Tabs.Tab | null,
+  isIncognito = false,
+  filterCrossSiteForTabUrl?: string | null
+): Promise<Map<string, CookieSpec[]>> {
+  const grouped = groupUrlsByOrigin(urls);
+  const result = new Map<string, CookieSpec[]>();
+  await Promise.all(
+    Array.from(grouped.entries()).map(async ([origin, originUrls]) => {
+      const sampleUrl = originUrls[0];
+      if (!sampleUrl) return;
+      const cookies = await collectCookiesForUrl(
+        sampleUrl,
+        tab,
+        isIncognito,
+        filterCrossSiteForTabUrl ?? tab?.url ?? null
+      );
+      result.set(origin, cookies);
+    })
+  );
+  return result;
+}
+
 async function collectCookiesWithTabFallback(
   url: string,
-  tab?: Tabs.Tab | null
+  tab?: Tabs.Tab | null,
+  isIncognito = false,
+  filterCrossSiteForTabUrl?: string | null
 ): Promise<CookieSpec[]> {
-  const direct = await collectCookiesForUrl(url, tab);
+  const direct = await collectCookiesForUrl(url, tab, isIncognito, filterCrossSiteForTabUrl);
   if (direct.length > 0 || !tab?.url || tab.url === url) {
     return direct;
   }
   try {
     const host = new URL(url).hostname;
-    if (isInstagramCdnHost(host)) {
-      return await collectCookiesForUrl(tab.url, tab);
+    const tabHost = new URL(tab.url).hostname;
+    if (isInstagramCdnHost(host) && isInstagramHost(tabHost)) {
+      return await collectCookiesForUrl(tab.url, tab, isIncognito, filterCrossSiteForTabUrl);
     }
   } catch {
     // Ignore malformed URL
@@ -1036,20 +1166,30 @@ async function resolveActiveTab(): Promise<Tabs.Tab | null> {
 
 async function findDownloadContextAndHeaders(
   urls: string[],
-  itemIncognito: boolean
+  itemIncognito: boolean,
+  itemCookieStoreId?: string
 ): Promise<{ tab: Tabs.Tab | null; headerEntry: CachedRequestHeaders | undefined }> {
   const activeTab = await resolveActiveTab();
-  // Prefer the active tab if its incognito state matches and it recorded headers for this URL.
-  if (activeTab?.id != null && Boolean(activeTab.incognito) === itemIncognito) {
+  const matchesStore = (tabOrEntryStoreId?: string) =>
+    !itemCookieStoreId || !tabOrEntryStoreId || tabOrEntryStoreId === itemCookieStoreId;
+
+  // Prefer the active tab if its incognito state and cookieStoreId match and it recorded headers for this URL.
+  if (
+    activeTab?.id != null &&
+    Boolean(activeTab.incognito) === itemIncognito &&
+    matchesStore(activeTab.cookieStoreId)
+  ) {
     for (const u of urls) {
       if (!u) continue;
       const entry = getTabRequestHeaders(activeTab.id, u);
-      if (entry) return { tab: activeTab, headerEntry: entry };
+      if (entry && matchesStore(entry.cookieStoreId)) {
+        return { tab: activeTab, headerEntry: entry };
+      }
     }
   }
 
-  // Otherwise scan recentHeaders strictly within the same incognito context (newest first),
-  // skipping mismatched incognito entries without issuing sequential `browser.tabs.get` calls.
+  // Otherwise scan recentHeaders strictly within the same incognito and cookieStoreId context (newest first),
+  // skipping mismatched entries without issuing sequential `browser.tabs.get` calls.
   const entries = Array.from(recentHeaders.entries()).reverse();
   for (const [key, entry] of entries) {
     const colon = key.indexOf(":");
@@ -1057,21 +1197,36 @@ async function findDownloadContextAndHeaders(
     const entryUrl = key.slice(colon + 1);
     if (!urls.includes(entryUrl)) continue;
     if (entry.incognito !== null && entry.incognito !== itemIncognito) continue;
-    if (activeTab?.id === entry.tabId && Boolean(activeTab.incognito) === itemIncognito) {
+    if (!matchesStore(entry.cookieStoreId)) continue;
+    if (
+      activeTab?.id === entry.tabId &&
+      Boolean(activeTab.incognito) === itemIncognito &&
+      matchesStore(activeTab.cookieStoreId)
+    ) {
       return { tab: activeTab, headerEntry: entry };
     }
     try {
       const candidateTab = await browser.tabs.get(entry.tabId);
       updateTabIncognitoCache(candidateTab);
       entry.incognito = Boolean(candidateTab.incognito);
-      if (Boolean(candidateTab.incognito) === itemIncognito) {
+      if (candidateTab.cookieStoreId) {
+        entry.cookieStoreId = candidateTab.cookieStoreId;
+      }
+      if (
+        Boolean(candidateTab.incognito) === itemIncognito &&
+        matchesStore(candidateTab.cookieStoreId)
+      ) {
         return { tab: candidateTab, headerEntry: entry };
       }
     } catch {}
   }
 
   const fallbackTab =
-    activeTab && Boolean(activeTab.incognito) === itemIncognito ? activeTab : null;
+    activeTab &&
+    Boolean(activeTab.incognito) === itemIncognito &&
+    matchesStore(activeTab.cookieStoreId)
+      ? activeTab
+      : null;
   return { tab: fallbackTab, headerEntry: undefined };
 }
 
@@ -1089,24 +1244,45 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
   await hydrateExtensionSessionState();
   if (isDesktopOfflineCooldownActive()) return false;
 
-  const [config, { tab, headerEntry }] = await Promise.all([
+  const [localConfig, { tab, headerEntry }] = await Promise.all([
     loadConfig(),
-    findDownloadContextAndHeaders([effectiveUrl, item.url], Boolean(item.incognito)),
+    findDownloadContextAndHeaders(
+      [effectiveUrl, item.url],
+      Boolean(item.incognito),
+      item.cookieStoreId
+    ),
   ]);
+  const config = mergeDesktopInterceptionConfig(localConfig, {
+    bypass_domains: cachedDesktopBypassDomains,
+    capture_extensions: cachedDesktopCaptureExtensions,
+  });
 
-  // Opportunistically refresh armed watchers in the background without blocking onDeterminingFilename.
+  const isEphemeral = Boolean(IS_INCOGNITO_CTX || item.incognito || tab?.incognito);
+
+  // Sync armed refresh watchers (bounded to 250ms) even when activeRefreshWatchers is currently empty,
+  // so watchers armed in Desktop work without manually opening the extension popup first.
   if (
-    activeRefreshWatchers.length > 0 &&
-    Date.now() - lastWatchersSyncMs > WATCHER_BG_REFRESH_TTL_MS &&
-    !isDesktopOfflineCooldownActive()
+    shouldSyncRefreshWatchersOnCandidate({
+      isEphemeral,
+      lastWatchersSyncMs,
+      nowMs: Date.now(),
+      ttlMs: WATCHER_BG_REFRESH_TTL_MS,
+      desktopOffline: isDesktopOfflineCooldownActive(),
+    })
   ) {
-    void syncRefreshWatchers(false);
+    await Promise.race([
+      syncRefreshWatchers(false),
+      new Promise<void>((resolve) => setTimeout(resolve, 250)),
+    ]);
   }
 
-  const modState = tab?.id != null ? modifierHeldByTab.get(tab.id) : undefined;
-  const isModifierHeld = Boolean(
-    modState?.held && modState.modifier === config.bypassModifier
-  );
+  const isModifierHeld = resolveBypassModifierHeld({
+    tabId: tab?.id,
+    windowId: tab?.windowId,
+    configuredModifier: config.bypassModifier,
+    byTab: modifierHeldByTab,
+    lastGlobal: lastGlobalModifier,
+  });
 
   const suggestedName = item.filename ? item.filename.split(/[\\/]/).pop() ?? null : null;
   const decision = shouldInterceptDownload(
@@ -1119,28 +1295,33 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
     },
     config,
     isModifierHeld,
-    activeRefreshWatchers
+    isEphemeral ? [] : activeRefreshWatchers
   );
 
   if (!decision.intercept) return false;
 
   // Preserve Incognito / Private Window & Firefox Container isolation
-  const cookies = await collectCookiesForUrl(effectiveUrl, tab);
+  const cookies = await collectCookiesForUrl(
+    effectiveUrl,
+    tab,
+    isEphemeral,
+    null,
+    item.cookieStoreId
+  );
   const requestHeaders: Record<string, string> = { ...(headerEntry?.headers ?? {}) };
   if (item.referrer && !Object.keys(requestHeaders).some((k) => k.toLowerCase() === "referer")) {
     requestHeaders["Referer"] = item.referrer;
   }
 
-  const isEphemeral = Boolean(item.incognito || tab?.incognito);
-
   try {
     let tookOver = false;
-    if (decision.matchedRefreshId) {
+    if (decision.matchedRefreshId && !isEphemeral) {
       await nativeHost.refreshAddress(
         decision.matchedRefreshId,
         effectiveUrl,
         requestHeaders,
-        cookies
+        cookies,
+        isEphemeral
       );
       tookOver = true;
       void syncRefreshWatchers(true);
@@ -1173,6 +1354,9 @@ async function handleDownloadCandidate(item: DownloadCandidateLike): Promise<boo
     // Cancel browser download ONLY AFTER zing-nmh explicitly confirmed takeover
     if (tookOver) {
       await browser.downloads.cancel(item.id).catch(() => {});
+      if (IS_FIREFOX && (item as { state?: string }).state === "complete") {
+        await browser.downloads.removeFile(item.id).catch(() => {});
+      }
       await browser.downloads.erase({ id: item.id }).catch(() => {});
       return true;
     }
@@ -1195,7 +1379,8 @@ async function sendSingleUrlFromContext(url: string, tab?: Tabs.Tab): Promise<vo
       return;
     }
   }
-  const cookies = magnet ? [] : await collectCookiesForUrl(url, tab);
+  const isEphemeral = Boolean(IS_INCOGNITO_CTX || tab?.incognito);
+  const cookies = magnet ? [] : await collectCookiesForUrl(url, tab, isEphemeral);
   const headers: Record<string, string> = {};
   if (!magnet && tab?.url) headers["Referer"] = tab.url;
 
@@ -1208,7 +1393,7 @@ async function sendSingleUrlFromContext(url: string, tab?: Tabs.Tab): Promise<vo
     user_agent: navigator.userAgent,
     request_headers: headers,
     cookies,
-    ephemeral_session: Boolean(tab?.incognito),
+    ephemeral_session: isEphemeral,
     ui_behavior: isTorrent ? "prompt_dialog" : "auto_start",
   });
 }
@@ -1256,12 +1441,6 @@ browser.runtime.onStartup.addListener(() => {
   syncRefreshWatchers().catch(() => {});
 });
 
-const CHROME_BEFORE_SEND_TYPES: chrome.webRequest.ResourceType[] = [
-  "main_frame",
-  "media",
-  "other",
-];
-
 // Capture Referer/Origin/Authorization headers; Chromium requires `"extraHeaders"` for
 // sensitive headers like Referer/Origin, whereas Firefox throws if `"extraHeaders"` is passed.
 if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeSendHeaders) {
@@ -1270,7 +1449,7 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeS
       (details) => {
         recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
       },
-      { urls: ["http://*/*", "https://*/*"], types: CHROME_BEFORE_SEND_TYPES },
+      { urls: ["http://*/*", "https://*/*"], types: [...OBSERVED_WEBREQUEST_TYPES] },
       ["requestHeaders", "extraHeaders"]
     );
   } catch {
@@ -1278,17 +1457,18 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.webRequest?.onBeforeS
       (details) => {
         recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
       },
-      { urls: ["http://*/*", "https://*/*"], types: CHROME_BEFORE_SEND_TYPES },
+      { urls: ["http://*/*", "https://*/*"], types: [...OBSERVED_WEBREQUEST_TYPES] },
       ["requestHeaders"]
     );
   }
 } else if (browser.webRequest?.onBeforeSendHeaders) {
   browser.webRequest.onBeforeSendHeaders.addListener(
     (details) => {
-      recordRequestHeaders(details.url, details.tabId, details.requestHeaders);
+      const cookieStoreId = (details as { cookieStoreId?: string }).cookieStoreId;
+      recordRequestHeaders(details.url, details.tabId, details.requestHeaders, cookieStoreId);
       return undefined;
     },
-    { urls: ["http://*/*", "https://*/*"], types: OBSERVED_WEBREQUEST_TYPES },
+    { urls: ["http://*/*", "https://*/*"], types: [...OBSERVED_WEBREQUEST_TYPES] },
     ["requestHeaders"]
   );
 }
@@ -1310,7 +1490,60 @@ if (typeof chrome !== "undefined" && !IS_FIREFOX && chrome.downloads?.onDetermin
   });
 } else {
   browser.downloads.onCreated.addListener((item: Downloads.DownloadItem) => {
-    handleDownloadCandidate(item).catch(() => {});
+    const candidateUrl = (item as DownloadCandidateLike).finalUrl || item.url;
+    const isHttpOrFtp = Boolean(candidateUrl && /^(https?|ftps?):\/\//i.test(candidateUrl));
+    if (!isHttpOrFtp) return;
+
+    void (async () => {
+      await hydrateExtensionSessionState();
+      if (isDesktopOfflineCooldownActive()) return;
+      const localConfig = await loadConfig();
+      const mergedConfig = mergeDesktopInterceptionConfig(localConfig, {
+        bypass_domains: cachedDesktopBypassDomains,
+        capture_extensions: cachedDesktopCaptureExtensions,
+      });
+      if (!mergedConfig.enabled) return;
+
+      const preDecision = shouldInterceptDownload(
+        {
+          url: candidateUrl,
+          tabUrl: item.referrer ?? null,
+          filename: item.filename ? item.filename.split(/[\\/]/).pop() ?? null : null,
+          mimeType: item.mime ?? null,
+          fileSize: item.totalBytes && item.totalBytes > 0 ? item.totalBytes : null,
+        },
+        mergedConfig,
+        resolveBypassModifierHeld({
+          configuredModifier: mergedConfig.bypassModifier,
+          byTab: modifierHeldByTab,
+          lastGlobal: lastGlobalModifier,
+        }),
+        []
+      );
+      if (!preDecision.intercept && preDecision.reason !== "extension_not_listed") {
+        return;
+      }
+
+      const shouldPauseFirst = item.state !== "complete" && item.state !== "interrupted";
+      let pausedByZing = false;
+      if (shouldPauseFirst) {
+        try {
+          await browser.downloads.pause(item.id);
+          pausedByZing = true;
+        } catch {
+          // Download may already have completed or browser declined pause
+        }
+      }
+      let tookOver = false;
+      try {
+        tookOver = await handleDownloadCandidate(item);
+      } catch {
+        tookOver = false;
+      }
+      if (!tookOver && pausedByZing) {
+        await browser.downloads.resume(item.id).catch(() => {});
+      }
+    })();
   });
 }
 
@@ -1339,21 +1572,30 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
     extractLinksFromTab(tab.id)
       .then(async (links) => {
         if (links.length === 0) return;
-        const cookies = tab.url
-          ? await collectCookiesForUrl(tab.url, tab)
-          : [];
+        const sliced = links.slice(0, 200);
+        const cookiesByOrigin = await collectCookiesByOrigin(
+          sliced.map((l) => l.url),
+          tab,
+          Boolean(tab.incognito)
+        );
         const batchHeaders: Record<string, string> = tab.url
           ? { Referer: tab.url, "User-Agent": navigator.userAgent }
           : {};
-        const items: AddDownloadParams[] = links.slice(0, 200).map((l) => ({
-          url: l.url,
-          source_page_url: tab.url ?? null,
-          filename_override: l.filename,
-          headers: batchHeaders,
-          cookies,
-          start_mode: "queue",
-          ephemeral_session: Boolean(tab.incognito),
-        }));
+        const items: AddDownloadParams[] = sliced.map((l) => {
+          let origin = "";
+          try {
+            origin = new URL(l.url).origin;
+          } catch {}
+          return {
+            url: l.url,
+            source_page_url: tab.url ?? null,
+            filename_override: l.filename,
+            headers: batchHeaders,
+            cookies: cookiesByOrigin.get(origin) ?? [],
+            start_mode: "queue",
+            ephemeral_session: Boolean(tab.incognito),
+          };
+        });
         await addItemsInBatches(items);
       })
       .catch((err) => {
@@ -1375,10 +1617,17 @@ const POPUP_ONLY_MESSAGE_TYPES = new Set<string>([
 
 browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSender) => {
   if (sender.id && sender.id !== browser.runtime.id) return undefined;
+  updateTabIncognitoCache(sender.tab);
   const msg = raw as ExtensionMessage;
   if (!msg || typeof msg !== "object" || !("type" in msg)) return undefined;
 
   if (msg.type === "modifier_state") {
+    lastGlobalModifier = {
+      held: msg.held,
+      modifier: msg.modifier,
+      updatedAt: Date.now(),
+      windowId: sender.tab?.windowId,
+    };
     if (sender.tab?.id != null) {
       modifierHeldByTab.set(sender.tab.id, { held: msg.held, modifier: msg.modifier });
     }
@@ -1425,7 +1674,12 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           lastAppearanceRefreshMs = Date.now();
         }
         if (desktop?.accent_hex) cachedDesktopAccent = desktop.accent_hex;
+        if (desktop) {
+          cachedDesktopBypassDomains = desktop.bypass_domains ?? [];
+          cachedDesktopCaptureExtensions = desktop.capture_extensions ?? [];
+        }
         persistExtensionSessionState();
+        const effectiveConfig = mergeDesktopInterceptionConfig(config, desktop);
         const mediaStreams =
           tab?.id != null ? Array.from(mediaStreamsByTab.get(tab.id)?.values() ?? []) : [];
         if (
@@ -1445,12 +1699,16 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
             tab.title && !isGenericMediaTitle(tab.title) ? tab.title : null;
           void probeExtractorWatchPage(tab.id, tab.url, titleHint);
         }
+        const isTabIncognito = Boolean(IS_INCOGNITO_CTX || tab?.incognito);
+        const effectiveBypassDomains = isTabIncognito
+          ? [...effectiveConfig.bypassDomains, ...ephemeralBypassDomains]
+          : effectiveConfig.bypassDomains;
         const state: PopupState = {
-          config,
+          config: effectiveConfig,
           currentHost: host,
           currentTabId: tab?.id ?? null,
           currentTabUrl: tab?.url ?? null,
-          siteBypassed: isHostBypassed(host, config.bypassDomains),
+          siteBypassed: isHostBypassed(host, effectiveBypassDomains),
           connectionState,
           desktop,
           refreshWatchers: activeRefreshWatchers,
@@ -1482,9 +1740,19 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         if (!norm) {
           return { ok: false };
         }
+        const activeTab = sender.tab ?? (await resolveActiveTab());
+        if (IS_INCOGNITO_CTX || activeTab?.incognito) {
+          const exists = ephemeralBypassDomains.has(norm) || isHostBypassed(norm, current.bypassDomains);
+          if (ephemeralBypassDomains.has(norm)) {
+            ephemeralBypassDomains.delete(norm);
+          } else {
+            ephemeralBypassDomains.add(norm);
+          }
+          return { ok: true, config: current, siteBypassed: !exists };
+        }
         const exists = isHostBypassed(norm, current.bypassDomains);
         const bypassDomains = exists
-          ? current.bypassDomains.filter((d) => normalizeDomain(d) !== norm)
+          ? removeBypassRulesForHost(current.bypassDomains, norm)
           : [...current.bypassDomains, norm];
         const updated = await saveConfig({ bypassDomains });
         return { ok: true, config: updated, siteBypassed: !exists };
@@ -1516,8 +1784,15 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           return { ok: false, fallback: true };
         }
         const tabId = sender.tab?.id ?? tab?.id;
-        const modState = tabId != null ? modifierHeldByTab.get(tabId) : undefined;
-        if (modState?.held && config.bypassModifier !== "none" && modState.modifier === config.bypassModifier) {
+        if (
+          resolveBypassModifierHeld({
+            tabId,
+            windowId: sender.tab?.windowId ?? tab?.windowId,
+            configuredModifier: config.bypassModifier,
+            byTab: modifierHeldByTab,
+            lastGlobal: lastGlobalModifier,
+          })
+        ) {
           return { ok: false, fallback: true };
         }
         try {
@@ -1529,7 +1804,7 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
             user_agent: navigator.userAgent,
             request_headers: {},
             cookies: [],
-            ephemeral_session: Boolean(sender.tab?.incognito ?? tab?.incognito),
+            ephemeral_session: Boolean(IS_INCOGNITO_CTX || sender.tab?.incognito || tab?.incognito),
             ui_behavior: "prompt_dialog",
           });
           if (ack.action === "take_over" || ack.action === "matched_refresh") {
@@ -1552,20 +1827,25 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
 
       case "send_batch_links": {
         const tab = await resolveActiveTab();
-        const baseCookies = tab?.url
-          ? await collectCookiesForUrl(tab.url, tab)
-          : [];
+        const isIncognito = Boolean(IS_INCOGNITO_CTX || tab?.incognito);
+        const cookiesByOrigin = await collectCookiesByOrigin(msg.urls, tab, isIncognito);
         const batchHeaders: Record<string, string> = tab?.url
           ? { Referer: tab.url, "User-Agent": navigator.userAgent }
           : {};
-        const items: AddDownloadParams[] = msg.urls.map((u) => ({
-          url: u,
-          source_page_url: msg.tabUrl ?? tab?.url ?? null,
-          headers: batchHeaders,
-          cookies: baseCookies,
-          start_mode: "queue",
-          ephemeral_session: Boolean(tab?.incognito),
-        }));
+        const items: AddDownloadParams[] = msg.urls.map((u) => {
+          let origin = "";
+          try {
+            origin = new URL(u).origin;
+          } catch {}
+          return {
+            url: u,
+            source_page_url: msg.tabUrl ?? tab?.url ?? null,
+            headers: batchHeaders,
+            cookies: cookiesByOrigin.get(origin) ?? [],
+            start_mode: "queue",
+            ephemeral_session: isIncognito,
+          };
+        });
         const addedIds = await addItemsInBatches(items);
         return { ok: true, count: addedIds.length };
       }
@@ -1643,11 +1923,20 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
           const known =
             tabStreams != null &&
             Array.from(tabStreams.values()).some((s) => s.manifest_url === msg.url);
-          if (!known) {
+          const incognitoRehydrated =
+            !known &&
+            Boolean(sender.tab.incognito) &&
+            isAllowedIncognitoMediaRehydration(msg.url, sender.tab.url);
+          if (!known && !incognitoRehydrated) {
             return { ok: false, error: "requested media URL is not registered for this tab" };
           }
         }
-        const cookies = await collectCookiesWithTabFallback(msg.url, tab);
+        const cookies = await collectCookiesWithTabFallback(
+          msg.url,
+          tab,
+          Boolean(tab?.incognito),
+          tab?.url ?? null
+        );
         const headerEntry = getTabRequestHeaders(tab?.id, msg.url);
         const headers: Record<string, string> = { ...(headerEntry?.headers ?? {}) };
         if (tab?.url && !Object.keys(headers).some((k) => k.toLowerCase() === "referer")) {
@@ -1687,11 +1976,20 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
             tabStreams != null
               ? (Array.from(tabStreams.values()).find((s) => s.manifest_url === msg.url) ?? null)
               : null;
-          if (!registeredStream) {
+          const incognitoRehydrated =
+            !registeredStream &&
+            Boolean(sender.tab.incognito) &&
+            isAllowedIncognitoMediaRehydration(msg.url, sender.tab.url);
+          if (!registeredStream && !incognitoRehydrated) {
             return { ok: false, error: "requested media URL is not registered for this tab" };
           }
         }
-        const cookies = await collectCookiesWithTabFallback(msg.url, tab);
+        const cookies = await collectCookiesWithTabFallback(
+          msg.url,
+          tab,
+          Boolean(tab?.incognito),
+          tab?.url ?? null
+        );
         const headerEntry = getTabRequestHeaders(tab?.id, msg.url);
         const headers: Record<string, string> = { ...(headerEntry?.headers ?? {}) };
         if (tab?.url && !Object.keys(headers).some((k) => k.toLowerCase() === "referer")) {
@@ -1740,6 +2038,10 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
         }
         const current = await loadConfig();
         const norm = normalizeDomain(hostToDismiss);
+        if (IS_INCOGNITO_CTX || sender.tab?.incognito) {
+          if (norm) ephemeralBypassDomains.add(norm);
+          return { ok: true };
+        }
         if (norm && !isHostBypassed(norm, current.bypassDomains)) {
           await saveConfig({ bypassDomains: [...current.bypassDomains, norm] });
         }
@@ -1757,11 +2059,11 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSend
 
 loadConfig().catch(() => {});
 hydrateExtensionSessionState().catch(() => {});
-if (browser.tabs?.query) {
-  browser.tabs
-    .query({})
-    .then((tabs) => {
-      for (const t of tabs) updateTabIncognitoCache(t);
-    })
-    .catch(() => {});
-}
+const tabsInitPromise: Promise<void> = browser.tabs?.query
+  ? browser.tabs
+      .query({})
+      .then((tabs) => {
+        for (const t of tabs) updateTabIncognitoCache(t);
+      })
+      .catch(() => {})
+  : Promise.resolve();

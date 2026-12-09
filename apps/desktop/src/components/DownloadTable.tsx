@@ -119,6 +119,10 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       telemetryStore.getItem(item.id)
     );
 
+    useEffect(() => {
+      setLive(telemetryStore.getItem(item.id));
+    }, [item.id, item.state, item.torrent?.seeding]);
+
     const isTorrent = item.source_kind === "torrent";
     const isActive =
       item.state === "downloading" ||
@@ -287,10 +291,9 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                   ) : (
                     <div
                       ref={fillRef}
-                      className="relative h-full w-full overflow-hidden rounded-full"
+                      className="relative h-full w-full origin-left rtl:origin-right overflow-hidden rounded-full"
                       style={{
                         transform: `scaleX(${baseRatio.toFixed(5)})`,
-                        transformOrigin: "0 50%",
                         willChange: isActive ? "transform" : undefined,
                         backgroundColor: barColor,
                       }}
@@ -385,7 +388,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         </div>
 
         {/* Size */}
-        <div className="font-telemetry text-right text-[12px] text-[var(--text-secondary)]">
+        <div className="font-telemetry text-end text-[12px] text-[var(--text-secondary)]">
           {totalBytes != null
             ? isActive && live?.totalEstimated
               ? formatEstimatedBytes(totalBytes)
@@ -440,7 +443,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     : `${conn}c`
                   : t(stateLabelKey(item.state))}
               </span>
-              <span className="font-telemetry min-w-[42px] text-right text-[12px] font-medium text-[var(--text-primary)]">
+              <span className="font-telemetry min-w-[42px] text-end text-[12px] font-medium text-[var(--text-primary)]">
                 {hasStagePct
                   ? `${live.stagePct!.toFixed(1)}%`
                   : formatPercent(dlBytes, totalBytes)}
@@ -450,7 +453,7 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         </div>
 
         {/* Speed */}
-        <div className="font-telemetry text-right text-[12px] font-medium text-[var(--text-primary)]">
+        <div className="font-telemetry text-end text-[12px] font-medium text-[var(--text-primary)]">
           {isSeeding ? (
             <span className="text-[var(--accent)]">↑ {formatSpeed(upBps)}</span>
           ) : bps > 0 ? (
@@ -461,12 +464,12 @@ const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         </div>
 
         {/* ETA */}
-        <div className="font-telemetry text-right text-[12px] text-[var(--text-secondary)]">
+        <div className="font-telemetry text-end text-[12px] text-[var(--text-secondary)]">
           {item.state === "downloading" ? formatEta(etaS) : "--:--"}
         </div>
 
         {/* Queue */}
-        <div className="truncate text-right text-[11px] font-medium text-[var(--text-muted)]">
+        <div className="truncate text-end text-[11px] font-medium text-[var(--text-muted)]">
           {queueName}
         </div>
       </div>
@@ -643,7 +646,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[var(--surface-main)]">
+    <div className="flex min-h-0 flex-1 flex-col overflow-x-auto bg-[var(--surface-main)]">
+      <div className="flex min-h-0 min-w-[700px] flex-1 flex-col">
       {/* Column Header */}
       <div className="grid h-[30px] shrink-0 grid-cols-[minmax(220px,1fr)_104px_118px_92px_74px_92px] items-center gap-2 border-b border-[var(--border-subtle)] px-3">
         {headerBtn("filename", t("table.filename"), "left")}
@@ -710,6 +714,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           </div>
         </div>
       )}
+      </div>
 
       {/* Spring-animated Context Menu */}
       <AnimatePresence>

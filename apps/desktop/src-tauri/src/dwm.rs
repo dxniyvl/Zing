@@ -388,17 +388,28 @@ pub fn configure_drop_basket_window(window: &WebviewWindow) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
         };
 
         if let Ok(hwnd) = window.hwnd() {
             let raw = hwnd.0;
             // SAFETY: Valid Win32 HWND owned by the live Tauri window; setting WS_EX_TOOLWINDOW
-            // hides the floating drop basket from Alt+Tab without altering ownership.
+            // hides the floating drop basket from Alt+Tab and `SWP_FRAMECHANGED` flushes cached style.
             unsafe {
                 let ex_style = GetWindowLongPtrW(raw, GWL_EXSTYLE);
                 let updated = (ex_style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(raw, GWL_EXSTYLE, updated);
+                SetWindowPos(
+                    raw,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -411,6 +422,81 @@ pub struct WorkArea {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// Returns `true` when `rect` has zero intersection with every provided monitor work area
+/// (i.e. the window is completely off-screen and must be repositioned onto a visible monitor).
+pub fn should_reposition_window_rect(rect: WorkArea, monitors: &[WorkArea]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    !monitors.iter().any(|m| {
+        rect.left < m.right && rect.right > m.left && rect.top < m.bottom && rect.bottom > m.top
+    })
+}
+
+/// Ensures the `main` window is visible on at least one active monitor without disturbing
+/// Windows 11 Snap Layouts (e.g. top-left `(0, 0)`), edge-snapped positions, or minimized state.
+pub fn ensure_main_window_visible(window: &WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONULL, MONITORINFO,
+            MonitorFromPoint, MonitorFromRect,
+        };
+
+        if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+            return;
+        }
+        let Ok(pos) = window.outer_position() else {
+            return;
+        };
+        let Ok(size) = window.outer_size() else {
+            return;
+        };
+        let rect = RECT {
+            left: pos.x,
+            top: pos.y,
+            right: pos.x.saturating_add(size.width.max(1) as i32),
+            bottom: pos.y.saturating_add(size.height.max(1) as i32),
+        };
+
+        // SAFETY: `rect` is a valid stack `RECT` and `MONITORINFO` has `cbSize` initialized.
+        let primary_work = unsafe {
+            let hmon = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+            if !hmon.is_null() {
+                return;
+            }
+            let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if !primary.is_null() && GetMonitorInfoW(primary, &mut info) != 0 {
+                Some(WorkArea {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(area) = primary_work {
+            let (tx, ty) = clamp_point_to_work_area(
+                (pos.x, pos.y),
+                (size.width as i32, size.height as i32),
+                area,
+                0,
+            );
+            let _ = window.set_position(tauri::PhysicalPosition::new(tx, ty));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
 }
 
 /// Clamps `(x, y)` coordinates of a floating window of size `(width, height)` inside the
@@ -708,5 +794,53 @@ mod tests {
             clamp_point_to_work_area((-900, 200), (148, 50), left_monitor, 12),
             (-900, 200)
         );
+    }
+
+    #[test]
+    fn main_window_visibility_preserves_snapped_and_secondary_monitors() {
+        let primary = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let secondary = WorkArea {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let monitors = [primary, secondary];
+
+        // Top-left snapped main window at (0, 0) must never be repositioned
+        assert!(!should_reposition_window_rect(
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 960,
+                bottom: 1040,
+            },
+            &monitors
+        ));
+        // Secondary monitor window must stay put
+        assert!(!should_reposition_window_rect(
+            WorkArea {
+                left: 2000,
+                top: 100,
+                right: 3000,
+                bottom: 700,
+            },
+            &monitors
+        ));
+        // Completely off-screen window (e.g. disconnected monitor) must reposition
+        assert!(should_reposition_window_rect(
+            WorkArea {
+                left: -4000,
+                top: -4000,
+                right: -3000,
+                bottom: -3400,
+            },
+            &monitors
+        ));
     }
 }

@@ -89,7 +89,9 @@ function resolveAnchorUrl(anchor: HTMLAnchorElement): string | null {
   const href = anchor.getAttribute("href");
   if (!href) return null;
   try {
-    const abs = new URL(href, window.location.origin).toString();
+    const parsed = new URL(href, window.location.origin);
+    if (!isInstagramHost(parsed.hostname)) return null;
+    const abs = parsed.toString();
     return isExtractorWatchUrl(abs) ? normalizeExtractorWatchUrl(abs) : null;
   } catch {
     return null;

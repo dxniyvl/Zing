@@ -5,6 +5,8 @@ use crate::error::CoreError;
 use crate::net::probe::resolve_filename;
 
 const MAX_BATCH_EXPANSION: usize = 100_000;
+const MAX_PAD_WIDTH: usize = 20;
+const MAX_BATCH_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Expands IDM-style wildcard bracket ranges inside a URL template into concrete URLs:
 /// - Zero-padded numeric ranges: `[001..050]`, `[001-050]`, `[01..10:2]`, `[10..01]`
@@ -18,10 +20,18 @@ pub fn expand_url_pattern(pattern: &str) -> Result<Vec<BatchPreviewItem>, CoreEr
 
     let tokens = parse_pattern_tokens(trimmed)?;
     let mut urls = vec![String::new()];
+    let mut total_bytes: usize = 0;
 
     for token in tokens {
         match token {
             PatternToken::Literal(lit) => {
+                let added = urls.len().saturating_mul(lit.len());
+                total_bytes = total_bytes.saturating_add(added);
+                if total_bytes > MAX_BATCH_TOTAL_BYTES {
+                    return Err(CoreError::BatchPattern(format!(
+                        "pattern expansion output exceeds safety limit ({total_bytes} > {MAX_BATCH_TOTAL_BYTES} bytes)"
+                    )));
+                }
                 for u in &mut urls {
                     u.push_str(&lit);
                 }
@@ -33,6 +43,17 @@ pub fn expand_url_pattern(pattern: &str) -> Result<Vec<BatchPreviewItem>, CoreEr
                         "pattern expansion exceeds safety limit ({next_count} > {MAX_BATCH_EXPANSION})"
                     )));
                 }
+                let val_sum: usize = values.iter().fold(0usize, |acc, v| acc.saturating_add(v.len()));
+                let base_sum: usize = urls.iter().fold(0usize, |acc, b| acc.saturating_add(b.len()));
+                let next_bytes = base_sum
+                    .saturating_mul(values.len())
+                    .saturating_add(val_sum.saturating_mul(urls.len()));
+                if next_bytes > MAX_BATCH_TOTAL_BYTES {
+                    return Err(CoreError::BatchPattern(format!(
+                        "pattern expansion output exceeds safety limit ({next_bytes} > {MAX_BATCH_TOTAL_BYTES} bytes)"
+                    )));
+                }
+                total_bytes = next_bytes;
                 let mut next_urls = Vec::with_capacity(next_count);
                 for base in &urls {
                     for val in &values {
@@ -81,8 +102,11 @@ fn parse_pattern_tokens(input: &str) -> Result<Vec<PatternToken>, CoreError> {
         };
         let expr = &after_open[..close];
 
-        // Preserve IPv6 literal brackets like `http://[::1]:8080/file.bin`
-        if expr.contains("::") || (!expr.contains("..") && !expr.contains('-')) {
+        // Preserve IPv6 literal brackets like `http://[::1]:8080/file.bin` and non-range query keys
+        // like `?filter[sort-order]=asc`.
+        let is_range = !expr.contains("::")
+            && (expr.contains("..") || (expr.contains('-') && looks_like_hyphen_range(expr)));
+        if !is_range {
             tokens.push(PatternToken::Literal(format!("[{expr}]")));
         } else {
             let expanded = expand_bracket_expr(expr)?;
@@ -96,6 +120,29 @@ fn parse_pattern_tokens(input: &str) -> Result<Vec<PatternToken>, CoreError> {
         tokens.push(PatternToken::Literal(rest.to_string()));
     }
     Ok(tokens)
+}
+
+fn looks_like_hyphen_range(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    let range_part = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('/'))
+        .map_or(trimmed, |(r, _)| r.trim());
+    let Some((a, b)) = range_part.split_once('-') else {
+        return false;
+    };
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let both_digits =
+        a.bytes().all(|ch| ch.is_ascii_digit()) && b.bytes().all(|ch| ch.is_ascii_digit());
+    let both_single_alpha = a.len() == 1
+        && b.len() == 1
+        && a.as_bytes()[0].is_ascii_alphabetic()
+        && b.as_bytes()[0].is_ascii_alphabetic();
+    both_digits || both_single_alpha
 }
 
 fn expand_bracket_expr(expr: &str) -> Result<Vec<String>, CoreError> {
@@ -129,6 +176,11 @@ fn expand_bracket_expr(expr: &str) -> Result<Vec<String>, CoreError> {
         } else {
             0
         };
+        if pad_width > MAX_PAD_WIDTH {
+            return Err(CoreError::BatchPattern(format!(
+                "zero-padding width {pad_width} exceeds safety limit ({MAX_PAD_WIDTH})"
+            )));
+        }
 
         let mut out = Vec::new();
         let step_u64 = step as u64;
@@ -228,52 +280,58 @@ pub fn export_txt_urls(urls: &[String]) -> String {
     out
 }
 
+fn sanitize_ef2_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
 /// Exports entries into IDM-compatible `.ef2` text export format (`< ... >` blocks).
 pub fn export_ef2(entries: &[Ef2Entry]) -> String {
     let mut out = String::new();
     for entry in entries {
         out.push_str("<\r\n");
-        out.push_str(entry.url.trim());
+        out.push_str(&sanitize_ef2_value(entry.url.trim()));
         out.push_str("\r\n");
         if let Some(referer) = &entry.referer
             && !referer.is_empty()
         {
-            out.push_str(&format!("referer: {referer}\r\n"));
+            out.push_str(&format!("referer: {}\r\n", sanitize_ef2_value(referer)));
         }
         if let Some(cookies) = &entry.cookies
             && !cookies.is_empty()
         {
-            out.push_str(&format!("cookie: {cookies}\r\n"));
+            out.push_str(&format!("cookie: {}\r\n", sanitize_ef2_value(cookies)));
         }
         if let Some(ua) = &entry.user_agent
             && !ua.is_empty()
         {
-            out.push_str(&format!("User-Agent: {ua}\r\n"));
+            out.push_str(&format!("User-Agent: {}\r\n", sanitize_ef2_value(ua)));
         }
         if let Some(desc) = &entry.description
             && !desc.is_empty()
         {
-            out.push_str(&format!("description: {desc}\r\n"));
+            out.push_str(&format!("description: {}\r\n", sanitize_ef2_value(desc)));
         }
         if let Some(fname) = &entry.filename
             && !fname.is_empty()
         {
-            out.push_str(&format!("filename: {fname}\r\n"));
+            out.push_str(&format!("filename: {}\r\n", sanitize_ef2_value(fname)));
         }
         if let Some(dir) = &entry.save_dir
             && !dir.is_empty()
         {
-            out.push_str(&format!("savedir: {dir}\r\n"));
+            out.push_str(&format!("savedir: {}\r\n", sanitize_ef2_value(dir)));
         }
         if let Some(user) = &entry.username
             && !user.is_empty()
         {
-            out.push_str(&format!("username: {user}\r\n"));
+            out.push_str(&format!("username: {}\r\n", sanitize_ef2_value(user)));
         }
         if let Some(pass) = &entry.password
             && !pass.is_empty()
         {
-            out.push_str(&format!("password: {pass}\r\n"));
+            out.push_str(&format!("password: {}\r\n", sanitize_ef2_value(pass)));
         }
         out.push_str(">\r\n");
     }
@@ -382,7 +440,14 @@ mod tests {
             },
             Ef2Entry {
                 url: "https://cdn.example.com/releases/checksums.txt".to_string(),
-                ..Default::default()
+                referer: None,
+                cookies: None,
+                user_agent: None,
+                description: None,
+                filename: None,
+                save_dir: None,
+                username: None,
+                password: None,
             },
         ];
 
@@ -390,5 +455,43 @@ mod tests {
         assert!(serialized.contains("<\r\nhttps://cdn.example.com/releases/app.exe\r\n"));
         let parsed = import_ef2(&serialized).expect("import ef2");
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn rejects_excessive_zero_padding_preserves_hyphenated_query_keys_and_strips_ef2_crlf() {
+        let zeros = "0".repeat(1_000);
+        let huge_pad = format!("https://example.com/[{zeros}1..2].bin");
+        assert!(matches!(
+            expand_url_pattern(&huge_pad),
+            Err(CoreError::BatchPattern(_))
+        ));
+
+        let with_query = expand_url_pattern("https://example.com/api?filter[sort-order]=asc&p=[1..2]")
+            .expect("hyphenated query key should remain literal");
+        assert_eq!(with_query.len(), 2);
+        assert_eq!(
+            with_query[0].url,
+            "https://example.com/api?filter[sort-order]=asc&p=1"
+        );
+        assert_eq!(
+            with_query[1].url,
+            "https://example.com/api?filter[sort-order]=asc&p=2"
+        );
+
+        let injected = vec![Ef2Entry {
+            url: "https://example.com/file.bin\r\n>\r\n<\r\nhttps://evil.com/x".to_string(),
+            description: Some("line1\r\nusername: evil\r\n>\r\n<".to_string()),
+            referer: Some("https://example.com/\nreferer: https://evil.com".to_string()),
+            cookies: None,
+            user_agent: None,
+            filename: None,
+            save_dir: None,
+            username: None,
+            password: None,
+        }];
+        let exported = export_ef2(&injected);
+        let reparsed = import_ef2(&exported).expect("import sanitized ef2");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].username, None);
     }
 }

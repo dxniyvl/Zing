@@ -502,7 +502,9 @@ pub fn resolve_target_path(
             resume_existing_part: false,
         }),
         ConflictPolicy::Prompt => {
-            if desired.exists() || desired_part.exists() {
+            if to_windows_extended_path(&desired).exists()
+                || to_windows_extended_path(&desired_part).exists()
+            {
                 return Err(CoreError::FileConflict {
                     path: desired.to_string_lossy().into_owned(),
                 });
@@ -514,13 +516,13 @@ pub fn resolve_target_path(
             })
         }
         ConflictPolicy::ResumeExisting => {
-            if desired_part.exists() {
+            if to_windows_extended_path(&desired_part).exists() {
                 Ok(ResolvedTarget {
                     final_path: desired,
                     part_path: desired_part,
                     resume_existing_part: true,
                 })
-            } else if desired.exists() {
+            } else if to_windows_extended_path(&desired).exists() {
                 Err(CoreError::FileConflict {
                     path: desired.to_string_lossy().into_owned(),
                 })

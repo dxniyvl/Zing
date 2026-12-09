@@ -7,6 +7,10 @@ import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
 import { ZingSelect } from "./ZingSelect";
 
+export function filterExportableDownloads(downloads: DownloadSummary[]): DownloadSummary[] {
+  return downloads.filter((d) => !d.ephemeral_session);
+}
+
 interface BatchModalProps {
   queues: QueueConfig[];
   existingDownloads: DownloadSummary[];
@@ -81,7 +85,7 @@ export const BatchModal: React.FC<BatchModalProps> = ({
     const entries =
       preview.length > 0
         ? preview.map((p) => ({ url: p.url, filename: p.suggested_filename }))
-        : existingDownloads.map((d) => ({
+        : filterExportableDownloads(existingDownloads).map((d) => ({
             url: d.url,
             filename: d.filename,
             save_dir: d.save_dir,

@@ -319,22 +319,35 @@ impl PowerActionExecutor for WindowsPowerExecutor {
                 Ok(())
             }
             PostQueueAction::Shutdown => {
-                spawn_hidden(&windows_system32_exe("shutdown.exe"), &["/s", "/t", "0", "/f"])
+                spawn_hidden(&windows_system32_exe("shutdown.exe"), &["/s", "/t", "0"])
             }
             PostQueueAction::Hibernate => {
                 spawn_hidden(&windows_system32_exe("shutdown.exe"), &["/h"])
             }
             PostQueueAction::Sleep => suspend_windows_sleep(),
-            PostQueueAction::DisableNetworkAdapter { adapter_name } => spawn_hidden(
-                &windows_system32_exe("netsh.exe"),
-                &[
-                    "interface",
-                    "set",
-                    "interface",
-                    &format!("name={adapter_name}"),
-                    "admin=disabled",
-                ],
-            ),
+            PostQueueAction::DisableNetworkAdapter { adapter_name } => {
+                let trimmed = adapter_name.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(|c| {
+                        c.is_control() || matches!(c, '"' | '\'' | '=' | ';' | '&' | '|' | '<' | '>')
+                    })
+                {
+                    return Err(CoreError::InvalidUrl(
+                        "invalid network adapter name for post-queue action".to_string(),
+                    ));
+                }
+                spawn_hidden(
+                    &windows_system32_exe("netsh.exe"),
+                    &[
+                        "interface",
+                        "set",
+                        "interface",
+                        &format!("name={trimmed}"),
+                        "admin=disabled",
+                    ],
+                )
+            }
         }
     }
 }
@@ -342,15 +355,76 @@ impl PowerActionExecutor for WindowsPowerExecutor {
 fn windows_system32_exe(exe: &str) -> String {
     let root = std::env::var("SystemRoot")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains("..")
+                && std::path::Path::new(s).is_absolute()
+                && std::path::Path::new(s).join("System32").join(exe).is_file()
+        })
         .unwrap_or_else(|| r"C:\Windows".to_string());
     format!(r"{root}\System32\{exe}")
+}
+
+#[cfg(windows)]
+fn enable_shutdown_privilege() -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Standard Win32 privilege adjustment for `SeShutdownPrivilege` on current process token.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let name: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        let lookup_ok = LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid);
+        if lookup_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(err);
+        }
+        let mut tp: TOKEN_PRIVILEGES = std::mem::zeroed();
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        let adj_ok = AdjustTokenPrivileges(
+            token,
+            0,
+            &tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let err = std::io::Error::last_os_error();
+        CloseHandle(token);
+        if adj_ok == 0 || err.raw_os_error() == Some(1300) {
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 fn suspend_windows_sleep() -> Result<(), CoreError> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Power::SetSuspendState;
+        if let Err(err) = enable_shutdown_privilege() {
+            tracing::warn!(error = %err, "SeShutdownPrivilege could not be enabled before SetSuspendState");
+        }
         // SAFETY: Direct Win32 PowrProf call `SetSuspendState(bHibernate=0, bForce=0, bWakeupEventsDisabled=0)`
         // requesting modern Sleep without shelling out to `rundll32.exe`.
         let ok = unsafe { SetSuspendState(0, 0, 0) };
@@ -606,5 +680,11 @@ mod tests {
         exec.execute(&PostQueueAction::ExitApp)
             .expect("ExitApp execution should succeed");
         assert!(shutdown.is_cancelled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enable_shutdown_privilege_does_not_panic() {
+        let _ = enable_shutdown_privilege();
     }
 }

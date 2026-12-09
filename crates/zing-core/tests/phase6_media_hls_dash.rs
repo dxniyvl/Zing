@@ -580,6 +580,7 @@ async fn security_cross_origin_manifest_strips_auth_and_cookie_headers() {
         path: "/".to_string(),
         secure: false,
         http_only: true,
+        host_only: false,
         expires_at_ms: None,
     }];
 
@@ -981,7 +982,8 @@ async fn engine_hls_proxy_407_authentication_succeeds() {
         username: Some("proxyuser".to_string()),
         password: Some("proxypass".to_string()),
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     };
 
     let summary = engine
@@ -1573,6 +1575,7 @@ async fn p0_4_cross_origin_302_strips_api_key_and_empty_domain_cookies() {
         path: "/".to_string(),
         secure: false,
         http_only: true,
+        host_only: false,
         expires_at_ms: None,
     }];
 

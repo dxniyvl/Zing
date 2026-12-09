@@ -120,6 +120,77 @@ describe("TelemetryStore isolation & backpressure", () => {
     unsubB();
     telemetryStore.clearItem("item-a");
   });
+
+  it("reconcileItems prunes stopped seeding torrent metrics on zing://resync", () => {
+    telemetryStore.ingestTick({
+      tick_ms: 5000,
+      global_bps: 0,
+      active_count: 1,
+      queued_count: 0,
+      items: [
+        {
+          id: "tor-1",
+          dl_bytes: 1024,
+          total_bytes: 1024,
+          bps: 0,
+          eta_s: 0,
+          conn: 2,
+          stage_pct: null,
+          up_bps: 50_000,
+          uploaded_bytes: 2048,
+          peers: 2,
+          seeds: 1,
+          seeding: true,
+        },
+      ],
+    });
+    expect(telemetryStore.getItem("tor-1")?.seeding).toBe(true);
+
+    telemetryStore.reconcileItems([
+      {
+        id: "tor-1",
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        source_page_url: null,
+        filename: "ubuntu.iso",
+        save_dir: "C:\\Downloads",
+        category: "programs",
+        queue_id: "main",
+        state: "completed",
+        source_kind: "torrent",
+        resumable: true,
+        total_bytes: 1024,
+        downloaded_bytes: 1024,
+        speed_bps: 0,
+        eta_seconds: null,
+        active_connections: 0,
+        max_connections: 8,
+        speed_limit_bps: null,
+        etag: null,
+        last_modified: null,
+        error: null,
+        expected_checksum: null,
+        created_at_ms: 0,
+        completed_at_ms: 1000,
+        ephemeral_session: false,
+        link_refresh_armed: false,
+        torrent: {
+          info_hash: "0123456789abcdef0123456789abcdef01234567",
+          seeding: false,
+          upload_bps: 0,
+          uploaded_bytes: 2048,
+          ratio_percent: 200,
+          peers: 0,
+          seeds: 0,
+          piece_count: 4,
+          pieces_completed: 4,
+          seeding_policy: { mode: "seed_until_ratio", ratio_limit_percent: 200, time_limit_secs: 3600 },
+          private_torrent: false,
+        },
+      },
+    ]);
+    expect(telemetryStore.getItem("tor-1")).toBeUndefined();
+    expect(telemetryStore.getGlobal().activeCount).toBe(0);
+  });
 });
 
 describe("Design System Performance & Offline Font Budget", () => {

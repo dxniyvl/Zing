@@ -276,11 +276,11 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                       {/* Telemetry counts */}
                       <div className="font-telemetry flex items-center gap-4 text-[11px] text-[var(--text-secondary)]">
                         <div>
-                          <span className="text-[var(--text-muted)]">Pages </span>
+                          <span className="text-[var(--text-muted)]">{t("grabber.pagesLabel")} </span>
                           <span className="text-[var(--text-primary)]">{proj.pages_crawled}</span>
                         </div>
                         <div>
-                          <span className="text-[var(--text-muted)]">Saved </span>
+                          <span className="text-[var(--text-muted)]">{t("grabber.savedLabel")} </span>
                           <span className="text-[var(--text-primary)]">
                             {proj.assets_downloaded}
                           </span>
@@ -305,7 +305,7 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                             className="flex items-center gap-1 rounded-lg border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-2.5 py-1 text-[11.5px] font-medium text-[var(--state-error)]"
                           >
                             <Square className="h-3 w-3" />
-                            <span>Stop</span>
+                            <span>{t("grabber.stop")}</span>
                           </button>
                         ) : (
                           <button
@@ -357,19 +357,26 @@ export const GrabberProjectsView: React.FC<GrabberProjectsViewProps> = ({
                             Depth: <strong className="font-telemetry text-[var(--text-primary)]">{proj.max_depth}</strong>
                           </span>
                           <span>
-                            Scope: <strong className="text-[var(--text-primary)]">{proj.domain_scope}</strong>
+                            {t("grabber.scopeLabel")}: <strong className="text-[var(--text-primary)]">{proj.domain_scope}</strong>
                           </span>
                           <span>
-                            Threads: <strong className="font-telemetry text-[var(--text-primary)]">{proj.concurrency}</strong>
+                            {t("grabber.threadsLabel")}: <strong className="font-telemetry text-[var(--text-primary)]">{proj.concurrency}</strong>
                           </span>
                           <span>
-                            Delay: <strong className="font-telemetry text-[var(--text-primary)]">{proj.request_delay_ms} ms</strong>
+                            {t("grabber.delayLabel")}: <strong className="font-telemetry text-[var(--text-primary)]">{proj.request_delay_ms} ms</strong>
                           </span>
                           <span>
-                            robots.txt: <strong className="text-[var(--text-primary)]">{proj.respect_robots_txt ? "Respected" : "Ignored"}</strong>
+                            robots.txt:{" "}
+                            <strong className="text-[var(--text-primary)]">
+                              {proj.respect_robots_txt
+                                ? t("grabber.robotsRespected")
+                                : t("grabber.robotsIgnored")}
+                            </strong>
                           </span>
                           {proj.rewrite_links_offline && (
-                            <span className="text-[var(--accent)]">Offline relative link rewrite</span>
+                            <span className="text-[var(--accent)]">
+                              {t("grabber.offlineRewriteBadge")}
+                            </span>
                           )}
                         </div>
                         {assets.length > 0 ? (

@@ -52,10 +52,20 @@ pub fn is_startup_approved_disabled(bytes: &[u8]) -> bool {
     !(enabled_flag && zero_timestamp)
 }
 
+fn autostart_disallowed_reason(is_msix: bool, is_portable: bool) -> Option<&'static str> {
+    if is_msix {
+        Some("Startup for the Microsoft Store edition is managed in Windows Settings -> Apps -> Startup.")
+    } else if is_portable {
+        Some("Autostart is disabled in Portable Mode to avoid modifying host Windows Registry keys.")
+    } else {
+        None
+    }
+}
+
 /// Inspects `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Zing` and Task Manager's
 /// `StartupApproved\Run\Zing` override state.
 pub fn get_status() -> AutostartStatus {
-    if shell::is_msix_packaged() {
+    if autostart_disallowed_reason(shell::is_msix_packaged(), shell::is_portable_mode()).is_some() {
         return AutostartStatus {
             supported: false,
             registered: false,
@@ -89,11 +99,10 @@ pub fn get_status() -> AutostartStatus {
 /// When enabling, writes a properly quoted `HKCU\...\Run\Zing` command and resets any prior
 /// Task Manager `StartupApproved\Run` disable override.
 pub fn set_enabled(enabled: bool) -> Result<AutostartStatus, String> {
-    if shell::is_msix_packaged() {
-        return Err(
-            "Startup for the Microsoft Store edition is managed in Windows Settings -> Apps -> Startup."
-                .to_string(),
-        );
+    if let Some(reason) =
+        autostart_disallowed_reason(shell::is_msix_packaged(), shell::is_portable_mode())
+    {
+        return Err(reason.to_string());
     }
 
     #[cfg(windows)]
@@ -128,7 +137,9 @@ pub fn set_enabled(enabled: bool) -> Result<AutostartStatus, String> {
 /// or stale paths after moving Zing to a new folder — without overriding an explicit Task Manager
 /// disable in `StartupApproved\Run`.
 pub fn reconcile_on_boot(setting_enabled: bool) {
-    if !setting_enabled || shell::is_msix_packaged() {
+    if !setting_enabled
+        || autostart_disallowed_reason(shell::is_msix_packaged(), shell::is_portable_mode()).is_some()
+    {
         return;
     }
 
@@ -418,5 +429,12 @@ mod tests {
         assert!(is_startup_approved_disabled(&disabled));
         assert!(is_startup_approved_disabled(&disabled_zero_ts));
         assert!(!is_startup_approved_disabled(&[0x03, 0]));
+    }
+
+    #[test]
+    fn portable_and_msix_modes_disallow_hkcu_autostart_writes() {
+        assert!(autostart_disallowed_reason(false, false).is_none());
+        assert!(autostart_disallowed_reason(true, false).is_some());
+        assert!(autostart_disallowed_reason(false, true).is_some());
     }
 }

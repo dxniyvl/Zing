@@ -125,6 +125,11 @@ fn validate_quickjs_path_syntax(exe: &Path) -> Result<(), CoreError> {
             "quickjs executable path is empty or invalid".to_string(),
         ));
     }
+    if !exe.is_absolute() {
+        return Err(CoreError::InvalidUrl(
+            "quickjs executable path must be absolute".to_string(),
+        ));
+    }
 
     if let Some(ext) = exe.extension().and_then(|e| e.to_str()) {
         let ext_lower = ext.to_ascii_lowercase();
@@ -337,6 +342,9 @@ pub fn resolve_quickjs_binary_in_dirs(
 
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(exe_name);
             if candidate.is_file() && validate_quickjs_executable(&candidate).is_ok() {
                 return Some((candidate, MediaToolSource::Path));
@@ -418,12 +426,21 @@ pub fn parse_quickjs_version_output(stdout: &str) -> Option<String> {
     }
     let mut rest = first;
     for prefix in ["quickjs-ng", "quickjs"] {
-        if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            let after = rest[prefix.len()..].trim_start();
-            if after.is_empty() || after.starts_with(char::is_whitespace) || rest.len() > prefix.len() {
+        if rest
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            let after = rest.get(prefix.len()..).unwrap_or("").trim_start();
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || rest.len() > prefix.len()
+            {
                 rest = after;
-                if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("version") {
-                    rest = rest[7..].trim_start();
+                if rest
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("version"))
+                {
+                    rest = rest.get(7..).unwrap_or("").trim_start();
                 }
                 break;
             }
@@ -434,7 +451,10 @@ pub fn parse_quickjs_version_output(stdout: &str) -> Option<String> {
         .strip_prefix(['v', 'V'])
         .filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_digit()))
         .unwrap_or(token);
-    if cleaned.is_empty() || cleaned.len() > 64 {
+    if cleaned.is_empty()
+        || cleaned.len() > 64
+        || !cleaned.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
         None
     } else {
         Some(cleaned.to_string())
@@ -880,6 +900,16 @@ pub fn extract_zip_filtered(
     target: ZipExtractTarget,
     max_total_bytes: u64,
 ) -> Result<Vec<PathBuf>, CoreError> {
+    extract_zip_filtered_cancellable(zip_path, dest_dir, target, max_total_bytes, None)
+}
+
+pub fn extract_zip_filtered_cancellable(
+    zip_path: &Path,
+    dest_dir: &Path,
+    target: ZipExtractTarget,
+    max_total_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<PathBuf>, CoreError> {
     let eff_zip = to_windows_extended_path(zip_path);
     let mut file = File::open(&eff_zip)?;
     let file_len = file.metadata()?.len();
@@ -1048,6 +1078,9 @@ pub fn extract_zip_filtered(
     let mut copy_buf = vec![0u8; 64 * 1024];
 
     for entry in matched {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled);
+        }
         if entry.uncompressed_size > max_total_bytes
             || total_written.saturating_add(entry.uncompressed_size) > max_total_bytes
         {
@@ -1100,6 +1133,9 @@ pub fn extract_zip_filtered(
         let remaining_cap = max_total_bytes.saturating_sub(total_written);
         let mut write_stream = |reader: &mut dyn Read| -> Result<(), CoreError> {
             loop {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(CoreError::Cancelled);
+                }
                 let n = reader.read(&mut copy_buf)?;
                 if n == 0 {
                     break;
@@ -1907,8 +1943,11 @@ impl ToolsManager {
             }
         }
 
-        // Serialize concurrent installs strictly behind an async mutex.
-        let _guard = self.install_lock.lock().await;
+        // Fail fast if another install is already running rather than queuing behind it
+        // (and potentially running after the user cancelled the first install).
+        let _guard = self.install_lock.try_lock().map_err(|_| {
+            CoreError::Media("A media tools installation is already in progress.".to_string())
+        })?;
         if shutdown.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -2044,8 +2083,12 @@ impl ToolsManager {
         let max_extract = self.endpoints.max_extract_bytes;
         let version = match tool {
             MediaToolKind::Ytdlp => {
-                // Smoke-test staged binary before moving into place.
-                let ver = verify_ytdlp_binary(&staged_asset_path).await?;
+                // Smoke-test staged binary before moving into place (cancellable via Job Object drop).
+                let ver = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = verify_ytdlp_binary(&staged_asset_path) => res?,
+                };
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
@@ -2062,8 +2105,12 @@ impl ToolsManager {
                 ver
             }
             MediaToolKind::Quickjs => {
-                // Smoke-test staged qjs.exe before moving into place.
-                let ver = verify_quickjs_binary(&staged_asset_path).await?;
+                // Smoke-test staged qjs.exe before moving into place (cancellable via Job Object drop).
+                let ver = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = verify_quickjs_binary(&staged_asset_path) => res?,
+                };
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
@@ -2096,12 +2143,14 @@ impl ToolsManager {
                 let extract_dir = staging.path().join("ffmpeg");
                 let zip_clone = staged_asset_path.clone();
                 let dir_clone = extract_dir.clone();
+                let cancel_extract = cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    extract_zip_filtered(
+                    extract_zip_filtered_cancellable(
                         &zip_clone,
                         &dir_clone,
                         ZipExtractTarget::Ffmpeg,
                         max_extract,
+                        Some(&cancel_extract),
                     )
                 })
                 .await
@@ -2119,8 +2168,16 @@ impl ToolsManager {
                 };
                 let staged_ffmpeg = extract_dir.join(ffmpeg_exe);
                 let staged_ffprobe = extract_dir.join(ffprobe_exe);
-                let ver = verify_ffmpeg_version(&staged_ffmpeg).await?;
-                verify_ffprobe_binary(&staged_ffprobe).await?;
+                let ver = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = verify_ffmpeg_version(&staged_ffmpeg) => res?,
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = verify_ffprobe_binary(&staged_ffprobe) => res?,
+                };
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
@@ -2295,7 +2352,19 @@ mod tests {
             );
             assert!(validate_quickjs_executable(Path::new(r"C:\tools\deno.exe")).is_err());
             assert!(validate_quickjs_executable(Path::new(r"C:\tools\node.exe")).is_err());
+            assert!(validate_quickjs_executable(Path::new("qjs.exe")).is_err());
         }
+        let missing_managed = std::env::temp_dir().join("zing_missing_qjs_managed_aud040");
+        assert!(
+            resolve_quickjs_binary_in_dirs(
+                None,
+                Some(&missing_managed),
+                None,
+                None,
+                Some(std::ffi::OsStr::new(".;"))
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2310,6 +2379,9 @@ mod tests {
             Some("0.12.0")
         );
         assert_eq!(parse_quickjs_version_output("   \n"), None);
+        assert_eq!(parse_quickjs_version_output("😀😀😀😀"), None);
+        assert_eq!(parse_quickjs_version_output("ééééééé"), None);
+        assert_eq!(parse_quickjs_version_output("quickjs-ng éééé"), None);
         assert_eq!(parse_quickjs_semver("0.11.9"), Some((0, 11, 9)));
         assert_eq!(parse_quickjs_semver("0.18.0"), Some((0, 18, 0)));
         assert!(parse_quickjs_semver("0.11.9").is_some_and(|(maj, min, _)| (maj, min) < (0, 12)));
@@ -2450,5 +2522,20 @@ mod tests {
             match_zip_extract_filename("doc/README.txt", ZipExtractTarget::Ffmpeg),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_install_tools_fails_fast_with_try_lock() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mgr = ToolsManager::new(dir.path().to_path_buf(), ToolEndpoints::default());
+        let _held = mgr.install_lock.lock().await;
+        let client = Client::new();
+        let (tx, _rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let err = mgr
+            .install_tools(&[MediaToolKind::Ytdlp], &client, None, &tx, &cancel, || false)
+            .await
+            .expect_err("second concurrent install must fail fast");
+        assert!(matches!(err, CoreError::Media(_)));
     }
 }

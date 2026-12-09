@@ -944,7 +944,8 @@ async fn proxy_failover_recovers_from_unreachable_primary_to_backup_proxy() {
             username: None,
             password: None,
             no_proxy: Vec::new(),
-            ..Default::default()
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         }],
         fallback_to_direct: false,
     });
@@ -1580,7 +1581,11 @@ async fn p2_2_sync_check_url_freshness_sends_vault_auth_and_routes_through_proxy
         kind: ProxyKind::Http,
         host: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
-        ..Default::default()
+        username: None,
+        password: None,
+        no_proxy: Vec::new(),
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     };
 
     let vault = engine.vault().expect("vault");

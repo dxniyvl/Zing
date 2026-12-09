@@ -51,6 +51,10 @@ foreach ($pkgRel in @("apps\desktop\package.json", "apps\extension\package.json"
         throw "Version mismatch: $pkgRel ($($subPkg.version)) != root package.json ($Version)"
     }
 }
+$ManifestFactoryText = Get-Content (Join-Path $Root "apps\extension\src\shared\manifest-factory.mjs") -Raw
+if ($ManifestFactoryText -notmatch "version:\s*`"$([regex]::Escape($Version))`"") {
+    throw "Version mismatch: apps\extension\src\shared\manifest-factory.mjs does not match package.json ($Version)"
+}
 
 # Locate Windows 10/11 SDK tools (makeappx.exe, makepri.exe, signtool.exe)
 function Find-SdkTool {
@@ -116,6 +120,10 @@ foreach ($bin in $CompanionBins) {
     Copy-Item $src (Join-Path $StageBin $bin) -Force
 }
 
+$LicensePath = Join-Path $Root "LICENSE"
+if (-not (Test-Path $LicensePath)) { throw "Required root LICENSE not found at $LicensePath" }
+Copy-Item $LicensePath (Join-Path $StageRoot "LICENSE") -Force
+
 $NoticePath = Join-Path $Root "NOTICE.txt"
 if (-not (Test-Path $NoticePath)) { throw "Required root NOTICE.txt not found at $NoticePath" }
 Copy-Item $NoticePath (Join-Path $StageRoot "NOTICE.txt") -Force
@@ -127,6 +135,16 @@ foreach ($requiredTool in @("ffmpeg.exe", "ffprobe.exe", "qjs.exe")) {
         throw "Required bundled media tool missing: $requiredTool"
     }
 }
+foreach ($dllPattern in @("avcodec-*.dll", "avfilter-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll")) {
+    if (-not (Get-ChildItem -Path $BundledResourcesTools -Filter $dllPattern -File -ErrorAction SilentlyContinue)) {
+        throw "Required FFmpeg LGPL DLL matching '$dllPattern' missing in $BundledResourcesTools"
+    }
+}
+foreach ($toolDoc in @("COPYING.LGPLv2.1", "COPYING.libvpx", "COPYING.dav1d", "NOTICE.txt")) {
+    if (-not (Test-Path (Join-Path $BundledResourcesTools $toolDoc))) {
+        throw "Required media tools license/notice file missing: $toolDoc in $BundledResourcesTools"
+    }
+}
 Get-ChildItem -Path $BundledResourcesTools -File | Where-Object {
     $_.Name -ne ".gitkeep" -and $_.Name -notlike "*.tar.*" -and ($ForbiddenBundledTools -notcontains $_.Name)
 } | ForEach-Object {
@@ -136,6 +154,10 @@ Get-ChildItem -Path $BundledResourcesTools -File | Where-Object {
 $ExtDist = Join-Path $Root "apps\extension\dist"
 $ChromeExtSrc = Join-Path $ExtDist "chrome"
 if (-not (Test-Path $ChromeExtSrc)) { throw "Expected built Chrome extension not found: $ChromeExtSrc" }
+$ChromeManifest = Get-Content (Join-Path $ChromeExtSrc "manifest.json") -Raw | ConvertFrom-Json
+if ($ChromeManifest.version -ne $Version) {
+    throw "Built Chrome extension manifest version mismatch: $($ChromeManifest.version) != $Version"
+}
 Copy-Item $ChromeExtSrc (Join-Path $StageExt "chrome") -Recurse -Force
 
 $SignedFirefoxXpi = Join-Path $Root "apps\extension\signed\zing-extension-firefox.xpi"
@@ -262,9 +284,10 @@ $AppxManifest = @"
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap desktop rescap">
+  IgnorableNamespaces="uap uap5 desktop rescap">
 
   <Identity
     Name="$EscIdentityName"
@@ -325,6 +348,63 @@ $AppxManifest = @"
         </uap:Extension>
       </Extensions>
     </Application>
+    <Application
+      Id="ZingNmh"
+      Executable="bin\zing-nmh.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="$EscDisplayName Native Messaging Host"
+        Description="$EscDescription"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="zing-nmh.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application
+      Id="ZingCli"
+      Executable="bin\zing.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="$EscDisplayName CLI"
+        Description="$EscDescription"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="zing.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application
+      Id="ZingIdmctl"
+      Executable="bin\idmctl.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="$EscDisplayName idmctl"
+        Description="$EscDescription"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="idmctl.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
   </Applications>
 
   <Capabilities>
@@ -337,6 +417,7 @@ $AppxManifest = @"
 $ManifestPath = Join-Path $StageRoot "AppxManifest.xml"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ManifestPath, $AppxManifest, $Utf8NoBom)
+[xml]$null = [System.IO.File]::ReadAllText($ManifestPath)
 
 # Generate resources.pri using a temporary priconfig.xml outside StageRoot
 $TempPriConfig = Join-Path ([System.IO.Path]::GetTempPath()) ("zing_priconfig_" + [System.Guid]::NewGuid().ToString("N") + ".xml")
@@ -379,8 +460,17 @@ if ($SignDevCert) {
 # Clean up staging directory after successful pack
 Remove-Item $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
 
-# Update dist\SHA256SUMS.txt across all staged release artifacts
-$ReleaseFiles = Get-ChildItem -Path $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+# Update dist\SHA256SUMS.txt across strictly current-version release artifacts
+$EscVer = [regex]::Escape($Version)
+$ReleaseFiles = Get-ChildItem -Path $DistDir -File | Where-Object {
+    $_.Name -ne "SHA256SUMS.txt" -and (
+        $_.Name -eq "Zing-Extension-v$Version-chrome.zip" -or
+        $_.Name -eq "Zing-Extension-v$Version-firefox.xpi" -or
+        $_.Name -eq "Zing-v$Version-windows-x64-portable.zip" -or
+        $_.Name -eq "Zing_${Version}_x64.msix" -or
+        $_.Name -match "_$EscVer.*\.(exe|msi)$"
+    )
+} | Sort-Object Name
 if ($ReleaseFiles) {
     $ShaLines = foreach ($f in $ReleaseFiles) {
         $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

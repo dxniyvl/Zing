@@ -37,6 +37,13 @@ import {
   formatRatio,
   formatSpeed,
 } from "../lib/format";
+import {
+  clampRatioLimitOnBlur,
+  clampTimeLimitOnBlur,
+  formatRatioPercentDraft,
+  parseRatioLimitDraft,
+  parseTimeLimitDraft,
+} from "../lib/numericDraft";
 import { api } from "../lib/ipc";
 import { telemetryStore } from "../lib/telemetryStore";
 import { useI18n } from "../i18n";
@@ -63,6 +70,8 @@ interface InspectorDrawerProps {
   onStartSeeding?: (policy?: SeedingPolicy) => void | Promise<void>;
   onStopSeeding?: () => void | Promise<void>;
 }
+
+const EMPTY_PIECES: number[] = [];
 
 /**
  * Silky-smooth HiDPI `<canvas>` multi-segment strip (`docs/DESIGN_SYSTEM.md` §4.3).
@@ -259,10 +268,14 @@ const MultiSegmentCanvas: React.FC<{
       }
     });
 
+    const resizeObs = new ResizeObserver(schedule);
+    resizeObs.observe(canvas);
+
     schedule();
     return () => {
       unsubSeg();
       themeObs.disconnect();
+      resizeObs.disconnect();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
@@ -354,12 +367,16 @@ const SpeedSparkline: React.FC<{ itemId: string }> = ({ itemId }) => {
       attributeFilter: ["data-theme", "style"],
     });
 
+    const resizeObs = new ResizeObserver(schedule);
+    resizeObs.observe(canvas);
+
     const unsub = telemetryStore.subscribeItem(itemId, schedule);
     draw();
 
     return () => {
       unsub();
       themeObs.disconnect();
+      resizeObs.disconnect();
       if (raf !== 0) cancelAnimationFrame(raf);
     };
   }, [itemId]);
@@ -375,8 +392,10 @@ const TorrentPiecesCanvas: React.FC<{
   completed: boolean;
   progressRatio: number;
   heightClass?: string;
-}> = ({ pieceStates = [], completed, progressRatio, heightClass = "h-[14px]" }) => {
+}> = ({ pieceStates = EMPTY_PIECES, completed, progressRatio, heightClass = "h-[14px]" }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dataRef = useRef({ pieceStates, completed, progressRatio });
+  const drawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -396,6 +415,8 @@ const TorrentPiecesCanvas: React.FC<{
     let palette = readPalette();
 
     const draw = () => {
+      const { pieceStates: curPieces, completed: curCompleted, progressRatio: curRatio } =
+        dataRef.current;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const dpr = window.devicePixelRatio || 1;
@@ -418,15 +439,15 @@ const TorrentPiecesCanvas: React.FC<{
       ctx.fillStyle = palette.trackBg;
       ctx.fillRect(0, 0, rect.width, rect.height);
 
-      const total = pieceStates.length;
-      if (completed) {
+      const total = curPieces.length;
+      if (curCompleted) {
         ctx.fillStyle = palette.completedColor;
         ctx.fillRect(0, 0, rect.width, rect.height);
       } else if (total > 0) {
-        const hasAnyPiece = pieceStates.some((v) => v > 0);
-        if (!hasAnyPiece && progressRatio > 0) {
+        const hasAnyPiece = curPieces.some((v) => v > 0);
+        if (!hasAnyPiece && curRatio > 0) {
           ctx.fillStyle = palette.accent;
-          ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, progressRatio)), rect.height);
+          ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, curRatio)), rect.height);
         } else {
           // Downsample into pixel columns when piece count exceeds CSS width so every column stays crisp.
           const cols = Math.min(total, Math.max(1, Math.floor(rect.width)));
@@ -437,7 +458,7 @@ const TorrentPiecesCanvas: React.FC<{
             let have = 0;
             let partial = 0;
             for (let p = startIdx; p < endIdx; p++) {
-              const v = pieceStates[p] ?? 0;
+              const v = curPieces[p] ?? 0;
               if (v >= 2) have++;
               else if (v === 1) partial++;
             }
@@ -451,14 +472,15 @@ const TorrentPiecesCanvas: React.FC<{
             }
           }
         }
-      } else if (progressRatio > 0) {
+      } else if (curRatio > 0) {
         ctx.fillStyle = palette.accent;
-        ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, progressRatio)), rect.height);
+        ctx.fillRect(0, 0, rect.width * Math.min(1, Math.max(0, curRatio)), rect.height);
       }
 
       ctx.restore();
     };
 
+    drawRef.current = draw;
     const themeObs = new MutationObserver(() => {
       palette = readPalette();
       draw();
@@ -473,9 +495,15 @@ const TorrentPiecesCanvas: React.FC<{
     draw();
 
     return () => {
+      drawRef.current = null;
       themeObs.disconnect();
       resizeObs.disconnect();
     };
+  }, []);
+
+  useEffect(() => {
+    dataRef.current = { pieceStates, completed, progressRatio };
+    drawRef.current?.();
   }, [pieceStates, completed, progressRatio]);
 
   return <canvas ref={canvasRef} className={`w-full rounded ${heightClass}`} />;
@@ -515,6 +543,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     time_limit_secs: 3600,
   };
   const [seedingPolicy, setSeedingPolicy] = useState<SeedingPolicy>(defaultPolicy);
+  const [seedingDirty, setSeedingDirty] = useState(false);
+  const [ratioLimitInput, setRatioLimitInput] = useState<string>(() =>
+    formatRatioPercentDraft(defaultPolicy.ratio_limit_percent)
+  );
+  const [timeLimitInput, setTimeLimitInput] = useState<string>(() =>
+    String(defaultPolicy.time_limit_secs)
+  );
   const [seedingBusy, setSeedingBusy] = useState(false);
 
   // Live speed limiter & connections state
@@ -522,10 +557,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     item.speed_limit_bps ? String(Math.round(item.speed_limit_bps / 1024)) : ""
   );
   const [maxConns, setMaxConns] = useState(item.max_connections);
+  const committedConnsRef = useRef(item.max_connections);
 
   useEffect(() => {
     setLimitKbps(item.speed_limit_bps ? String(Math.round(item.speed_limit_bps / 1024)) : "");
     setMaxConns(item.max_connections);
+    committedConnsRef.current = item.max_connections;
   }, [item.id, item.speed_limit_bps, item.max_connections]);
 
   useEffect(() => {
@@ -534,11 +571,26 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   }, [item.id, item.source_kind]);
 
   useEffect(() => {
-    const pol = detail?.torrent?.seeding_policy ?? item.torrent?.seeding_policy;
-    if (pol) {
-      setSeedingPolicy(pol);
+    setSeedingDirty(false);
+  }, [item.id]);
+
+  const polRef = detail?.torrent?.seeding_policy ?? item.torrent?.seeding_policy;
+  const polMode = polRef?.mode;
+  const polRatio = polRef?.ratio_limit_percent;
+  const polTime = polRef?.time_limit_secs;
+
+  useEffect(() => {
+    if (seedingDirty || !polMode || polRatio == null || polTime == null) {
+      return;
     }
-  }, [item.id, detail?.torrent?.seeding_policy, item.torrent?.seeding_policy]);
+    setSeedingPolicy({
+      mode: polMode,
+      ratio_limit_percent: polRatio,
+      time_limit_secs: polTime,
+    });
+    setRatioLimitInput(formatRatioPercentDraft(polRatio));
+    setTimeLimitInput(String(polTime));
+  }, [item.id, polMode, polRatio, polTime, seedingDirty]);
 
   // Fetch initial full inspector snapshot; throttle React text/card re-renders to ~8 Hz
   // while canvases paint at full frame rate directly from `telemetryStore`.
@@ -657,12 +709,23 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     e.preventDefault();
     const num = Number(limitKbps);
     const bpsVal = !limitKbps.trim() || !Number.isFinite(num) || num <= 0 ? null : Math.round(num * 1024);
-    await api.setSpeedLimit(bpsVal, item.id);
+    try {
+      await api.setSpeedLimit(bpsVal, item.id);
+    } catch (err) {
+      setFileSelectionError(String(err));
+    }
   };
 
-  const applyConnections = async (val: number) => {
-    setMaxConns(val);
-    await api.setConnections(item.id, val);
+  const commitConnections = async (val: number) => {
+    if (committedConnsRef.current === val) return;
+    committedConnsRef.current = val;
+    try {
+      await api.setConnections(item.id, val);
+    } catch (err) {
+      setMaxConns(item.max_connections);
+      committedConnsRef.current = item.max_connections;
+      setFileSelectionError(String(err));
+    }
   };
 
   const toggleTorrentFile = async (fileIndex: number) => {
@@ -703,6 +766,36 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       setFileSelectionError(err instanceof Error ? err.message : String(err));
     } finally {
       setFileSelectionBusy(false);
+    }
+  };
+
+  const handleApplySeedingPolicy = async () => {
+    if (seedingBusy) return;
+    const { percent, text: ratioText } = clampRatioLimitOnBlur(
+      ratioLimitInput,
+      seedingPolicy.ratio_limit_percent
+    );
+    const { secs, text: timeText } = clampTimeLimitOnBlur(
+      timeLimitInput,
+      seedingPolicy.time_limit_secs
+    );
+    const nextPolicy: SeedingPolicy = {
+      ...seedingPolicy,
+      ratio_limit_percent: percent,
+      time_limit_secs: secs,
+    };
+    setRatioLimitInput(ratioText);
+    setTimeLimitInput(timeText);
+    setSeedingPolicy(nextPolicy);
+    setSeedingBusy(true);
+    try {
+      await api.setTorrentSeedingPolicy(item.id, nextPolicy);
+      setSeedingDirty(false);
+      const refreshed = await api.inspectDownload(item.id).catch(() => null);
+      if (refreshed) setDetail(refreshed);
+    } catch {
+    } finally {
+      setSeedingBusy(false);
     }
   };
 
@@ -752,7 +845,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       animate={{ opacity: 1, y: 0 }}
       exit={reduced ? { opacity: 0 } : { opacity: 0, y: 14, transition: exit }}
       transition={silk}
-      className="flex h-[248px] shrink-0 flex-col border-t border-[var(--border-strong)] bg-[var(--surface-elevated)]"
+      className="flex h-[min(248px,42vh)] shrink-0 flex-col border-t border-[var(--border-strong)] bg-[var(--surface-elevated)]"
     >
       {/* Top Summary Strip */}
       <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-2.5">
@@ -794,7 +887,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           <div className="mt-1.5">
             {isTorrent ? (
               <TorrentPiecesCanvas
-                pieceStates={torrentMeta?.piece_states ?? []}
+                pieceStates={torrentMeta?.piece_states ?? EMPTY_PIECES}
                 completed={item.state === "completed"}
                 progressRatio={totalBytes && totalBytes > 0 ? dlBytes / totalBytes : 0}
               />
@@ -814,7 +907,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         {/* Live Telemetry Block + Sparkline */}
         <div className="flex shrink-0 items-center gap-4">
           <SpeedSparkline itemId={item.id} />
-          <div className="font-telemetry text-right">
+          <div className="font-telemetry text-end">
             <div className="text-[16px] font-semibold leading-tight text-[var(--text-primary)]">
               {isSeeding
                 ? t("status.seeding")
@@ -952,7 +1045,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         {isTorrent && tab === "pieces" && (
           <div className="space-y-3">
             <TorrentPiecesCanvas
-              pieceStates={torrentMeta?.piece_states ?? []}
+              pieceStates={torrentMeta?.piece_states ?? EMPTY_PIECES}
               completed={item.state === "completed"}
               progressRatio={totalBytes && totalBytes > 0 ? dlBytes / totalBytes : 0}
               heightClass="h-[18px]"
@@ -1079,7 +1172,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           {p.client || "BitTorrent"} {p.flags ? `· ${p.flags}` : ""}
                         </div>
                       </div>
-                      <div className="font-telemetry shrink-0 text-right text-[10.5px] text-[var(--text-secondary)]">
+                      <div className="font-telemetry shrink-0 text-end text-[10.5px] text-[var(--text-secondary)]">
                         <div>
                           ↓ {formatSpeed(p.dl_bps)} · ↑ {formatSpeed(p.up_bps)}
                         </div>
@@ -1184,12 +1277,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   </span>
                   <ZingSelect
                     value={seedingPolicy.mode}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setSeedingDirty(true);
                       setSeedingPolicy((p) => ({
                         ...p,
                         mode: e.target.value as SeedingMode,
-                      }))
-                    }
+                      }));
+                    }}
                     className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
                   >
                     <option value="stop_at100">{t("torrent.seedingStopAt100")}</option>
@@ -1209,15 +1303,29 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       min={0.1}
                       max={100}
                       step={0.1}
-                      value={(seedingPolicy.ratio_limit_percent / 100).toFixed(2)}
+                      value={ratioLimitInput}
                       onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (Number.isFinite(val) && val > 0) {
+                        const raw = e.target.value;
+                        setSeedingDirty(true);
+                        setRatioLimitInput(raw);
+                        const pct = parseRatioLimitDraft(raw);
+                        if (pct !== undefined) {
                           setSeedingPolicy((p) => ({
                             ...p,
-                            ratio_limit_percent: Math.round(val * 100),
+                            ratio_limit_percent: pct,
                           }));
                         }
+                      }}
+                      onBlur={() => {
+                        const { percent, text } = clampRatioLimitOnBlur(
+                          ratioLimitInput,
+                          seedingPolicy.ratio_limit_percent
+                        );
+                        setRatioLimitInput(text);
+                        setSeedingPolicy((p) => ({
+                          ...p,
+                          ratio_limit_percent: percent,
+                        }));
                       }}
                       className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
                     />
@@ -1233,15 +1341,29 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       type="number"
                       min={60}
                       step={60}
-                      value={seedingPolicy.time_limit_secs}
+                      value={timeLimitInput}
                       onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (Number.isFinite(val) && val >= 60) {
+                        const raw = e.target.value;
+                        setSeedingDirty(true);
+                        setTimeLimitInput(raw);
+                        const secs = parseTimeLimitDraft(raw);
+                        if (secs !== undefined) {
                           setSeedingPolicy((p) => ({
                             ...p,
-                            time_limit_secs: Math.round(val),
+                            time_limit_secs: secs,
                           }));
                         }
+                      }}
+                      onBlur={() => {
+                        const { secs, text } = clampTimeLimitOnBlur(
+                          timeLimitInput,
+                          seedingPolicy.time_limit_secs
+                        );
+                        setTimeLimitInput(text);
+                        setSeedingPolicy((p) => ({
+                          ...p,
+                          time_limit_secs: secs,
+                        }));
                       }}
                       className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
                     />
@@ -1249,25 +1371,35 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 )}
               </div>
 
-              {item.state === "completed" && (
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={seedingBusy}
-                    onClick={handleToggleSeeding}
-                    className={`rounded-md px-3 py-1.5 text-[12px] font-medium ${
-                      isSeeding
-                        ? "border border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
-                        : "bg-[var(--accent)] text-[var(--accent-contrast)]"
-                    }`}
-                  >
-                    {isSeeding ? t("context.stopSeeding") : t("context.startSeeding")}
-                  </button>
-                  <span className="font-telemetry text-[11px] text-[var(--text-muted)]">
-                    {formatBytes(uploadedBytes)} · {formatRatio(shareRatioPercent)}
-                  </span>
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={seedingBusy}
+                  onClick={handleApplySeedingPolicy}
+                  className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)] disabled:opacity-50"
+                >
+                  {t("inspector.apply")}
+                </button>
+                {item.state === "completed" && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={seedingBusy}
+                      onClick={handleToggleSeeding}
+                      className={`rounded-md px-3 py-1.5 text-[12px] font-medium ${
+                        isSeeding
+                          ? "border border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--surface-row-hover)]"
+                          : "bg-[var(--accent)] text-[var(--accent-contrast)]"
+                      }`}
+                    >
+                      {isSeeding ? t("context.stopSeeding") : t("context.startSeeding")}
+                    </button>
+                    <span className="font-telemetry text-[11px] text-[var(--text-muted)]">
+                      {formatBytes(uploadedBytes)} · {formatRatio(shareRatioPercent)}
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -1360,7 +1492,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 min={1}
                 max={32}
                 value={maxConns}
-                onChange={(e) => applyConnections(Number(e.target.value))}
+                onChange={(e) => setMaxConns(Number(e.target.value))}
+                onPointerUp={(e) => void commitConnections(Number(e.currentTarget.value))}
+                onKeyUp={(e) => void commitConnections(Number(e.currentTarget.value))}
+                onBlur={(e) => void commitConnections(Number(e.currentTarget.value))}
                 className="w-full accent-[var(--accent)]"
               />
               <div className="font-telemetry flex justify-between text-[10px] text-[var(--text-muted)]">

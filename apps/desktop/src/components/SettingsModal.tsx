@@ -21,6 +21,15 @@ import {
   X,
 } from "lucide-react";
 import zingLogo from "../assets/zing-icon.png";
+import {
+  clampListenPortOnBlur,
+  clampRatioLimitOnBlur,
+  clampTimeLimitOnBlur,
+  formatRatioPercentDraft,
+  parseListenPortDraft,
+  parseRatioLimitDraft,
+  parseTimeLimitDraft,
+} from "../lib/numericDraft";
 import type {
   AppSettings,
   BackdropMode,
@@ -105,6 +114,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const uiScaleTimerRef = useRef<number | null>(null);
   const uiScaleRafRef = useRef<number | null>(null);
   const savedRef = useRef(false);
+  const effectiveThemeRef = useRef(effectiveTheme);
+  effectiveThemeRef.current = effectiveTheme;
   const isWin10 = isWindows10Build(windowsBuild);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -119,6 +130,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [assocError, setAssocError] = useState<string | null>(null);
   const [maxPeersInput, setMaxPeersInput] = useState<string>(() =>
     String(settings.torrent.max_peers_per_torrent)
+  );
+  const [listenPortInput, setListenPortInput] = useState<string>(() =>
+    String(settings.torrent.listen_port ?? 0)
+  );
+  const [ratioLimitInput, setRatioLimitInput] = useState<string>(() =>
+    formatRatioPercentDraft(settings.torrent.default_seeding_policy.ratio_limit_percent)
+  );
+  const [timeLimitInput, setTimeLimitInput] = useState<string>(() =>
+    String(settings.torrent.default_seeding_policy.time_limit_secs)
   );
 
   const [localToolsStatus, setLocalToolsStatus] = useState<MediaToolsStatus | null>(
@@ -186,10 +206,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         uiScaleRafRef.current = null;
       }
       if (!savedRef.current) {
-        applyAccentToDocument(initialSettingsRef.current.accent_hex, effectiveTheme);
+        applyAccentToDocument(initialSettingsRef.current.accent_hex, effectiveThemeRef.current);
       }
     };
-  }, [onRefreshToolsStatus, effectiveTheme]);
+  }, [onRefreshToolsStatus]);
 
   const handleInstallBrowsers = async () => {
     if (!isTauriRuntime()) return;
@@ -355,7 +375,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="flex min-h-0 flex-1">
           {/* Left Nav */}
-          <nav className="w-[172px] shrink-0 space-y-1 border-r border-[var(--border-subtle)] p-3 text-[12px]">
+          <nav className="w-[172px] shrink-0 space-y-1 border-e border-[var(--border-subtle)] p-3 text-[12px]">
             {(
               [
                 { id: "appearance", label: t("settings.tabAppearance"), Icon: Palette },
@@ -372,7 +392,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   key={id}
                   type="button"
                   onClick={() => setTab(id)}
-                  className={`relative flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium transition-colors ${
+                  className={`relative flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-start font-medium transition-colors ${
                     active
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-secondary)] hover:bg-[var(--surface-row-hover)]"
@@ -792,7 +812,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               {progressRatio !== null &&
                               toolsInstallProgress.stage === "downloading" ? (
                                 <div
-                                  className="h-full w-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-100"
+                                  className="h-full w-full origin-left rtl:origin-right rounded-full bg-[var(--accent)] transition-transform duration-100"
                                   style={{
                                     transform: `scaleX(${progressRatio})`,
                                     willChange: "transform",
@@ -1381,21 +1401,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         min={0.1}
                         max={100}
                         step={0.1}
-                        value={(draft.torrent.default_seeding_policy.ratio_limit_percent / 100).toFixed(2)}
+                        value={ratioLimitInput}
                         onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v > 0) {
+                          const raw = e.target.value;
+                          setRatioLimitInput(raw);
+                          const pct = parseRatioLimitDraft(raw);
+                          if (pct !== undefined) {
                             setDraft((d) => ({
                               ...d,
                               torrent: {
                                 ...d.torrent,
                                 default_seeding_policy: {
                                   ...d.torrent.default_seeding_policy,
-                                  ratio_limit_percent: Math.round(v * 100),
+                                  ratio_limit_percent: pct,
                                 },
                               },
                             }));
                           }
+                        }}
+                        onBlur={() => {
+                          const { percent, text } = clampRatioLimitOnBlur(
+                            ratioLimitInput,
+                            draft.torrent.default_seeding_policy.ratio_limit_percent
+                          );
+                          setRatioLimitInput(text);
+                          setDraft((d) => ({
+                            ...d,
+                            torrent: {
+                              ...d.torrent,
+                              default_seeding_policy: {
+                                ...d.torrent.default_seeding_policy,
+                                ratio_limit_percent: percent,
+                              },
+                            },
+                          }));
                         }}
                         className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
                       />
@@ -1411,21 +1450,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         type="number"
                         min={60}
                         step={60}
-                        value={draft.torrent.default_seeding_policy.time_limit_secs}
+                        value={timeLimitInput}
                         onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v >= 60) {
+                          const raw = e.target.value;
+                          setTimeLimitInput(raw);
+                          const secs = parseTimeLimitDraft(raw);
+                          if (secs !== undefined) {
                             setDraft((d) => ({
                               ...d,
                               torrent: {
                                 ...d.torrent,
                                 default_seeding_policy: {
                                   ...d.torrent.default_seeding_policy,
-                                  time_limit_secs: Math.round(v),
+                                  time_limit_secs: secs,
                                 },
                               },
                             }));
                           }
+                        }}
+                        onBlur={() => {
+                          const { secs, text } = clampTimeLimitOnBlur(
+                            timeLimitInput,
+                            draft.torrent.default_seeding_policy.time_limit_secs
+                          );
+                          setTimeLimitInput(text);
+                          setDraft((d) => ({
+                            ...d,
+                            torrent: {
+                              ...d.torrent,
+                              default_seeding_policy: {
+                                ...d.torrent.default_seeding_policy,
+                                time_limit_secs: secs,
+                              },
+                            },
+                          }));
                         }}
                         className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
                       />
@@ -1471,16 +1529,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       type="number"
                       min={0}
                       max={65535}
-                      value={draft.torrent.listen_port ?? 0}
+                      value={listenPortInput}
                       onChange={(e) => {
-                        const v = Number(e.target.value);
+                        const raw = e.target.value;
+                        setListenPortInput(raw);
+                        const port = parseListenPortDraft(raw);
+                        if (port !== undefined) {
+                          setDraft((d) => ({
+                            ...d,
+                            torrent: { ...d.torrent, listen_port: port },
+                          }));
+                        }
+                      }}
+                      onBlur={() => {
+                        const { value, text } = clampListenPortOnBlur(listenPortInput);
+                        setListenPortInput(text);
                         setDraft((d) => ({
                           ...d,
-                          torrent: {
-                            ...d.torrent,
-                            listen_port:
-                              Number.isFinite(v) && v >= 1024 && v <= 65535 ? Math.round(v) : null,
-                          },
+                          torrent: { ...d.torrent, listen_port: value },
                         }));
                       }}
                       className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
@@ -1547,19 +1613,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                     <span>{t("settings.torrentEnableDht")}</span>
                   </label>
-                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                  <label
+                    className="flex cursor-not-allowed items-center gap-2 text-[12px] text-[var(--text-muted)] opacity-60"
+                    title={t("torrent.unsupportedSettingHint")}
+                  >
                     <input
                       type="checkbox"
                       checked={draft.torrent.enable_pex}
-                      onChange={(e) =>
-                        setDraft((d) => ({
-                          ...d,
-                          torrent: { ...d.torrent, enable_pex: e.target.checked },
-                        }))
-                      }
+                      disabled
                       className="accent-[var(--accent)]"
                     />
-                    <span>{t("settings.torrentEnablePex")}</span>
+                    <span>
+                      {t("settings.torrentEnablePex")} ({t("torrent.unsupportedSettingShort")})
+                    </span>
                   </label>
                   <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
                     <input
@@ -1589,19 +1655,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                     <span>{t("settings.torrentCaptureMagnets")}</span>
                   </label>
-                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] sm:col-span-2">
+                  <label
+                    className="flex cursor-not-allowed items-center gap-2 text-[12px] text-[var(--text-muted)] opacity-60 sm:col-span-2"
+                    title={t("torrent.unsupportedSettingHint")}
+                  >
                     <input
                       type="checkbox"
                       checked={draft.torrent.sequential_default}
-                      onChange={(e) =>
-                        setDraft((d) => ({
-                          ...d,
-                          torrent: { ...d.torrent, sequential_default: e.target.checked },
-                        }))
-                      }
+                      disabled
                       className="accent-[var(--accent)]"
                     />
-                    <span>{t("settings.torrentSequentialDefault")}</span>
+                    <span>
+                      {t("settings.torrentSequentialDefault")} ({t("torrent.unsupportedSettingShort")})
+                    </span>
                   </label>
                 </div>
 
@@ -1725,7 +1791,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Zing
                       </span>
                       <span className="font-telemetry rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
-                        v{systemPing?.version ?? "1.2.20"}
+                        v{systemPing?.version ?? "1.2.21"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
@@ -1738,7 +1804,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-[var(--text-secondary)]">{t("about.version")}</span>
                     <span className="font-telemetry font-medium text-[var(--text-primary)]">
-                      v{systemPing?.version ?? "1.2.20"}
+                      v{systemPing?.version ?? "1.2.21"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-2.5">

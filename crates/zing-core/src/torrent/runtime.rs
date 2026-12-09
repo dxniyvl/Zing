@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::{DhtPersistenceConfig, Id20};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig,
+    SessionPersistenceConfig, torrent_from_bytes,
 };
 
 pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
@@ -65,6 +66,7 @@ pub struct TorrentRuntime {
     pub meta_dir: PathBuf,
     handles: Mutex<HashMap<Uuid, ManagedTorrentHandle>>,
     ephemeral_ids: Mutex<HashSet<Uuid>>,
+    active_previews: AtomicUsize,
     active_ephemeral_previews: AtomicUsize,
     active_seeders: Mutex<HashMap<Uuid, ActiveSeederEntry>>,
     seeding_monitor_running: AtomicBool,
@@ -152,7 +154,9 @@ pub fn resolve_torrent_socks5_proxy_url(
 
 /// Marks all entries in `session.json` as `is_paused: true` before `librqbit::Session`
 /// starts so restoring fastresume metadata never auto-starts paused/completed torrents.
-fn force_paused_in_session_json(session_dir: &Path) {
+/// When `socks5_proxy_enabled` is true, also strips non-HTTP(S) trackers (e.g. `udp://`)
+/// so persisted torrents cannot leak real IPs via direct UDP tracker announces.
+fn force_paused_in_session_json(session_dir: &Path, socks5_proxy_enabled: bool) {
     let path = session_dir.join("session.json");
     let Ok(raw) = std::fs::read(&path) else {
         return;
@@ -163,17 +167,160 @@ fn force_paused_in_session_json(session_dir: &Path) {
     let mut changed = false;
     if let Some(torrents) = val.get_mut("torrents").and_then(|v| v.as_object_mut()) {
         for entry in torrents.values_mut() {
-            if let Some(obj) = entry.as_object_mut()
-                && obj.get("is_paused").and_then(|v| v.as_bool()) != Some(true)
-            {
-                obj.insert("is_paused".to_string(), serde_json::Value::Bool(true));
-                changed = true;
+            if let Some(obj) = entry.as_object_mut() {
+                if obj.get("is_paused").and_then(|v| v.as_bool()) != Some(true) {
+                    obj.insert("is_paused".to_string(), serde_json::Value::Bool(true));
+                    changed = true;
+                }
+                if socks5_proxy_enabled
+                    && let Some(trackers) = obj.get_mut("trackers").and_then(|v| v.as_array_mut())
+                {
+                    let orig_len = trackers.len();
+                    trackers.retain(|t| {
+                        t.as_str().is_some_and(|s| {
+                            let lower = s.trim().to_ascii_lowercase();
+                            lower.starts_with("http://") || lower.starts_with("https://")
+                        })
+                    });
+                    if trackers.len() != orig_len {
+                        changed = true;
+                    }
+                }
             }
         }
     }
     if changed && let Ok(updated) = serde_json::to_vec(&val) {
         let _ = std::fs::write(&path, updated);
     }
+}
+
+/// Computes `(effective_dht, effective_listen, disable_lsd)` for a `librqbit::Session`.
+///
+/// When a SOCKS5 proxy is configured, DHT (UDP), inbound TCP listening/UPnP, and Local Service
+/// Discovery (LAN multicast) are all disabled because `librqbit` only routes HTTP(S) trackers and
+/// outbound TCP peer streams through `proxy_url`.
+pub(crate) fn compute_proxied_session_flags(
+    enable_dht: bool,
+    _enable_upnp: bool,
+    socks5_proxy_url: Option<&str>,
+) -> (bool, bool, bool) {
+    if socks5_proxy_url.is_some() {
+        (false, false, true)
+    } else {
+        (enable_dht, true, !enable_dht)
+    }
+}
+
+/// Note: `librqbit` 9.1 does not expose per-session PEX disable or sequential piece-priority
+/// toggles in `SessionOptions` / `AddTorrentOptions`, so `enable_pex` and `sequential` are
+/// retained on `TorrentSettings` for wire compatibility.
+/// Returns `true` when `raw` parses as an `http://` or `https://` tracker URL.
+pub(crate) fn is_http_or_https_tracker(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// Strips non-HTTP(S) trackers (`udp://`, etc.) from a magnet URI when running behind a SOCKS5
+/// proxy, failing closed if zero HTTP/HTTPS trackers remain.
+pub(crate) fn sanitize_magnet_for_socks5_proxy(
+    magnet_uri: &str,
+) -> Result<(String, Vec<String>), CoreError> {
+    let trimmed = magnet_uri.trim();
+    let Some((prefix, query)) = trimmed.split_once('?') else {
+        return Err(CoreError::Proxy(
+            "BitTorrent SOCKS5 proxy disables DHT and UDP trackers to prevent real-IP leaks; magnet URI has no HTTP/HTTPS trackers".to_string(),
+        ));
+    };
+
+    let mut kept_segments = Vec::new();
+    let mut http_trackers = Vec::new();
+    let mut seen_trackers = HashSet::new();
+
+    for seg in query.split('&') {
+        if seg.is_empty() {
+            continue;
+        }
+        let key = seg.split_once('=').map_or(seg, |(k, _)| k);
+        if key.eq_ignore_ascii_case("tr") {
+            let decoded_tr = url::form_urlencoded::parse(seg.as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let tr_trimmed = decoded_tr.trim();
+            if is_http_or_https_tracker(tr_trimmed) {
+                if seen_trackers.insert(tr_trimmed.to_string()) {
+                    http_trackers.push(tr_trimmed.to_string());
+                    kept_segments.push(seg.to_string());
+                }
+            }
+        } else {
+            kept_segments.push(seg.to_string());
+        }
+    }
+
+    if http_trackers.is_empty() {
+        return Err(CoreError::Proxy(
+            "BitTorrent SOCKS5 proxy disables DHT and UDP trackers to prevent real-IP leaks; magnet URI has no HTTP/HTTPS trackers".to_string(),
+        ));
+    }
+
+    Ok((format!("{prefix}?{}", kept_segments.join("&")), http_trackers))
+}
+
+/// Strips non-HTTP(S) trackers (`udp://`, etc.) from `.torrent` bencode and `extra_trackers` when
+/// running behind a SOCKS5 proxy, preserving the exact `info` dictionary (`info_hash`) and failing
+/// closed if zero HTTP/HTTPS trackers remain.
+pub(crate) fn sanitize_torrent_bytes_for_socks5_proxy(
+    torrent_bytes: &Bytes,
+    extra_trackers: &[String],
+) -> Result<(Bytes, Vec<String>), CoreError> {
+    let parsed = torrent_from_bytes(torrent_bytes)
+        .map_err(|e| CoreError::TorrentMetadata(format!("invalid .torrent metadata: {e:#}")))?;
+
+    let mut http_trackers = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in parsed.iter_announce() {
+        if let Ok(s) = std::str::from_utf8(raw.as_ref()) {
+            let trimmed = s.trim();
+            if is_http_or_https_tracker(trimmed) && seen.insert(trimmed.to_string()) {
+                http_trackers.push(trimmed.to_string());
+            }
+        }
+    }
+    for t in extra_trackers {
+        let trimmed = t.trim();
+        if is_http_or_https_tracker(trimmed) && seen.insert(trimmed.to_string()) {
+            http_trackers.push(trimmed.to_string());
+        }
+    }
+
+    if http_trackers.is_empty() {
+        return Err(CoreError::Proxy(
+            "BitTorrent SOCKS5 proxy disables DHT and UDP trackers to prevent real-IP leaks; torrent has no HTTP/HTTPS trackers".to_string(),
+        ));
+    }
+
+    let info_raw = parsed.info.raw_bytes.as_ref();
+    let mut sanitized = Vec::with_capacity(8 + info_raw.len());
+    sanitized.extend_from_slice(b"d4:info");
+    sanitized.extend_from_slice(info_raw);
+    sanitized.push(b'e');
+
+    Ok((Bytes::from(sanitized), http_trackers))
+}
+
+/// Verifies that `runtime` is configured with the exact SOCKS5 proxy expected for a torrent.
+pub(crate) fn verify_runtime_proxy_matches(
+    expected_socks5: Option<&str>,
+    runtime: &TorrentRuntime,
+) -> Result<(), CoreError> {
+    if expected_socks5 != runtime.socks5_proxy_url() {
+        return Err(CoreError::Proxy(
+            "BitTorrent session proxy configuration does not match requested SOCKS5 proxy; refusing to bypass proxy (stop active torrents/seeders before changing proxy)".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl TorrentRuntime {
@@ -186,6 +333,14 @@ impl TorrentRuntime {
         default_proxy: Option<&ProxyConfig>,
         shutdown: CancellationToken,
     ) -> Result<Arc<Self>, CoreError> {
+        let socks5_proxy_url = resolve_torrent_socks5_proxy_url(default_proxy)?;
+        let (effective_dht, effective_listen, disable_lsd) = compute_proxied_session_flags(
+            settings.enable_dht,
+            settings.enable_upnp,
+            socks5_proxy_url.as_deref(),
+        );
+        let effective_upnp = settings.enable_upnp && effective_listen;
+
         let torrent_root = data_dir.join("torrent");
         let session_dir = torrent_root.join("session");
         let dht_dir = torrent_root.join("dht");
@@ -193,13 +348,13 @@ impl TorrentRuntime {
 
         std::fs::create_dir_all(to_windows_extended_path(&session_dir))?;
         std::fs::create_dir_all(to_windows_extended_path(&meta_dir))?;
-        if settings.enable_dht {
+        if effective_dht {
             std::fs::create_dir_all(to_windows_extended_path(&dht_dir))?;
         }
 
-        force_paused_in_session_json(&session_dir);
+        force_paused_in_session_json(&session_dir, socks5_proxy_url.is_some());
 
-        let dht = if settings.enable_dht {
+        let dht = if effective_dht {
             Some(DhtSessionConfig {
                 bootstrap_addrs: None,
                 port: settings.listen_port,
@@ -212,14 +367,20 @@ impl TorrentRuntime {
             None
         };
 
-        let listen = Some(ListenerOptions {
-            mode: ListenerMode::TcpOnly,
-            listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, settings.listen_port.unwrap_or(0))),
-            enable_upnp_port_forwarding: settings.enable_upnp,
-            ..Default::default()
-        });
+        let listen = if effective_listen {
+            Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((
+                    Ipv6Addr::UNSPECIFIED,
+                    settings.listen_port.unwrap_or(0),
+                )),
+                enable_upnp_port_forwarding: effective_upnp,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
 
-        let socks5_proxy_url = resolve_torrent_socks5_proxy_url(default_proxy)?;
         let connect = socks5_proxy_url.clone().map(|proxy_url| {
             librqbit::ConnectionOptions {
                 proxy_url: Some(proxy_url),
@@ -243,7 +404,7 @@ impl TorrentRuntime {
                 download_bps: to_nonzero_u32(global_download_limit_bps),
             },
             peer_limit: Some(max_peers as usize),
-            disable_local_service_discovery: !settings.enable_dht,
+            disable_local_service_discovery: disable_lsd,
             client_name_and_version: Some(format!("Zing/{}", env!("CARGO_PKG_VERSION"))),
             ..Default::default()
         };
@@ -266,15 +427,35 @@ impl TorrentRuntime {
             meta_dir,
             handles: Mutex::new(HashMap::new()),
             ephemeral_ids: Mutex::new(HashSet::new()),
+            active_previews: AtomicUsize::new(0),
             active_ephemeral_previews: AtomicUsize::new(0),
             active_seeders: Mutex::new(HashMap::new()),
             seeding_monitor_running: AtomicBool::new(false),
             seeding_wake: Arc::new(Notify::new()),
-            dht_enabled: settings.enable_dht,
+            dht_enabled: effective_dht,
             pex_enabled: settings.enable_pex,
-            upnp_enabled: settings.enable_upnp,
+            upnp_enabled: effective_upnp,
             max_peers_per_torrent: max_peers,
         }))
+    }
+
+    pub fn socks5_proxy_url(&self) -> Option<&str> {
+        self.socks5_proxy_url.as_deref()
+    }
+
+    pub fn update_active_seeder_policy(&self, download_id: Uuid, policy: SeedingPolicy) -> bool {
+        let updated = if let Ok(mut g) = self.active_seeders.lock()
+            && let Some(entry) = g.get_mut(&download_id)
+        {
+            entry.policy = policy;
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.seeding_wake.notify_one();
+        }
+        updated
     }
 
     pub fn session(&self) -> &Arc<Session> {
@@ -289,7 +470,12 @@ impl TorrentRuntime {
         if let Some(ref sess) = *guard {
             return Ok(sess.clone());
         }
-        let dht = if self.dht_enabled {
+        let (effective_dht, effective_listen, disable_lsd) = compute_proxied_session_flags(
+            self.dht_enabled,
+            false,
+            self.socks5_proxy_url.as_deref(),
+        );
+        let dht = if effective_dht {
             Some(DhtSessionConfig {
                 bootstrap_addrs: None,
                 port: None,
@@ -298,12 +484,16 @@ impl TorrentRuntime {
         } else {
             None
         };
-        let listen = Some(ListenerOptions {
-            mode: ListenerMode::TcpOnly,
-            listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            enable_upnp_port_forwarding: false,
-            ..Default::default()
-        });
+        let listen = if effective_listen {
+            Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         let connect = self.socks5_proxy_url.clone().map(|proxy_url| {
             librqbit::ConnectionOptions {
                 proxy_url: Some(proxy_url),
@@ -325,7 +515,7 @@ impl TorrentRuntime {
                 download_bps: to_nonzero_u32(dl_bps),
             },
             peer_limit: Some(self.max_peers_per_torrent as usize),
-            disable_local_service_discovery: !self.dht_enabled,
+            disable_local_service_discovery: disable_lsd,
             client_name_and_version: Some(format!("Zing/{}", env!("CARGO_PKG_VERSION"))),
             ..Default::default()
         };
@@ -346,6 +536,14 @@ impl TorrentRuntime {
         } else {
             Ok(self.session.clone())
         }
+    }
+
+    pub fn begin_preview(self: &Arc<Self>) -> TorrentPreviewGuard {
+        TorrentPreviewGuard::acquire(self.clone())
+    }
+
+    pub fn active_preview_count(&self) -> usize {
+        self.active_previews.load(Ordering::Acquire)
     }
 
     pub fn begin_ephemeral_preview(self: &Arc<Self>) -> EphemeralPreviewGuard {
@@ -549,8 +747,8 @@ impl TorrentRuntime {
         }
         if let Ok(mut g) = self.active_seeders.lock() {
             g.insert(id, entry);
+            self.ensure_seeding_monitor(db, active_telemetry, events_tx);
         }
-        self.ensure_seeding_monitor(db, active_telemetry, events_tx);
         self.seeding_wake.notify_one();
     }
 
@@ -571,16 +769,21 @@ impl TorrentRuntime {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = runtime.session.cancellation_token().cancelled() => break,
+                    _ = runtime.session.cancellation_token().cancelled() => {
+                        runtime.seeding_monitor_running.store(false, Ordering::Release);
+                        break;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     _ = runtime.seeding_wake.notified() => {}
                 }
 
                 let snapshot: Vec<ActiveSeederEntry> = {
                     let Ok(g) = runtime.active_seeders.lock() else {
+                        runtime.seeding_monitor_running.store(false, Ordering::Release);
                         break;
                     };
                     if g.is_empty() {
+                        runtime.seeding_monitor_running.store(false, Ordering::Release);
                         break;
                     }
                     g.values().cloned().collect()
@@ -647,18 +850,24 @@ impl TorrentRuntime {
                         .await;
                 }
 
-                let is_empty = runtime
-                    .active_seeders
-                    .lock()
-                    .map(|g| g.is_empty())
-                    .unwrap_or(true);
-                if is_empty {
+                let should_exit = match runtime.active_seeders.lock() {
+                    Ok(g) => {
+                        if g.is_empty() {
+                            runtime.seeding_monitor_running.store(false, Ordering::Release);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => {
+                        runtime.seeding_monitor_running.store(false, Ordering::Release);
+                        true
+                    }
+                };
+                if should_exit {
                     break;
                 }
             }
-            runtime
-                .seeding_monitor_running
-                .store(false, Ordering::Release);
         });
     }
 
@@ -849,13 +1058,19 @@ impl TorrentRuntime {
             let _ = sess.delete(TorrentIdOrHash::Hash(hash), delete_files).await;
         }
 
-        if let Some(hash) = resolved_hash
+        if !is_ephemeral
+            && let Some(hash) = resolved_hash
             && !self.is_info_hash_still_referenced(download_id, hash)
+            && self.session.get(TorrentIdOrHash::Hash(hash)).is_none()
         {
             let bitv_file = self.session_dir.join(format!("{hash:?}.bitv"));
             let torrent_file = self.session_dir.join(format!("{hash:?}.torrent"));
             let _ = std::fs::remove_file(to_windows_extended_path(&bitv_file));
             let _ = std::fs::remove_file(to_windows_extended_path(&torrent_file));
+        }
+
+        if is_ephemeral {
+            self.maybe_teardown_idle_ephemeral_session().await;
         }
 
         Ok(())
@@ -884,6 +1099,25 @@ impl TorrentRuntime {
             let _ = tokio::time::timeout(Duration::from_millis(1500), eph.stop()).await;
         }
         let _ = tokio::time::timeout(Duration::from_millis(3000), self.session.stop()).await;
+    }
+}
+
+/// RAII guard for any in-flight magnet preview so idle `TorrentRuntime` teardown never drops
+/// `librqbit::Session` underneath an active `resolve_magnet_bytes` call.
+pub struct TorrentPreviewGuard {
+    runtime: Arc<TorrentRuntime>,
+}
+
+impl TorrentPreviewGuard {
+    pub fn acquire(runtime: Arc<TorrentRuntime>) -> Self {
+        runtime.active_previews.fetch_add(1, Ordering::AcqRel);
+        Self { runtime }
+    }
+}
+
+impl Drop for TorrentPreviewGuard {
+    fn drop(&mut self) {
+        self.runtime.active_previews.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -983,5 +1217,227 @@ mod tests {
         assert!(!should_stop_seeding(&policy, 1_000_000, 0, 0));
         assert!(!should_stop_seeding(&policy, 1_000_000, 0, 3_599_999));
         assert!(should_stop_seeding(&policy, 1_000_000, 0, 3_600_000));
+    }
+
+    #[test]
+    fn proxied_session_flags_disable_dht_listen_and_lsd() {
+        assert_eq!(
+            compute_proxied_session_flags(true, true, Some("socks5h://127.0.0.1:1080")),
+            (false, false, true)
+        );
+        assert_eq!(
+            compute_proxied_session_flags(true, true, None),
+            (true, true, false)
+        );
+        assert_eq!(
+            compute_proxied_session_flags(false, false, None),
+            (false, true, true)
+        );
+    }
+
+    #[test]
+    fn sanitize_magnet_strips_udp_trackers_and_fails_closed_without_http() {
+        let mixed = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=https%3A%2F%2Ftracker.example.com%2Fannounce";
+        let (clean, trackers) =
+            sanitize_magnet_for_socks5_proxy(mixed).expect("https tracker should succeed");
+        assert!(clean.contains("xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        assert!(!clean.contains("opentrackr"));
+        assert_eq!(
+            trackers,
+            vec!["https://tracker.example.com/announce".to_string()]
+        );
+
+        let udp_only = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce";
+        let err = sanitize_magnet_for_socks5_proxy(udp_only).expect_err("udp-only must fail");
+        assert!(matches!(err, CoreError::Proxy(_)));
+
+        let trackerless = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        let err = sanitize_magnet_for_socks5_proxy(trackerless).expect_err("trackerless must fail");
+        assert!(matches!(err, CoreError::Proxy(_)));
+    }
+
+    #[test]
+    fn sanitize_torrent_bytes_strips_udp_and_preserves_info_hash() {
+        let bstr = |s: &str| format!("{}:{s}", s.len());
+        let udp_tr = "udp://tracker.opentrackr.org:1337/announce";
+        let http_tr = "http://tracker.example.org/announce";
+        let info_dict = "d6:lengthi100e4:name4:test12:piece lengthi16384e6:pieces20:12345678901234567890e";
+        let raw_torrent = format!(
+            "d8:announce{}13:announce-listll{}el{}ee4:info{}e",
+            bstr(udp_tr),
+            bstr(udp_tr),
+            bstr(http_tr),
+            info_dict
+        );
+        let orig_bytes = Bytes::from(raw_torrent.into_bytes());
+        let orig_parsed = torrent_from_bytes(&orig_bytes).expect("orig parses");
+
+        let (sanitized, trackers) =
+            sanitize_torrent_bytes_for_socks5_proxy(&orig_bytes, &[]).expect("http tracker kept");
+        let sanitized_parsed = torrent_from_bytes(&sanitized).expect("sanitized parses");
+        assert_eq!(sanitized_parsed.info_hash, orig_parsed.info_hash);
+        assert_eq!(sanitized_parsed.iter_announce().count(), 0);
+        assert_eq!(trackers, vec![http_tr.to_string()]);
+
+        let udp_only = format!("d8:announce{}4:info{}e", bstr(udp_tr), info_dict);
+        let err = sanitize_torrent_bytes_for_socks5_proxy(&Bytes::from(udp_only.into_bytes()), &[])
+            .expect_err("udp-only torrent must fail");
+        assert!(matches!(err, CoreError::Proxy(_)));
+    }
+
+    #[tokio::test]
+    async fn torrent_runtime_socks5_disables_dht_upnp_and_rejects_mismatched_proxy() {
+        let tmp = std::env::temp_dir().join(format!("zing_socks5_rt_{}", Uuid::now_v7()));
+        let save_dir = tmp.join("dl");
+        std::fs::create_dir_all(&save_dir).expect("create save_dir");
+        let settings = TorrentSettings {
+            enable_dht: true,
+            enable_upnp: true,
+            ..TorrentSettings::default()
+        };
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
+        };
+        let shutdown = CancellationToken::new();
+        let rt = TorrentRuntime::new(
+            &tmp,
+            save_dir.clone(),
+            &settings,
+            None,
+            Some(&proxy),
+            shutdown.clone(),
+        )
+        .await
+        .expect("init socks5 runtime");
+
+        assert!(!rt.dht_enabled);
+        assert!(!rt.upnp_enabled);
+        assert_eq!(rt.socks5_proxy_url(), Some("socks5h://127.0.0.1:1080"));
+        assert!(!rt.dht_dir.exists(), "dht dir must not be created under socks5");
+
+        let mismatch = verify_runtime_proxy_matches(Some("socks5h://127.0.0.1:9050"), &rt);
+        assert!(matches!(mismatch, Err(CoreError::Proxy(_))));
+        let direct_mismatch = verify_runtime_proxy_matches(None, &rt);
+        assert!(matches!(direct_mismatch, Err(CoreError::Proxy(_))));
+        assert!(verify_runtime_proxy_matches(Some("socks5h://127.0.0.1:1080"), &rt).is_ok());
+
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn seeding_monitor_clears_running_flag_atomically_with_empty_check() {
+        let tmp = std::env::temp_dir().join(format!("zing_seeding_mon_{}", Uuid::now_v7()));
+        let save_dir = tmp.join("downloads");
+        std::fs::create_dir_all(&save_dir).expect("mkdir");
+        let settings = TorrentSettings::default();
+        let shutdown = CancellationToken::new();
+        let rt = TorrentRuntime::new(
+            &tmp,
+            save_dir.clone(),
+            &settings,
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .expect("init runtime");
+        let db = StateDb::open_with_save_dir(&tmp.join("state.db"), &save_dir).expect("open db");
+        let telemetry = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel(16);
+
+        // When active_seeders is empty, ensure_seeding_monitor starts and cleanly clears
+        // seeding_monitor_running under the active_seeders lock before exiting.
+        for _ in 0..20 {
+            {
+                let _g = rt.active_seeders.lock().expect("lock");
+                rt.ensure_seeding_monitor(db.clone(), telemetry.clone(), events_tx.clone());
+            }
+            rt.seeding_wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Wait for final monitor exit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while rt.seeding_monitor_running.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            rt.seeding_wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!rt.seeding_monitor_running.load(Ordering::Acquire));
+
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn preview_guard_tracks_active_previews_until_drop() {
+        let tmp = std::env::temp_dir().join(format!("zing_preview_guard_{}", Uuid::now_v7()));
+        let save_dir = tmp.join("downloads");
+        std::fs::create_dir_all(&save_dir).expect("mkdir");
+        let shutdown = CancellationToken::new();
+        let rt = TorrentRuntime::new(
+            &tmp,
+            save_dir,
+            &TorrentSettings::default(),
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .expect("init runtime");
+
+        assert_eq!(rt.active_preview_count(), 0);
+        {
+            let _guard = rt.begin_preview();
+            assert_eq!(rt.active_preview_count(), 1);
+            {
+                let _nested = rt.begin_preview();
+                assert_eq!(rt.active_preview_count(), 2);
+            }
+            assert_eq!(rt.active_preview_count(), 1);
+        }
+        assert_eq!(rt.active_preview_count(), 0);
+
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn update_active_seeder_policy_returns_false_when_not_seeding() {
+        let tmp = std::env::temp_dir().join(format!("zing_seeder_pol_{}", Uuid::now_v7()));
+        let save_dir = tmp.join("downloads");
+        std::fs::create_dir_all(&save_dir).expect("mkdir");
+        let shutdown = CancellationToken::new();
+        let rt = TorrentRuntime::new(
+            &tmp,
+            save_dir,
+            &TorrentSettings::default(),
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .expect("init runtime");
+
+        let updated = rt.update_active_seeder_policy(
+            Uuid::now_v7(),
+            SeedingPolicy {
+                mode: zing_ipc::SeedingMode::SeedUntilRatio,
+                ratio_limit_percent: 250,
+                time_limit_secs: 7200,
+            },
+        );
+        assert!(!updated);
+
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

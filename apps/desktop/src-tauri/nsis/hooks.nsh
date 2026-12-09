@@ -1,20 +1,29 @@
 ; Zing NSIS Installer & Uninstaller Hooks
 ; - Terminates browser-held Native Messaging host binaries (`zing-nmh.exe`, `idm-native-host.exe`)
-;   before install/upgrade/uninstall so file replacement never fails with sharing violations.
-; - Removes HKCU Native Messaging Host registry keys and `%LOCALAPPDATA%\Zing\native-messaging`
+;   and Zing-owned processes running under `$INSTDIR` or `$LOCALAPPDATA\Zing` without killing
+;   unrelated user `ffmpeg.exe` / `ffprobe.exe` / `qjs.exe` instances.
+; - Removes HKCU Native Messaging Host registry keys, Run\Zing, and `%LOCALAPPDATA%\Zing\native-messaging`
 ;   on clean uninstall (preserving user data during in-place upgrades).
 
+!macro ZING_STOP_SCOPED_PROCESSES
+  nsExec::ExecToLog `"$SYSDIR\taskkill.exe" /F /IM zing-nmh.exe /IM idm-native-host.exe`
+  System::Call `Kernel32::SetEnvironmentVariable(t "ZING_INSTDIR", t "$INSTDIR")`
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$$roots = @($$env:ZING_INSTDIR, (Join-Path $$env:LOCALAPPDATA 'Zing')) | Where-Object { $$_ } | ForEach-Object { $$_.TrimEnd('\') + '\' }; $$targets = @('zing-desktop.exe','zing.exe','idmctl.exe','zing-nmh.exe','ffmpeg.exe','ffprobe.exe','qjs.exe','yt-dlp.exe'); Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and ($$targets -contains $$_.Name.ToLowerInvariant()) -and ($$p = $$_.ExecutablePath) -and ($$roots | Where-Object { $$_.Length -gt 1 -and $$p.StartsWith($$_, [System.StringComparison]::OrdinalIgnoreCase) }) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  System::Call `Kernel32::SetEnvironmentVariable(t "ZING_INSTDIR", i 0)`
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
+  !insertmacro ZING_STOP_SCOPED_PROCESSES
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM zing-nmh.exe /IM idm-native-host.exe /IM ffmpeg.exe /IM ffprobe.exe /IM qjs.exe'
+  !insertmacro ZING_STOP_SCOPED_PROCESSES
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
-    ; Remove HKCU Native Messaging Host registrations for Chrome, Edge, Brave, and Firefox
+    ; Remove HKCU Run autostart entry and Native Messaging Host registrations
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Zing"
     DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.zing.nmh"
     DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.zing.nmh"
     DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.zing.nmh"
@@ -71,6 +80,8 @@
       Delete "$LOCALAPPDATA\Zing\bin\deno.exe"
       Delete "$LOCALAPPDATA\Zing\bin\manifest.json"
       RMDir /r "$LOCALAPPDATA\Zing\bin\ffmpeg"
+      RMDir /r "$LOCALAPPDATA\Zing\EBWebView"
+      RMDir /r "$APPDATA\com.zing.downloader"
     ${EndIf}
   ${EndIf}
 !macroend

@@ -32,7 +32,7 @@ use crate::args::{
     CliArgs, CliSubcommand, parse_category, parse_ftp_mode, parse_proxy_url, parse_rate_limit,
 };
 
-const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TORRENT_BYTES: usize = 11 * 1024 * 1024;
 #[cfg(not(feature = "in-process-engine"))]
 const COLD_START_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(feature = "in-process-engine")]
@@ -109,15 +109,21 @@ pub fn discover_desktop_binary() -> Option<PathBuf> {
 #[cfg(all(windows, not(feature = "in-process-engine")))]
 fn spawn_desktop_background(desktop_exe: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let work_dir = desktop_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
 
     Command::new(desktop_exe)
         .arg("--background")
+        .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
     Ok(())
 }
@@ -430,9 +436,13 @@ pub fn resolve_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&Path>) -> Strin
         return p.to_string();
     }
     if let Some(db) = db_arg {
-        let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+        let normalized = zing_ipc::normalize_db_path_for_pipe_hash(db);
         let mut hasher = Sha256::new();
-        hasher.update(canonical.to_string_lossy().as_bytes());
+        hasher.update(zing_ipc::current_user_sid().as_bytes());
+        hasher.update(b":");
+        hasher.update(zing_ipc::current_session_id().to_le_bytes());
+        hasher.update(b":");
+        hasher.update(normalized.as_bytes());
         let digest = hex::encode(hasher.finalize());
         return format!(r"\\.\pipe\zing.engine.db.{}", &digest[..16]);
     }
@@ -442,6 +452,17 @@ pub fn resolve_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&Path>) -> Strin
 /// Core CLI command dispatcher: connects over Named Pipe IPC, auto-spawning `zing-desktop.exe --background`
 /// when no daemon is running (or delegating `daemon` / `--daemon` to `zing-desktop.exe --daemon`).
 pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
+    execute_cli_inner(args, false).await
+}
+
+/// Test-only entrypoint allowing same-PID Cargo integration tests to connect to an in-process
+/// Named Pipe server hosted by the test runner executable.
+#[doc(hidden)]
+pub async fn execute_cli_for_test(args: CliArgs) -> Result<CliOutcome> {
+    execute_cli_inner(args, true).await
+}
+
+async fn execute_cli_inner(args: CliArgs, trust_same_process_for_test: bool) -> Result<CliOutcome> {
     if args.add_only && args.wait && !args.start_main_queue {
         bail!(
             "--wait cannot be combined with --add-only (/a) unless --start-main-queue (/s) is also specified"
@@ -494,11 +515,33 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
                 anyhow::anyhow!("failed to locate sibling zing-desktop.exe for --daemon mode")
             })?;
             let forward_args = build_daemon_forward_args(&args);
-            tokio::task::spawn_blocking(move || {
+            let shutdown_pipe = pipe_name.clone();
+            let mut relay_task = tokio::task::spawn_blocking(move || {
                 spawn_and_relay_daemon_blocking(&desktop_exe, &forward_args)
-            })
-            .await
-            .context("daemon launcher task panicked")??;
+            });
+            tokio::select! {
+                res = &mut relay_task => {
+                    res.context("daemon launcher task panicked")??;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    let client = if trust_same_process_for_test {
+                        PipeClient::new_for_test(&shutdown_pipe)
+                    } else {
+                        PipeClient::new(&shutdown_pipe)
+                    };
+                    let _ = client
+                        .call_with_timeout(
+                            ClientKind::Cli,
+                            "system.shutdown",
+                            json!({}),
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    if let Ok(joined) = tokio::time::timeout(Duration::from_secs(5), relay_task).await {
+                        let _ = joined;
+                    }
+                }
+            }
             return Ok(CliOutcome::DaemonExited);
         }
     }
@@ -519,12 +562,19 @@ pub async fn execute_cli(args: CliArgs) -> Result<CliOutcome> {
         && args.limit.is_none()
         && args.quit_after_done;
 
+    let is_custom_target = args.pipe_name.is_some() || args.db_path.is_some();
     let route = resolve_execution_route(
         &mutex_name,
         &pipe_name,
-        !is_standalone_quit,
+        !is_standalone_quit && !is_custom_target,
+        trust_same_process_for_test,
     )
     .await?;
+    if is_custom_target && !is_standalone_quit && matches!(route, ExecutionRoute::NoOp) {
+        bail!(
+            "Custom Zing daemon pipe '{pipe_name}' is not reachable (start `zing daemon` with matching --pipe/--db first)"
+        );
+    }
 
     #[cfg(feature = "in-process-engine")]
     let db_path = args.db_path.clone().unwrap_or_else(default_db_path);
@@ -1049,8 +1099,13 @@ async fn resolve_execution_route(
     mutex_name: &str,
     pipe_name: &str,
     _auto_spawn_if_missing: bool,
+    trust_same_process_for_test: bool,
 ) -> Result<ExecutionRoute> {
-    let ipc_client = PipeClient::new(pipe_name);
+    let ipc_client = if trust_same_process_for_test {
+        PipeClient::new_for_test(pipe_name)
+    } else {
+        PipeClient::new(pipe_name)
+    };
     let retry_timeout = DAEMON_CONNECT_RETRY_TIMEOUT;
 
     match SingleInstanceGuard::acquire(mutex_name) {
@@ -1102,8 +1157,13 @@ async fn resolve_execution_route(
     mutex_name: &str,
     pipe_name: &str,
     auto_spawn_if_missing: bool,
+    trust_same_process_for_test: bool,
 ) -> Result<ExecutionRoute> {
-    let ipc_client = PipeClient::new(pipe_name);
+    let ipc_client = if trust_same_process_for_test {
+        PipeClient::new_for_test(pipe_name)
+    } else {
+        PipeClient::new(pipe_name)
+    };
     let mut spawned = false;
     let mut deadline = tokio::time::Instant::now() + COLD_START_TIMEOUT;
     let mut backoff_ms = 20u64;
@@ -1252,6 +1312,13 @@ fn read_local_torrent_b64(path: &Path) -> Result<(String, String)> {
         .unwrap_or("download.torrent")
         .replace(['\\', '/', '\0'], "_");
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if b64.len() + 4096 >= zing_ipc::MAX_FRAME_BYTES {
+        bail!(
+            "encoded .torrent payload exceeds {} MiB IPC frame limit: '{}'",
+            zing_ipc::MAX_FRAME_BYTES / (1024 * 1024),
+            path.display()
+        );
+    }
     Ok((name, b64))
 }
 
@@ -1266,13 +1333,28 @@ fn looks_like_remote_or_magnet(raw: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("torrent://"))
 }
 
+fn looks_like_local_torrent_file(path: &Path, trimmed: &str) -> bool {
+    if trimmed.to_ascii_lowercase().ends_with(".torrent") {
+        return true;
+    }
+    if !path.is_file() {
+        return false;
+    }
+    // Only treat an extensionless/renamed local file as a `.torrent` if it starts with a bencode dict (`d`).
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut first = [0u8; 1];
+    std::io::Read::read_exact(&mut f, &mut first).is_ok() && first[0] == b'd'
+}
+
 fn resolve_torrent_add_input(raw: &str) -> Result<(String, Option<String>)> {
     let trimmed = raw.trim();
     if looks_like_remote_or_magnet(trimmed) {
         return Ok((trimmed.to_string(), None));
     }
     let path = Path::new(trimmed);
-    if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
+    if looks_like_local_torrent_file(path, trimmed) {
         let (name, b64) = read_local_torrent_b64(path)?;
         return Ok((format!("torrent://local/{name}"), Some(b64)));
     }
@@ -1285,7 +1367,7 @@ fn read_torrent_preview_input(raw: &str) -> Result<(Option<String>, Option<Strin
         return Ok((Some(trimmed.to_string()), None));
     }
     let path = Path::new(trimmed);
-    if path.is_file() || trimmed.to_ascii_lowercase().ends_with(".torrent") {
+    if looks_like_local_torrent_file(path, trimmed) {
         let (_name, b64) = read_local_torrent_b64(path)?;
         return Ok((None, Some(b64)));
     }
@@ -1384,6 +1466,31 @@ mod tests {
     }
 
     #[test]
+    fn resolve_pipe_name_is_stable_before_and_after_db_file_creation() {
+        let tmp = TempDir::new().expect("tmp");
+        let fresh_db = tmp.path().join("fresh_state.db");
+        let before = resolve_pipe_name(None, Some(&fresh_db));
+        std::fs::write(&fresh_db, b"").expect("create db");
+        let after = resolve_pipe_name(None, Some(&fresh_db));
+        assert_eq!(before, after);
+        assert!(before.starts_with(r"\\.\pipe\zing.engine.db."));
+    }
+
+    #[test]
+    fn read_local_torrent_b64_caps_size_within_ipc_frame_limit() {
+        let tmp = TempDir::new().expect("tmp");
+        let small = tmp.path().join("small.torrent");
+        std::fs::write(&small, vec![0x61u8; 1024]).expect("write small");
+        let (_, b64) = read_local_torrent_b64(&small).expect("small torrent");
+        assert!(b64.len() + 4096 < zing_ipc::MAX_FRAME_BYTES);
+
+        let huge = tmp.path().join("huge.torrent");
+        let f = std::fs::File::create(&huge).expect("create huge");
+        f.set_len((MAX_TORRENT_BYTES as u64) + 1).expect("set_len");
+        assert!(read_local_torrent_b64(&huge).is_err());
+    }
+
+    #[test]
     fn discovers_desktop_binary_in_flat_dev_and_packaged_bin_layouts() {
         let tmp = TempDir::new().expect("tmp");
         let flat_dir = tmp.path().join("flat");
@@ -1441,5 +1548,17 @@ mod tests {
             .expect("spawn child");
         let _job = KillOnCloseJob::create_and_assign(&child).expect("assign job");
         assert!(child.wait().expect("wait child").success());
+    }
+
+    #[test]
+    fn looks_like_local_torrent_file_ignores_plain_text_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, b"hello world").expect("write txt");
+        assert!(!looks_like_local_torrent_file(&txt, &txt.to_string_lossy()));
+
+        let tor = dir.path().join("linux.torrent");
+        std::fs::write(&tor, b"d4:infod4:name4:teste").expect("write tor");
+        assert!(looks_like_local_torrent_file(&tor, &tor.to_string_lossy()));
     }
 }

@@ -1,14 +1,16 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use futures_util::StreamExt;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use zing_core::net::proxy::{
-    build_http_client_no_redirect_with_proxy, build_http_client_with_proxy_and_roots,
-    expand_proxy_candidates,
+    build_http_client_no_redirect_with_proxy, expand_proxy_candidates,
 };
 use zing_ipc::ProxyConfig;
 
@@ -19,6 +21,161 @@ const GITHUB_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/dxniyvl/Zing/rele
 const GITHUB_RELEASE_TAG_BASE: &str = "https://github.com/dxniyvl/Zing/releases/tag/";
 const MAX_CHECKSUM_DOC_BYTES: usize = 64 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UPDATE_REDIRECTS: usize = 5;
+const PINNED_RELEASE_PUBKEY_B64: Option<&str> = option_env!("ZING_UPDATE_PUBKEY_B64");
+
+pub(crate) fn verify_ed25519_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    let pubkey = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("invalid pinned update public key: {e}"))?;
+    if pubkey.len() != 32 {
+        return Err("invalid pinned update public key length".to_string());
+    }
+
+    let trimmed_sig = sig_text.trim();
+    let sig_bytes = if trimmed_sig.len() == 128 && trimmed_sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed_sig).map_err(|e| format!("invalid hex update signature: {e}"))?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(trimmed_sig)
+            .map_err(|e| format!("invalid base64 update signature: {e}"))?
+    };
+    if sig_bytes.len() != 64 {
+        return Err("invalid update manifest signature length".to_string());
+    }
+
+    UnparsedPublicKey::new(&ED25519, &pubkey)
+        .verify(manifest_bytes, &sig_bytes)
+        .map_err(|_| "update manifest Ed25519 signature verification failed".to_string())
+}
+
+/// Re-opens `path` read-only with `FILE_SHARE_READ` (blocking concurrent writers/replacers on
+/// Windows), streams SHA-256 directly from the locked handle, and returns the open handle so
+/// callers can hold it across installer launch to prevent TOCTOU swaps.
+pub fn reverify_and_lock_installer(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<std::fs::File, String> {
+    shell::reject_unc_path(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ (0x1): allow child installer/msiexec reads, block concurrent writes/deletes.
+        opts.share_mode(1);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to lock verified installer: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading installer for SHA-256 re-verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(format!(
+            "installer SHA-256 re-verification failed before launch (expected {expected_sha256}, got {actual})"
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn is_allowed_update_asset_url(url: &Url) -> bool {
+    if !url.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
+enum RedirectFetchError {
+    Transport(String),
+    Policy(String),
+}
+
+async fn get_following_allowed_redirects<F>(
+    client: &reqwest::Client,
+    initial_url: &str,
+    timeout: Duration,
+    mut is_allowed_hop: F,
+) -> Result<reqwest::Response, RedirectFetchError>
+where
+    F: FnMut(&Url) -> bool,
+{
+    let mut current = Url::parse(initial_url)
+        .map_err(|e| RedirectFetchError::Policy(format!("invalid update URL: {e}")))?;
+
+    for hops in 0..=MAX_UPDATE_REDIRECTS {
+        let resp = client
+            .get(current.clone())
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| RedirectFetchError::Transport(e.to_string()))?;
+
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hops == MAX_UPDATE_REDIRECTS {
+                return Err(RedirectFetchError::Policy(
+                    "too many update redirects".to_string(),
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    RedirectFetchError::Policy(
+                        "missing Location header on update redirect".to_string(),
+                    )
+                })?;
+            let next = current.join(location.trim()).map_err(|e| {
+                RedirectFetchError::Policy(format!("invalid update redirect Location: {e}"))
+            })?;
+            if !is_allowed_hop(&next) {
+                return Err(RedirectFetchError::Policy(format!(
+                    "refused update redirect to disallowed target '{}'",
+                    next.host_str().unwrap_or("<unknown>")
+                )));
+            }
+            drop(resp);
+            current = next;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err(RedirectFetchError::Policy(
+        "too many update redirects".to_string(),
+    ))
+}
 
 /// Metadata describing a newer Zing GitHub Release discovered on launch or manual check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,49 +588,77 @@ pub(crate) fn parse_nsis_installer_from_sha256sums(body: &str) -> Option<(String
     parse_update_asset_from_sha256sums(body, UpdatePackageKind::Nsis)
 }
 
+async fn fetch_bounded_doc(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, RedirectFetchError> {
+    let resp = get_following_allowed_redirects(
+        client,
+        url,
+        Duration::from_secs(10),
+        is_allowed_update_asset_url,
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return Ok(None);
+        };
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
 async fn fetch_checksum_manifest(
     proxy: Option<&ProxyConfig>,
     tag: &str,
     kind: UpdatePackageKind,
 ) -> Option<(String, String)> {
     let checksum_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag}/SHA256SUMS.txt");
+    let sig_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag}/SHA256SUMS.txt.sig");
     for cand_proxy in expand_proxy_candidates(proxy) {
-        let Ok(client) = build_http_client_with_proxy_and_roots(cand_proxy.as_ref(), &[]) else {
+        let Ok(client) = build_http_client_no_redirect_with_proxy(cand_proxy.as_ref()) else {
             continue;
         };
-        let Ok(resp) = client
-            .get(&checksum_url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        else {
-            continue;
+        let bytes = match fetch_bounded_doc(&client, &checksum_url, MAX_CHECKSUM_DOC_BYTES).await {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(RedirectFetchError::Policy(_)) => return None,
+            Err(RedirectFetchError::Transport(_)) => continue,
         };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Some(len) = resp.content_length()
-            && len > MAX_CHECKSUM_DOC_BYTES as u64
-        {
-            continue;
-        }
-
-        let mut bytes = Vec::new();
-        let mut stream = resp.bytes_stream();
-        let mut read_ok = true;
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else {
-                read_ok = false;
-                break;
+        if let Some(pubkey_b64) = PINNED_RELEASE_PUBKEY_B64.map(str::trim).filter(|s| !s.is_empty()) {
+            let sig_bytes = match fetch_bounded_doc(&client, &sig_url, 4096).await {
+                Ok(Some(b)) => b,
+                Ok(None) => return None,
+                Err(RedirectFetchError::Policy(_)) => return None,
+                Err(RedirectFetchError::Transport(_)) => continue,
             };
-            if bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUM_DOC_BYTES {
-                read_ok = false;
-                break;
+            let Ok(sig_text) = String::from_utf8(sig_bytes) else {
+                return None;
+            };
+            if verify_ed25519_manifest_signature(&bytes, &sig_text, pubkey_b64).is_err() {
+                return None;
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !read_ok {
-            continue;
+        } else {
+            tracing::warn!(
+                "ZING_UPDATE_PUBKEY_B64 not embedded at build time; auto-update manifest signature verification is disabled"
+            );
+            if matches!(option_env!("ZING_REQUIRE_SIGNED_UPDATES"), Some("1" | "true")) {
+                return None;
+            }
         }
         let Ok(body) = String::from_utf8(bytes) else {
             continue;
@@ -586,12 +771,40 @@ pub async fn check_latest_release(
 /// Downloads the release package (NSIS `.exe`, MSI `.msi`, or Portable `.zip`) into `download_dir`,
 /// verifies SHA-256 against `info.installer_sha256` (or fetches `SHA256SUMS.txt` if missing), and
 /// returns the finalized local file path.
+/// Downloads the update package to `download_dir`, verifies its SHA-256 against `SHA256SUMS.txt`,
+/// and returns `(verified_path, expected_sha256)`.
+pub async fn download_and_verify_installer_with_digest<F>(
+    info: &AppUpdateInfo,
+    download_dir: &Path,
+    proxy: Option<&ProxyConfig>,
+    mut on_progress: F,
+) -> Result<(PathBuf, String), String>
+where
+    F: FnMut(AppUpdateProgress),
+{
+    download_and_verify_installer_inner(info, download_dir, proxy, &mut on_progress).await
+}
+
 pub async fn download_and_verify_installer<F>(
     info: &AppUpdateInfo,
     download_dir: &Path,
     proxy: Option<&ProxyConfig>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
+where
+    F: FnMut(AppUpdateProgress),
+{
+    download_and_verify_installer_inner(info, download_dir, proxy, &mut on_progress)
+        .await
+        .map(|(path, _)| path)
+}
+
+async fn download_and_verify_installer_inner<F>(
+    info: &AppUpdateInfo,
+    download_dir: &Path,
+    proxy: Option<&ProxyConfig>,
+    on_progress: &mut F,
+) -> Result<(PathBuf, String), String>
 where
     F: FnMut(AppUpdateProgress),
 {
@@ -643,25 +856,30 @@ where
     let mut resp_opt = None;
     let mut last_err: Option<String> = None;
     for cand_proxy in expand_proxy_candidates(proxy) {
-        let client = match build_http_client_with_proxy_and_roots(cand_proxy.as_ref(), &[]) {
+        let client = match build_http_client_no_redirect_with_proxy(cand_proxy.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 last_err = Some(e.to_string());
                 continue;
             }
         };
-        match client
-            .get(installer_url)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
+        match get_following_allowed_redirects(
+            &client,
+            installer_url,
+            Duration::from_secs(300),
+            is_allowed_update_asset_url,
+        )
+        .await
         {
             Ok(r) => {
                 resp_opt = Some(r);
                 break;
             }
-            Err(e) => {
-                last_err = Some(format!("failed to download update installer: {e}"));
+            Err(RedirectFetchError::Policy(msg)) => {
+                return Err(msg);
+            }
+            Err(RedirectFetchError::Transport(msg)) => {
+                last_err = Some(format!("failed to download update installer: {msg}"));
             }
         }
     }
@@ -768,27 +986,30 @@ where
         .await
         .map_err(|e| format!("failed finalizing verified installer: {e}"))?;
 
-    Ok(final_path)
+    Ok((final_path, expected_sha256))
 }
 
-/// Removes leftover `Zing_*_x64-setup.exe` and `.part` staging files from `<data_dir>/tmp`.
+/// Removes leftover `Zing_*_x64-setup.exe` and `.part` staging files from `<data_dir>/updates`
+/// and legacy `<data_dir>/tmp`.
 pub fn cleanup_stale_installers(data_dir: &Path) {
-    let tmp_dir = data_dir.join("tmp");
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    for dir_name in ["updates", "tmp"] {
+        let dir = data_dir.join(dir_name);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let lower = name.to_ascii_lowercase();
-        let clean_name = lower.strip_suffix(".part").unwrap_or(&lower);
-        if is_safe_nsis_filename(clean_name) || is_safe_msi_filename(clean_name) {
-            let _ = std::fs::remove_file(path);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let clean_name = lower.strip_suffix(".part").unwrap_or(&lower);
+            if is_safe_nsis_filename(clean_name) || is_safe_msi_filename(clean_name) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -947,6 +1168,184 @@ d94b536df90c4c4d8d1b878e1e4f5cf2c830c2445c33206daf2f322bc9a7d7dd  Zing_1.2.12_x6
             .await
             .expect_err("must refuse unverified installer");
         assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_asset_url_allowlist_permits_github_cdn_and_rejects_downgrade_or_foreign_hosts() {
+        for allowed in [
+            "https://github.com/dxniyvl/Zing/releases/download/v1.2.20/SHA256SUMS.txt",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/abc",
+            "https://github-releases.githubusercontent.com/12345/abc",
+        ] {
+            let url = Url::parse(allowed).expect("valid url");
+            assert!(is_allowed_update_asset_url(&url), "should allow {allowed}");
+        }
+
+        for rejected in [
+            "http://github.com/dxniyvl/Zing/releases/download/v1.2.20/SHA256SUMS.txt",
+            "https://objects.githubusercontent.com.evil.example/payload",
+            "https://evil.example/payload",
+            "https://user:pass@objects.githubusercontent.com/payload",
+        ] {
+            let url = Url::parse(rejected).expect("valid url");
+            assert!(!is_allowed_update_asset_url(&url), "should reject {rejected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_following_allowed_redirects_follows_cross_origin_302_and_blocks_disallowed_targets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_one_shot(response: &'static str) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            addr
+        }
+
+        let origin2 = spawn_one_shot(
+            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nverified-body",
+        )
+        .await;
+        let redir_resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/payload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                origin2.port()
+            )
+            .into_boxed_str(),
+        );
+        let origin1 = spawn_one_shot(redir_resp).await;
+        let client = build_http_client_no_redirect_with_proxy(None).expect("client");
+
+        let start_url = format!("http://127.0.0.1:{}/start", origin1.port());
+        let allowed_port = origin2.port();
+        let resp = get_following_allowed_redirects(
+            &client,
+            &start_url,
+            Duration::from_secs(5),
+            |u| u.port() == Some(allowed_port),
+        )
+        .await
+        .ok()
+        .expect("should follow cross-origin 302 to allowed target");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.expect("body");
+        assert_eq!(body, "verified-body");
+
+        let err = match get_following_allowed_redirects(
+            &client,
+            &start_url,
+            Duration::from_secs(5),
+            |_| false,
+        )
+        .await
+        {
+            Ok(_) => panic!("disallowed redirect must be rejected"),
+            Err(e) => e,
+        };
+        match err {
+            RedirectFetchError::Policy(msg) => {
+                assert!(msg.contains("refused update redirect"), "msg={msg}");
+            }
+            RedirectFetchError::Transport(msg) => panic!("expected Policy, got Transport: {msg}"),
+        }
+
+        // Self-redirect loop must abort after MAX_UPDATE_REDIRECTS
+        let loop_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loop");
+        let loop_addr = loop_listener.local_addr().expect("loop addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = loop_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    loop_addr.port()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let loop_url = format!("http://127.0.0.1:{}/loop", loop_addr.port());
+        let loop_err = match get_following_allowed_redirects(
+            &client,
+            &loop_url,
+            Duration::from_secs(5),
+            |_| true,
+        )
+        .await
+        {
+            Ok(_) => panic!("redirect loop must fail"),
+            Err(e) => e,
+        };
+        match loop_err {
+            RedirectFetchError::Policy(msg) => {
+                assert!(msg.contains("too many update redirects"), "msg={msg}");
+            }
+            RedirectFetchError::Transport(msg) => panic!("expected Policy, got Transport: {msg}"),
+        }
+    }
+
+    #[test]
+    fn ed25519_manifest_signature_fails_closed_on_tampered_or_malformed_input() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("from_pkcs8");
+        let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+
+        let manifest = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Zing_1.2.20_x64-setup.exe\n";
+        let sig = pair.sign(manifest);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        let sig_hex = hex::encode(sig.as_ref());
+
+        assert!(verify_ed25519_manifest_signature(manifest, &sig_b64, &pubkey_b64).is_ok());
+        assert!(verify_ed25519_manifest_signature(manifest, &sig_hex, &pubkey_b64).is_ok());
+
+        let tampered = b"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  Zing_1.2.20_x64-setup.exe\n";
+        assert!(verify_ed25519_manifest_signature(tampered, &sig_b64, &pubkey_b64).is_err());
+        assert!(verify_ed25519_manifest_signature(manifest, "", &pubkey_b64).is_err());
+        assert!(verify_ed25519_manifest_signature(manifest, "not-valid-sig", &pubkey_b64).is_err());
+    }
+
+    #[test]
+    fn reverify_and_lock_installer_verifies_digest_and_blocks_concurrent_writers() {
+        let tmp = std::env::temp_dir().join(format!("zing_reverify_lock_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let exe_path = tmp.join("Zing_1.2.20_x64-setup.exe");
+        let payload = b"MZ-verified-installer-payload";
+        std::fs::write(&exe_path, payload).expect("write");
+        let expected_sha = hex::encode(Sha256::digest(payload));
+
+        assert!(reverify_and_lock_installer(&exe_path, &"0".repeat(64)).is_err());
+
+        let locked = reverify_and_lock_installer(&exe_path, &expected_sha).expect("lock ok");
+        #[cfg(windows)]
+        {
+            // While `locked` (FILE_SHARE_READ only) is held, opening for write must fail.
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&exe_path)
+                    .is_err(),
+                "concurrent writer must be blocked while installer lock handle is held"
+            );
+        }
+        drop(locked);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

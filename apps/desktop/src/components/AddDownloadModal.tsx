@@ -248,6 +248,8 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
 
   const probeSeqRef = React.useRef(0);
 
+  const isEphemeral = Boolean(initialPrompt?.ephemeral_session);
+
   const runProbe = async (
     targetUrl: string,
     opts?: { focusTrim?: boolean; sessionToken?: string | null }
@@ -256,7 +258,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     if (!trimmed) return;
     if (isTorrentUrlOrMagnet(trimmed)) {
       onClose();
-      onOpenTorrentPreview({ input: trimmed });
+      onOpenTorrentPreview({ input: trimmed, ephemeral_session: isEphemeral });
       return;
     }
     const seq = ++probeSeqRef.current;
@@ -268,16 +270,23 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     setSelectedPlaylistIndices(new Set());
     try {
       if (looksLikePlaylistUrl(trimmed)) {
-        const pl = await api.probeMediaPlaylist(trimmed);
+        const pl = await api.probeMediaPlaylist(trimmed, isEphemeral);
         if (seq !== probeSeqRef.current) return;
         setPlaylist(pl);
         setSelectedPlaylistIndices(new Set(pl.entries.map((e) => e.index)));
         setCategory("video");
       } else if (looksLikeMediaManifestUrl(trimmed)) {
+        const effectiveToken =
+          opts?.sessionToken !== undefined
+            ? opts.sessionToken
+            : initialPrompt?.url && trimmed === initialPrompt.url.trim()
+              ? (initialPrompt.session_token ?? null)
+              : null;
         const manifest = await api.probeMediaManifest(
           trimmed,
           undefined,
-          opts?.sessionToken ?? null
+          effectiveToken,
+          isEphemeral
         );
         if (seq !== probeSeqRef.current) return;
         applyManifest(manifest, Boolean(opts?.focusTrim));
@@ -327,13 +336,17 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
 
   const browseFolder = async () => {
     if (!isTauriRuntime()) return;
-    const picked = await openDialog({
-      directory: true,
-      multiple: false,
-      defaultPath: saveDir || undefined,
-    });
-    if (typeof picked === "string" && picked.trim()) {
-      setSaveDir(picked);
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: saveDir || undefined,
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        setSaveDir(picked);
+      }
+    } catch (err) {
+      setError(String(err));
     }
   };
 
@@ -345,7 +358,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     }
     if (isTorrentUrlOrMagnet(trimmed)) {
       onClose();
-      onOpenTorrentPreview({ input: trimmed });
+      onOpenTorrentPreview({ input: trimmed, ephemeral_session: isEphemeral });
       return;
     }
     if (mediaManifest?.drm_protected) {
@@ -377,6 +390,8 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
           start_mode: "queue",
           max_connections: connections,
           conflict_policy: conflictPolicy,
+          ephemeral_session: isEphemeral,
+          ...(initialPrompt?.session_token ? { session_token: initialPrompt.session_token } : {}),
           media_selection: {
             stream_key: entry.id,
             video_variant_id: null,
@@ -514,7 +529,11 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                 onPaste={(e) => {
                   const pasted = e.clipboardData.getData("text").trim();
                   if (pasted && (isTorrentUrlOrMagnet(pasted) || /^https?:|^ftps?:/i.test(pasted))) {
-                    setTimeout(() => runProbe(pasted), 30);
+                    const token =
+                      initialPrompt?.url && pasted === initialPrompt.url.trim()
+                        ? (initialPrompt.session_token ?? null)
+                        : null;
+                    setTimeout(() => runProbe(pasted, { sessionToken: token }), 30);
                   }
                 }}
                 placeholder={t("addModal.urlPlaceholder")}
@@ -523,7 +542,14 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={probing || !url.trim()}
-                onClick={() => runProbe(url)}
+                onClick={() =>
+                  runProbe(url, {
+                    sessionToken:
+                      initialPrompt?.url && url.trim() === initialPrompt.url.trim()
+                        ? (initialPrompt.session_token ?? null)
+                        : null,
+                  })
+                }
                 className="flex h-[34px] items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] disabled:opacity-45"
               >
                 {probing ? (
@@ -796,7 +822,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
                               const leftPct = (curStart / totalDur) * 100;
                               const rightPct = (curEnd / totalDur) * 100;
                               return (
-                                <div className="px-0.5 pt-1">
+                                <div dir="ltr" className="px-0.5 pt-1">
                                   <div className="relative h-5 flex items-center">
                                     <div className="h-1.5 w-full rounded-full bg-[var(--border-strong)]" />
                                     <div

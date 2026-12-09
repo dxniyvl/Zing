@@ -269,7 +269,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
 
         <div className="flex min-h-0 flex-1">
           {/* Queue list */}
-          <div className="w-[196px] shrink-0 border-r border-[var(--border-subtle)] p-3">
+          <div className="w-[196px] shrink-0 border-e border-[var(--border-subtle)] p-3">
             <div className="space-y-1">
               {queues.map((q) => {
                 const active = q.id === selectedId;
@@ -278,7 +278,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                     key={q.id}
                     type="button"
                     onClick={() => selectQueue(q)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[12px] font-medium transition-colors ${
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-start text-[12px] font-medium transition-colors ${
                       active
                         ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--surface-row-hover)]"

@@ -175,16 +175,25 @@ pub async fn fetch_torrent_bytes_from_url(
         )));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CoreError::TorrentMetadata(format!("failed reading .torrent body: {e}")))?;
-    if bytes.len() > MAX_TORRENT_BYTES {
-        return Err(CoreError::TorrentMetadata(format!(
-            ".torrent file exceeds maximum allowed size ({MAX_TORRENT_BYTES} bytes)"
-        )));
+    use futures_util::StreamExt as _;
+    let mut buf = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(MAX_TORRENT_BYTES))
+            .unwrap_or(64 * 1024),
+    );
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            CoreError::TorrentMetadata(format!("failed reading .torrent body: {e}"))
+        })?;
+        if buf.len().saturating_add(chunk.len()) > MAX_TORRENT_BYTES {
+            return Err(CoreError::TorrentMetadata(format!(
+                ".torrent file exceeds maximum allowed size ({MAX_TORRENT_BYTES} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok(Bytes::from(buf))
 }
 
 /// Resolves BEP-9 magnet metadata via `TorrentRuntime` using `list_only: true` and a 45s timeout.
@@ -205,13 +214,18 @@ pub async fn resolve_magnet_bytes(
         ));
     }
 
-    let extra_trackers = parsed_magnet.trackers.clone();
+    let (effective_magnet, extra_trackers) = if runtime.socks5_proxy_url().is_some() {
+        crate::torrent::runtime::sanitize_magnet_for_socks5_proxy(magnet_uri)?
+    } else {
+        (magnet_uri.to_string(), parsed_magnet.trackers.clone())
+    };
     let opts = AddTorrentOptions {
         list_only: true,
         paused: false,
         ..Default::default()
     };
 
+    let _preview_guard = runtime.begin_preview();
     let (session, eph_guard) = if ephemeral {
         let guard = runtime.begin_ephemeral_preview();
         let sess = runtime.ephemeral_session().await?;
@@ -220,7 +234,7 @@ pub async fn resolve_magnet_bytes(
         (runtime.session().clone(), None)
     };
 
-    let add_fut = session.add_torrent(AddTorrent::from_url(magnet_uri), Some(opts));
+    let add_fut = session.add_torrent(AddTorrent::from_url(&effective_magnet), Some(opts));
     let timeout_res = tokio::time::timeout(MAGNET_METADATA_TIMEOUT, add_fut).await;
     if let Some(guard) = eph_guard {
         guard.finish().await;
@@ -406,8 +420,13 @@ pub async fn preview_torrent(
         })?;
 
     if is_magnet_uri(raw_input) {
-        crate::torrent::runtime::resolve_torrent_socks5_proxy_url(proxy)?;
+        let eff_proxy_url =
+            crate::torrent::runtime::resolve_torrent_socks5_proxy_url(proxy)?;
         let runtime = ensure_runtime.await?;
+        crate::torrent::runtime::verify_runtime_proxy_matches(
+            eff_proxy_url.as_deref(),
+            &runtime,
+        )?;
         let (bytes, extra_trackers) =
             resolve_magnet_bytes(&runtime, raw_input, ephemeral).await?;
         return build_preview_from_bytes(

@@ -43,6 +43,10 @@ foreach ($pkgRel in @("apps\desktop\package.json", "apps\extension\package.json"
         throw "Version mismatch: $pkgRel ($($subPkg.version)) != root package.json ($Version)"
     }
 }
+$ManifestFactoryText = Get-Content (Join-Path $Root "apps\extension\src\shared\manifest-factory.mjs") -Raw
+if ($ManifestFactoryText -notmatch "version:\s*`"$([regex]::Escape($Version))`"") {
+    throw "Version mismatch: apps\extension\src\shared\manifest-factory.mjs does not match package.json ($Version)"
+}
 
 if (-not $SkipFrontendBuild) {
     Write-Host "==> Building TypeScript desktop UI & browser extensions..." -ForegroundColor Cyan
@@ -69,6 +73,7 @@ if (-not $SkipRustBuild) {
 # Stage bundled sidecar executables & browser extension assets
 Write-Host "==> Staging companion binaries and extension assets..." -ForegroundColor Cyan
 if (Test-Path $StageRoot) { Remove-Item $StageRoot -Recurse -Force }
+try {
 $StageBin = Join-Path $StageRoot "bin"
 $StageExt = Join-Path $StageRoot "extension"
 New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
@@ -84,6 +89,11 @@ foreach ($bin in $CompanionBins) {
         throw "Expected release binary not found: $src"
     }
     Copy-Item $src (Join-Path $StageBin $bin) -Force
+}
+if (Test-Path (Join-Path $Root "LICENSE")) {
+    Copy-Item (Join-Path $Root "LICENSE") (Join-Path $StageRoot "LICENSE") -Force
+} else {
+    throw "Required root LICENSE not found at $(Join-Path $Root 'LICENSE')"
 }
 if (Test-Path (Join-Path $Root "NOTICE.txt")) {
     Copy-Item (Join-Path $Root "NOTICE.txt") (Join-Path $StageRoot "NOTICE.txt") -Force
@@ -107,6 +117,16 @@ foreach ($requiredTool in @("ffmpeg.exe", "ffprobe.exe", "qjs.exe")) {
         throw "Required bundled media tool missing: $reqPath"
     }
 }
+foreach ($dllPattern in @("avcodec-*.dll", "avfilter-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll")) {
+    if (-not (Get-ChildItem -Path $BundledResourcesTools -Filter $dllPattern -File -ErrorAction SilentlyContinue)) {
+        throw "Required FFmpeg LGPL DLL matching '$dllPattern' missing in $BundledResourcesTools"
+    }
+}
+foreach ($toolDoc in @("COPYING.LGPLv2.1", "COPYING.libvpx", "COPYING.dav1d", "NOTICE.txt")) {
+    if (-not (Test-Path (Join-Path $BundledResourcesTools $toolDoc))) {
+        throw "Required media tools license/notice file missing: $toolDoc in $BundledResourcesTools"
+    }
+}
 $ForbiddenBundledArchives = Get-ChildItem -Path (Join-Path $Root "apps\desktop\src-tauri") -Recurse -File -Include "*.tar.xz", "*.tar.gz" -ErrorAction SilentlyContinue
 if ($ForbiddenBundledArchives) {
     $badArchives = ($ForbiddenBundledArchives | ForEach-Object { $_.FullName }) -join ", "
@@ -124,6 +144,14 @@ foreach ($browser in @("chrome", "firefox")) {
     $srcExt = Join-Path $ExtDist $browser
     if (-not (Test-Path $srcExt)) {
         throw "Expected built browser extension not found: $srcExt"
+    }
+    $builtManifestPath = Join-Path $srcExt "manifest.json"
+    if (-not (Test-Path $builtManifestPath)) {
+        throw "Built extension manifest missing: $builtManifestPath"
+    }
+    $builtManifest = Get-Content $builtManifestPath -Raw | ConvertFrom-Json
+    if ($builtManifest.version -ne $Version) {
+        throw "Built extension manifest version mismatch ($browser): $($builtManifest.version) != $Version"
     }
     Copy-Item $srcExt (Join-Path $StageExt $browser) -Recurse -Force
 }
@@ -220,11 +248,12 @@ Copy-Item $FirefoxXpiStage (Join-Path $PortableDir "extension\zing-extension-fir
 if (Test-Path (Join-Path $Root "README.md")) {
     Copy-Item (Join-Path $Root "README.md") (Join-Path $PortableDir "README.md") -Force
 }
+Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE") -Force
 Copy-Item (Join-Path $Root "NOTICE.txt") (Join-Path $PortableDir "NOTICE.txt") -Force
 # Portable marker instructs zing-desktop.exe to store state.db & logs in .\data\
 Set-Content -Path (Join-Path $PortableDir "portable.marker") -Value "portable=true" -Encoding Ascii
 
-Compress-Archive -Path "$PortableDir\*" -DestinationPath $PortableZip -CompressionLevel Optimal
+New-ForwardSlashZip -SourceDir $PortableDir -DestinationPath $PortableZip
 Remove-Item $PortableDir -Recurse -Force
 Write-Host "    Portable archive ready: $PortableZip" -ForegroundColor Green
 
@@ -260,9 +289,21 @@ if (-not $PortableOnly) {
     Copy-Item $NsisExe.FullName (Join-Path $DistDir $NsisExe.Name) -Force
     Copy-Item $WixMsi.FullName (Join-Path $DistDir $WixMsi.Name) -Force
 }
+} finally {
+    if (Test-Path $StageRoot) { Remove-Item $StageRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
-# Generate SHA256SUMS.txt covering all staged release artifacts in dist\
-$ReleaseFiles = Get-ChildItem -Path $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+# Generate SHA256SUMS.txt covering strictly current-version release artifacts in dist\
+$EscVer = [regex]::Escape($Version)
+$ReleaseFiles = Get-ChildItem -Path $DistDir -File | Where-Object {
+    $_.Name -ne "SHA256SUMS.txt" -and (
+        $_.Name -eq "Zing-Extension-v$Version-chrome.zip" -or
+        $_.Name -eq "Zing-Extension-v$Version-firefox.xpi" -or
+        $_.Name -eq "Zing-v$Version-windows-x64-portable.zip" -or
+        $_.Name -eq "Zing_${Version}_x64.msix" -or
+        $_.Name -match "_$EscVer.*\.(exe|msi)$"
+    )
+} | Sort-Object Name
 if ($ReleaseFiles) {
     $ShaLines = foreach ($f in $ReleaseFiles) {
         $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -270,6 +311,9 @@ if ($ReleaseFiles) {
     }
     Set-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value $ShaLines -Encoding Ascii
     Write-Host "    SHA256SUMS.txt updated ($(@($ReleaseFiles).Count) artifacts)" -ForegroundColor Green
+    if (-not [string]::IsNullOrWhiteSpace($env:ZING_UPDATE_PUBKEY_B64) -and -not (Test-Path (Join-Path $DistDir "SHA256SUMS.txt.sig"))) {
+        Write-Warning "ZING_UPDATE_PUBKEY_B64 is set for release builds, but dist\SHA256SUMS.txt.sig has not been generated yet. Sign dist\SHA256SUMS.txt with the matching Ed25519 private key before publishing."
+    }
 }
 
 Write-Host "==> Packaging complete." -ForegroundColor Cyan

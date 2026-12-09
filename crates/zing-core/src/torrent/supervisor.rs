@@ -118,7 +118,7 @@ async fn fail_torrent(
         .update_download_state_async(rec.summary.id, DownloadState::Error, Some(info), None)
         .await;
     emit_state_changed(events_tx, rec.summary.id, prev_state, &rec.summary);
-    (rec.summary, prev_state)
+    (rec.summary.clone(), prev_state)
 }
 
 /// Runs the BitTorrent download lifecycle for a single `SourceKind::Torrent` download.
@@ -144,7 +144,16 @@ pub async fn run_torrent_supervisor(
     emit_state_changed(&events_tx, id, prev_state, &rec.summary);
 
     let eff_proxy = rec.proxy.as_ref().or(ctx.default_proxy.as_ref());
-    if let Err(err) = resolve_torrent_socks5_proxy_url(eff_proxy) {
+    let eff_proxy_url = match resolve_torrent_socks5_proxy_url(eff_proxy) {
+        Ok(u) => u,
+        Err(err) => {
+            return fail_torrent(rec, DownloadState::Probing, &err, &db, &telemetry, &events_tx)
+                .await;
+        }
+    };
+    if let Err(err) =
+        crate::torrent::runtime::verify_runtime_proxy_matches(eff_proxy_url.as_deref(), &ctx.runtime)
+    {
         return fail_torrent(rec, DownloadState::Probing, &err, &db, &telemetry, &events_tx).await;
     }
 
@@ -164,17 +173,15 @@ pub async fn run_torrent_supervisor(
     let sel = ctx.pending_selection.as_ref();
 
     // 1. Acquire `.torrent` bytes from preview cache, inline base64, meta file, magnet, or HTTP URL.
-    let (torrent_bytes, extra_trackers, magnet_uri) = match resolve_torrent_source(
-        id,
-        &rec,
-        sel,
-        existing_meta.as_ref(),
-        &ctx,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(err) => return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await,
+    let (torrent_bytes, extra_trackers, magnet_uri) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return pause_before_start(rec, prev_state, &db, &telemetry, &events_tx).await;
+        }
+        res = resolve_torrent_source(id, &rec, sel, existing_meta.as_ref(), &ctx) => match res {
+            Ok(v) => v,
+            Err(err) => return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await,
+        },
     };
 
     if cancel.is_cancelled() {
@@ -239,7 +246,10 @@ pub async fn run_torrent_supervisor(
                 .unwrap_or(&raw_name),
         )
     };
-    if rec.summary.filename.is_empty() || is_magnet_uri(&rec.summary.url) {
+    if rec.summary.filename.is_empty()
+        || is_magnet_uri(&rec.summary.url)
+        || rec.summary.filename.to_ascii_lowercase().ends_with(".torrent")
+    {
         rec.summary.filename = display_filename.clone();
     }
 
@@ -336,6 +346,7 @@ pub async fn run_torrent_supervisor(
 
     // Verify disk path confinement for every file (and ensure output_folder doesn't escape via symlink).
     let mut confined_selected_paths = Vec::with_capacity(selected_indices.len());
+    let mut confined_all_paths = Vec::with_capacity(raw_files.len());
     for (idx, rel, _) in &raw_files {
         let resolved = match resolve_confined_torrent_path(&output_folder, rel) {
             Ok(p) => p,
@@ -344,8 +355,9 @@ pub async fn run_torrent_supervisor(
             }
         };
         if selected_set.contains(idx) {
-            confined_selected_paths.push(resolved);
+            confined_selected_paths.push(resolved.clone());
         }
+        confined_all_paths.push(resolved);
     }
 
     let seeding_policy = existing_meta
@@ -442,7 +454,28 @@ pub async fn run_torrent_supervisor(
     }
 
     // 3. Add/resume handle inside `librqbit::Session`.
-    let add_opts = AddTorrentOptions {
+    let (add_torrent_bytes, add_trackers) = if ctx.runtime.socks5_proxy_url().is_some() {
+        match crate::torrent::runtime::sanitize_torrent_bytes_for_socks5_proxy(
+            &torrent_bytes,
+            &extra_trackers,
+        ) {
+            Ok((bytes, trackers)) => (bytes, Some(trackers)),
+            Err(err) => {
+                return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await;
+            }
+        }
+    } else {
+        (
+            torrent_bytes,
+            if extra_trackers.is_empty() {
+                None
+            } else {
+                Some(extra_trackers)
+            },
+        )
+    };
+
+    let make_add_opts = |trackers: Option<Vec<String>>| AddTorrentOptions {
         paused: false,
         only_files: Some(selected_indices.clone()),
         overwrite: true,
@@ -455,16 +488,15 @@ pub async fn run_torrent_supervisor(
                 .and_then(|v| std::num::NonZeroU32::new(v.min(u64::from(u32::MAX)) as u32)),
             upload_bps: None,
         },
-        trackers: if extra_trackers.is_empty() {
-            None
-        } else {
-            Some(extra_trackers)
-        },
+        trackers,
         ..Default::default()
     };
 
     let handle = match active_session
-        .add_torrent(AddTorrent::TorrentFileBytes(torrent_bytes), Some(add_opts))
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(add_torrent_bytes.clone()),
+            Some(make_add_opts(add_trackers.clone())),
+        )
         .await
     {
         Ok(AddTorrentResponse::Added(_, h)) => h,
@@ -475,15 +507,41 @@ pub async fn run_torrent_supervisor(
                 ));
                 return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await;
             }
-            let only_set: HashSet<usize> = selected_indices.iter().copied().collect();
-            let _ = active_session.update_only_files(&h, &only_set).await;
-            if h.is_paused()
-                && let Err(e) = active_session.unpause(&h).await
-            {
-                let err = CoreError::TorrentPeer(format!("failed to unpause torrent: {e:#}"));
-                return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await;
+            let needs_socks5_readd = ctx.runtime.socks5_proxy_url().is_some()
+                && handle_has_non_http_trackers(&h);
+            if needs_socks5_readd {
+                let _ = active_session.delete(TorrentIdOrHash::Id(h.id()), false).await;
+                match active_session
+                    .add_torrent(
+                        AddTorrent::TorrentFileBytes(add_torrent_bytes),
+                        Some(make_add_opts(add_trackers)),
+                    )
+                    .await
+                {
+                    Ok(AddTorrentResponse::Added(_, new_h)) => new_h,
+                    Ok(AddTorrentResponse::AlreadyManaged(_, new_h)) => new_h,
+                    Ok(AddTorrentResponse::ListOnly(_)) => {
+                        let err = CoreError::Internal("unexpected list_only response".to_string());
+                        return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx)
+                            .await;
+                    }
+                    Err(e) => {
+                        let err = CoreError::TorrentPeer(format!("failed to re-add sanitized torrent: {e:#}"));
+                        return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx)
+                            .await;
+                    }
+                }
+            } else {
+                let only_set: HashSet<usize> = selected_indices.iter().copied().collect();
+                let _ = active_session.update_only_files(&h, &only_set).await;
+                if h.is_paused()
+                    && let Err(e) = active_session.unpause(&h).await
+                {
+                    let err = CoreError::TorrentPeer(format!("failed to unpause torrent: {e:#}"));
+                    return fail_torrent(rec, prev_state, &err, &db, &telemetry, &events_tx).await;
+                }
+                h
             }
-            h
         }
         Ok(AddTorrentResponse::ListOnly(_)) => {
             let err = CoreError::Internal("unexpected list_only response".to_string());
@@ -557,7 +615,7 @@ pub async fn run_torrent_supervisor(
                 let _ = db
                     .update_download_state_async(id, DownloadState::Paused, None, None)
                     .await;
-                return (rec.summary, DownloadState::Downloading);
+                return (rec.summary.clone(), DownloadState::Downloading);
             }
             _ = tokio::time::sleep(TORRENT_POLL_INTERVAL) => {}
         }
@@ -691,7 +749,7 @@ pub async fn run_torrent_supervisor(
                             let _ = db
                                 .update_download_state_async(id, DownloadState::Paused, None, None)
                                 .await;
-                            return (rec.summary, DownloadState::Scanning);
+                            return (rec.summary.clone(), DownloadState::Scanning);
                         }
                         Err(err) => {
                             let _ = active_session.pause(&handle).await;
@@ -708,6 +766,27 @@ pub async fn run_torrent_supervisor(
                     }
                 }
             }
+
+            let motw_target = PathBuf::from(&rec.summary.save_dir).join(&rec.summary.filename);
+            let motw_paths = confined_all_paths.clone();
+            let motw_ephemeral = rec.ephemeral_session;
+            let _ = tokio::task::spawn_blocking(move || {
+                for file_path in &motw_paths {
+                    crate::storage::file::write_mark_of_the_web(
+                        file_path,
+                        None,
+                        None,
+                        motw_ephemeral,
+                    );
+                }
+                crate::storage::file::write_mark_of_the_web_tree(
+                    &motw_target,
+                    None,
+                    None,
+                    motw_ephemeral,
+                );
+            })
+            .await;
 
             let completed_at = Utc::now().timestamp_millis();
             rec.summary.state = DownloadState::Completed;
@@ -832,7 +911,7 @@ pub async fn run_torrent_supervisor(
                 ));
             }
 
-            return (rec.summary, DownloadState::Downloading);
+            return (rec.summary.clone(), DownloadState::Downloading);
         }
     }
 }
@@ -852,7 +931,7 @@ async fn pause_before_start(
         .update_download_state_async(rec.summary.id, DownloadState::Paused, None, None)
         .await;
     emit_state_changed(events_tx, rec.summary.id, prev_state, &rec.summary);
-    (rec.summary, prev_state)
+    (rec.summary.clone(), prev_state)
 }
 
 async fn resolve_torrent_source(
@@ -908,11 +987,20 @@ async fn resolve_torrent_source(
     Ok((bytes, Vec::new(), None))
 }
 
+fn handle_has_non_http_trackers(h: &librqbit::ManagedTorrent) -> bool {
+    let trackers = &h.shared().trackers;
+    trackers.is_empty()
+        || trackers
+            .iter()
+            .any(|u| !matches!(u.scheme(), "http" | "https"))
+}
+
 /// Resumes/starts seeding an already-completed torrent handle on demand (`torrent.start_seeding`).
 pub async fn start_seeding_existing_torrent(
     rec: &PersistedDownload,
     meta: &PersistedTorrent,
     runtime: &Arc<TorrentRuntime>,
+    default_proxy: Option<&zing_ipc::ProxyConfig>,
     db: &StateDb,
     active_telemetry: &Arc<Mutex<HashMap<Uuid, Arc<ActiveTelemetry>>>>,
     events_tx: &broadcast::Sender<ServerEvent>,
@@ -979,13 +1067,28 @@ pub async fn start_seeding_existing_torrent(
         .map(|f| f.length_bytes)
         .sum();
 
+    let eff_proxy = rec.proxy.as_ref().or(default_proxy);
+    let eff_proxy_url = resolve_torrent_socks5_proxy_url(eff_proxy)?;
+    crate::torrent::runtime::verify_runtime_proxy_matches(eff_proxy_url.as_deref(), runtime)?;
+
     let active_session = runtime.session_for(rec.ephemeral_session).await?;
-    let handle = if let Some(h) = runtime.get_handle(id).or_else(|| {
+    let existing_handle = runtime.get_handle(id).or_else(|| {
         meta.info_hash
             .parse::<librqbit::dht::Id20>()
             .ok()
             .and_then(|hash| active_session.get(TorrentIdOrHash::Hash(hash)))
-    }) {
+    });
+    let existing_safe = if let Some(h) = existing_handle {
+        if runtime.socks5_proxy_url().is_some() && handle_has_non_http_trackers(&h) {
+            let _ = active_session.delete(TorrentIdOrHash::Id(h.id()), false).await;
+            None
+        } else {
+            Some(h)
+        }
+    } else {
+        None
+    };
+    let handle = if let Some(h) = existing_safe {
         if h.is_paused() {
             active_session
                 .unpause(&h)
@@ -994,19 +1097,26 @@ pub async fn start_seeding_existing_torrent(
         }
         h
     } else {
+        let (add_torrent_bytes, add_trackers) = if runtime.socks5_proxy_url().is_some() {
+            let (bytes, trackers) = crate::torrent::runtime::sanitize_torrent_bytes_for_socks5_proxy(
+                &torrent_bytes,
+                &[],
+            )?;
+            (bytes, Some(trackers))
+        } else {
+            (Bytes::from(torrent_bytes), None)
+        };
         let add_opts = AddTorrentOptions {
             paused: false,
             only_files: Some(selected_indices),
             overwrite: true,
             output_folder: Some(output_folder.to_string_lossy().into_owned()),
             peer_limit: Some(runtime.max_peers_per_torrent as usize),
+            trackers: add_trackers,
             ..Default::default()
         };
         match active_session
-            .add_torrent(
-                AddTorrent::TorrentFileBytes(Bytes::from(torrent_bytes)),
-                Some(add_opts),
-            )
+            .add_torrent(AddTorrent::TorrentFileBytes(add_torrent_bytes), Some(add_opts))
             .await
             .map_err(|e| CoreError::TorrentPeer(format!("failed to start seeding: {e:#}")))?
         {
@@ -1070,4 +1180,131 @@ pub async fn start_seeding_existing_torrent(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zing_ipc::{
+        AntivirusConfig, CategoryKind, ConflictPolicy, DownloadSummary, FtpMode, SeedingPolicy,
+        TorrentSettings,
+    };
+
+    #[tokio::test]
+    async fn cancelling_during_magnet_metadata_resolution_exits_promptly() {
+        let tmp = std::env::temp_dir().join(format!("zing_torrent_cancel_{}", Uuid::now_v7()));
+        let save_dir = tmp.join("downloads");
+        std::fs::create_dir_all(&save_dir).expect("mkdir");
+        let db = StateDb::open_with_save_dir(&tmp.join("state.db"), &save_dir).expect("open db");
+        let shutdown = CancellationToken::new();
+        let runtime = TorrentRuntime::new(
+            &tmp,
+            save_dir.clone(),
+            &TorrentSettings {
+                enable_dht: false,
+                enable_pex: false,
+                enable_upnp: false,
+                ..TorrentSettings::default()
+            },
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .expect("init runtime");
+
+        let stalled_tracker = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled tracker");
+        let tracker_addr = stalled_tracker.local_addr().expect("tracker addr");
+        let _accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = stalled_tracker.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let id = Uuid::now_v7();
+        let rec = PersistedDownload {
+            summary: DownloadSummary {
+                id,
+                url: format!(
+                    "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&tr=http%3A%2F%2F127.0.0.1%3A{}%2Fannounce",
+                    tracker_addr.port()
+                ),
+                source_page_url: None,
+                filename: "dead.torrent".to_string(),
+                save_dir: save_dir.to_string_lossy().into_owned(),
+                category: CategoryKind::General,
+                queue_id: "main".to_string(),
+                state: DownloadState::Queued,
+                total_bytes: None,
+                downloaded_bytes: 0,
+                resumable: true,
+                max_connections: 1,
+                active_connections: 0,
+                speed_bps: 0,
+                eta_seconds: None,
+                speed_limit_bps: None,
+                source_kind: zing_ipc::SourceKind::Torrent,
+                etag: None,
+                last_modified: None,
+                expected_checksum: None,
+                error: None,
+                link_refresh_armed: false,
+                created_at_ms: 0,
+                completed_at_ms: None,
+                ephemeral_session: false,
+                torrent: None,
+            },
+            part_path: String::new(),
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            proxy: None,
+            ftp_mode: FtpMode::default(),
+            conflict_policy: ConflictPolicy::AutoRename,
+            explicit_save_dir: false,
+            explicit_category: false,
+            ephemeral_session: false,
+            media_selection: None,
+        };
+
+        let telemetry = Arc::new(ActiveTelemetry::new(id, None, 0, DownloadState::Queued));
+        let (events_tx, _) = broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let ctx = TorrentSupervisorContext {
+            runtime,
+            preview_cache: Arc::new(PreviewCache::new()),
+            active_telemetry: Arc::new(Mutex::new(HashMap::new())),
+            shared_client: Client::new(),
+            default_proxy: None,
+            vault: db.vault().expect("vault"),
+            extra_ca_der: Vec::new(),
+            antivirus: AntivirusConfig::default(),
+            default_seeding_policy: SeedingPolicy::default(),
+            sequential_default: false,
+            auto_route_categories: false,
+            checkpoint_interval_ms: 1000,
+            pending_selection: None,
+        };
+
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let (summary, _) =
+            run_torrent_supervisor(rec, false, db, telemetry, events_tx, cancel, ctx).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(summary.state, DownloadState::Paused);
+
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

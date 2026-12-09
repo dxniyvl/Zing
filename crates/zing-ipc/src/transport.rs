@@ -35,35 +35,28 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &WireMessage,
 ) -> Result<(), IpcError> {
-    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
-    let mut frame = Vec::with_capacity(256);
+    let mut frame = Zeroizing::new(Vec::with_capacity(256));
     frame.extend_from_slice(&[0u8; 4]);
-    let ser_res = serde_json::to_writer(&mut frame, msg);
-    if let Err(e) = ser_res {
-        frame.zeroize();
-        return Err(IpcError::Serde(e));
-    }
+    serde_json::to_writer(&mut *frame, msg)?;
     let payload_len = frame.len() - 4;
     if payload_len > MAX_FRAME_BYTES {
-        frame.zeroize();
         return Err(IpcError::FrameTooLarge(payload_len));
     }
     frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    let io_res = writer.write_all(&frame).await;
-    frame.zeroize();
-    io_res?;
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
 
 /// Reads a single length-prefixed (`u32` little-endian) UTF-8 JSON frame,
-/// zeroizing the transient byte buffer after parsing.
+/// zeroizing the transient byte buffer after parsing (including on async cancellation).
 /// Returns `Ok(None)` on clean EOF before the length header.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<WireMessage>, IpcError> {
-    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0usize;
@@ -89,15 +82,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     // Grow incrementally in bounded chunks rather than allocating `vec![0u8; frame_len]` upfront
     // so a malicious 4-byte length prefix cannot trigger an immediate 16 MiB OOM per connection.
     const CHUNK_CAP: usize = 64 * 1024;
-    let mut buf = Vec::with_capacity(frame_len.min(CHUNK_CAP));
-    let mut scratch = vec![0u8; frame_len.min(CHUNK_CAP)];
+    let mut buf = Zeroizing::new(Vec::with_capacity(frame_len.min(CHUNK_CAP)));
+    let mut scratch = Zeroizing::new(vec![0u8; frame_len.min(CHUNK_CAP)]);
     let mut remaining = frame_len;
     while remaining > 0 {
         let to_read = remaining.min(scratch.len());
         match reader.read(&mut scratch[..to_read]).await {
             Ok(0) => {
-                scratch.zeroize();
-                buf.zeroize();
                 return Err(IpcError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "truncated frame payload",
@@ -108,15 +99,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
                 remaining -= n;
             }
             Err(e) => {
-                scratch.zeroize();
-                buf.zeroize();
                 return Err(IpcError::Io(e));
             }
         }
     }
-    scratch.zeroize();
     let parsed = serde_json::from_slice::<WireMessage>(&buf);
-    buf.zeroize();
     Ok(Some(parsed?))
 }
 
@@ -134,6 +121,40 @@ pub fn current_user_sid() -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect()
+}
+
+/// Returns the current Windows Terminal Services session ID (or `0` on non-Windows).
+pub fn current_session_id() -> u32 {
+    #[cfg(windows)]
+    {
+        windows_impl::current_session_id()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Normalizes a SQLite DB path deterministically before hashing into a per-user Named Pipe name
+/// so non-existent (`--db` before creation) and existing (`--db` after creation) paths hash identically.
+pub fn normalize_db_path_for_pipe_hash(db: &std::path::Path) -> String {
+    let abs = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(disk) = raw.strip_prefix(r"\\?\") {
+        disk.to_string()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        stripped.replace('/', r"\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
 }
 
 /// Returns the default per-user, per-session Windows Named Pipe path:
@@ -160,7 +181,8 @@ pub fn default_mutex_name() -> String {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    PipeClient, PipePeerInfo, PipeServer, SingleInstanceGuard, query_pipe_peer_info,
+    PipeClient, PipePeerInfo, PipeServer, PipeServerPeerPolicy, SingleInstanceGuard,
+    query_pipe_peer_info, query_pipe_server_info,
 };
 
 #[cfg(windows)]
@@ -183,7 +205,9 @@ mod windows_impl {
         GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
         TOKEN_USER, TokenSessionId, TokenUser,
     };
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Pipes::{
+        GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -230,6 +254,93 @@ mod windows_impl {
         Some(PipePeerInfo { pid, exe_path })
     }
 
+    /// Queries the listening Named Pipe server's PID (`GetNamedPipeServerProcessId`) and
+    /// full executable image path (`QueryFullProcessImageNameW`).
+    pub fn query_pipe_server_info(
+        stream: &tokio::net::windows::named_pipe::NamedPipeClient,
+    ) -> Option<PipePeerInfo> {
+        let mut pid: u32 = 0;
+        // SAFETY: `stream` is a live `NamedPipeClient` handle and `pid` is a valid out-pointer.
+        let ok = unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle() as HANDLE, &mut pid) };
+        if ok == 0 || pid == 0 {
+            return None;
+        }
+        let exe_path = query_process_image_path(pid);
+        Some(PipePeerInfo { pid, exe_path })
+    }
+
+    /// Policy controlling how `PipeClient` authenticates the listening Named Pipe server process.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PipeServerPeerPolicy {
+        /// Production default: verifies `GetNamedPipeServerProcessId` resolves to a trusted
+        /// Zing server executable (`zing-desktop.exe` / `zing.exe`) in the same install tree.
+        StrictExecutable,
+        /// Test-only: permits same-PID connections so Cargo test runners can host in-process pipes.
+        TrustSameProcessForTest,
+    }
+
+    fn verify_pipe_server_peer(
+        stream: &tokio::net::windows::named_pipe::NamedPipeClient,
+        policy: PipeServerPeerPolicy,
+    ) -> std::io::Result<()> {
+        let Some(info) = query_pipe_server_info(stream) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unable to verify Named Pipe server identity",
+            ));
+        };
+        if policy == PipeServerPeerPolicy::TrustSameProcessForTest
+            && info.pid == std::process::id()
+        {
+            return Ok(());
+        }
+        let Some(exe) = info.exe_path.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refused Named Pipe connection to untrusted server executable",
+            ));
+        };
+        let Ok(canon_server) = std::fs::canonicalize(exe) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refused Named Pipe connection to untrusted server executable",
+            ));
+        };
+        let lower_name = canon_server
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(
+            lower_name.as_str(),
+            "zing-desktop.exe" | "zing.exe" | "zing-cli.exe"
+        ) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refused Named Pipe connection to untrusted server executable",
+            ));
+        }
+        let client_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let same_install_tree = match (client_dir.as_deref(), canon_server.parent()) {
+            (Some(cli_d), Some(srv_d)) => {
+                cli_d == srv_d
+                    || cli_d.parent() == Some(srv_d)
+                    || srv_d.parent() == Some(cli_d)
+            }
+            _ => false,
+        };
+        if !same_install_tree {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refused Named Pipe connection to untrusted server executable",
+            ));
+        }
+        Ok(())
+    }
+
     fn query_process_image_path(pid: u32) -> Option<PathBuf> {
         // SAFETY: Opens the target PID with minimal `PROCESS_QUERY_LIMITED_INFORMATION` rights,
         // queries its Win32 image path into a stack buffer, and closes the handle before returning.
@@ -254,6 +365,14 @@ mod windows_impl {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
+    pub(super) fn validate_token_user_buffer_len(needed: u32) -> Option<usize> {
+        let len = needed as usize;
+        if len < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        Some(len.div_ceil(std::mem::size_of::<u64>()))
+    }
+
     pub(super) fn query_current_user_sid() -> Option<String> {
         // SAFETY: Standard Win32 token query for the current process user SID; handles and
         // string buffers returned by Windows are freed before returning.
@@ -265,25 +384,30 @@ mod windows_impl {
 
             let mut needed: u32 = 0;
             let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-            if needed == 0 {
+            let Some(word_count) = validate_token_user_buffer_len(needed) else {
                 CloseHandle(token);
                 return None;
-            }
+            };
 
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u64; word_count];
+            let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
             let ok = GetTokenInformation(
                 token,
                 TokenUser,
                 buf.as_mut_ptr().cast(),
-                needed,
+                buf_bytes,
                 &mut needed,
             );
             CloseHandle(token);
-            if ok == 0 {
+            if ok == 0 || validate_token_user_buffer_len(needed).is_none() {
                 return None;
             }
 
-            let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let ptr = buf.as_ptr().cast::<TOKEN_USER>();
+            if !ptr.is_aligned() {
+                return None;
+            }
+            let token_user = &*ptr;
             let mut sid_ptr: *mut u16 = std::ptr::null_mut();
             if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
                 return None;
@@ -418,6 +542,7 @@ mod windows_impl {
     #[derive(Clone)]
     pub struct PipeClient {
         pipe_name: String,
+        server_policy: PipeServerPeerPolicy,
         pool: std::sync::Arc<std::sync::Mutex<Vec<PooledPipeStream>>>,
     }
 
@@ -454,6 +579,18 @@ mod windows_impl {
         pub fn new(pipe_name: impl Into<String>) -> Self {
             Self {
                 pipe_name: pipe_name.into(),
+                server_policy: PipeServerPeerPolicy::StrictExecutable,
+                pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        /// Test-only constructor allowing same-PID Cargo integration tests to connect to
+        /// an in-process `PipeServer` hosted by the test runner executable.
+        #[doc(hidden)]
+        pub fn new_for_test(pipe_name: impl Into<String>) -> Self {
+            Self {
+                pipe_name: pipe_name.into(),
+                server_policy: PipeServerPeerPolicy::TrustSameProcessForTest,
                 pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
@@ -519,6 +656,26 @@ mod windows_impl {
             .await
         }
 
+        /// Sends a single RPC request with explicit connect and read timeouts.
+        pub async fn call_with_connect_and_read_timeout(
+            &self,
+            client: ClientKind,
+            method: impl Into<String>,
+            params: Value,
+            connect_timeout: Duration,
+            read_timeout: Duration,
+        ) -> Result<Value, IpcError> {
+            self.call_with_retry_options(
+                client,
+                method,
+                params,
+                connect_timeout,
+                true,
+                read_timeout,
+            )
+            .await
+        }
+
         /// Sends a single RPC request failing immediately (`<1ms`) on `ERROR_FILE_NOT_FOUND`
         /// while still retrying transient `ERROR_PIPE_BUSY` up to `busy_timeout`.
         pub async fn call_fast_fail(
@@ -528,13 +685,33 @@ mod windows_impl {
             params: Value,
             busy_timeout: Duration,
         ) -> Result<Value, IpcError> {
+            self.call_fast_fail_with_read_timeout(
+                client,
+                method,
+                params,
+                busy_timeout,
+                busy_timeout.max(Duration::from_secs(12)),
+            )
+            .await
+        }
+
+        /// Sends a single RPC request failing immediately (`<1ms`) on `ERROR_FILE_NOT_FOUND`
+        /// with an explicit pipe response `read_timeout`.
+        pub async fn call_fast_fail_with_read_timeout(
+            &self,
+            client: ClientKind,
+            method: impl Into<String>,
+            params: Value,
+            busy_timeout: Duration,
+            read_timeout: Duration,
+        ) -> Result<Value, IpcError> {
             self.call_with_retry_options(
                 client,
                 method,
                 params,
                 busy_timeout,
                 false,
-                busy_timeout.max(Duration::from_secs(12)),
+                read_timeout,
             )
             .await
         }
@@ -678,7 +855,11 @@ mod windows_impl {
             let mut busy_backoff_ms = 2u64;
             loop {
                 match ClientOptions::new().open(&self.pipe_name) {
-                    Ok(client) => return Ok(client),
+                    Ok(client) => {
+                        verify_pipe_server_peer(&client, self.server_policy)
+                            .map_err(IpcError::Io)?;
+                        return Ok(client);
+                    }
                     Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(IpcError::Io(e));
@@ -718,7 +899,7 @@ mod windows_impl {
             // SAFETY: `wide` is a valid null-terminated UTF-16 string; we check for null handle
             // and `ERROR_ALREADY_EXISTS`, closing the handle immediately on duplicate instance.
             unsafe {
-                let handle = CreateMutexW(std::ptr::null(), 1, wide.as_ptr());
+                let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
                 if handle.is_null() {
                     return Err(IpcError::Io(std::io::Error::last_os_error()));
                 }
@@ -885,7 +1066,7 @@ mod tests {
             }
         });
 
-        let client = PipeClient::new(&pipe_name);
+        let client = PipeClient::new_for_test(&pipe_name);
         for _ in 0..10 {
             let res = client
                 .call_fast_fail(
@@ -922,5 +1103,55 @@ mod tests {
 
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn query_current_user_sid_and_token_user_bounds_check() {
+        let min_len = std::mem::size_of::<windows_sys::Win32::Security::TOKEN_USER>() as u32;
+        assert!(windows_impl::validate_token_user_buffer_len(0).is_none());
+        assert!(windows_impl::validate_token_user_buffer_len(min_len - 1).is_none());
+        assert!(windows_impl::validate_token_user_buffer_len(min_len).is_some());
+        let sid = windows_impl::query_current_user_sid().expect("current user sid");
+        assert!(sid.starts_with("S-1-"), "unexpected sid: {sid}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_client_strict_rejects_untrusted_server_executable() {
+        let pipe_name = format!(r"\\.\pipe\zing-ipc-strict-srv-{}", uuid::Uuid::now_v7());
+        let mut server = PipeServer::bind(&pipe_name).expect("bind test pipe");
+        let saw_frame = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_frame_srv = saw_frame.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Ok(mut conn) = server.accept().await {
+                let mut buf = [0u8; 16];
+                if let Ok(n) = tokio::io::AsyncReadExt::read(&mut conn, &mut buf).await
+                    && n > 0
+                {
+                    saw_frame_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+
+        let strict_client = PipeClient::new(&pipe_name);
+        let err = strict_client
+            .call_fast_fail(
+                ClientKind::NmhChrome,
+                "system.ping",
+                serde_json::json!({}),
+                Duration::from_millis(150),
+            )
+            .await
+            .expect_err("strict PipeClient must reject untrusted server executable");
+        assert!(
+            matches!(err, IpcError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
+        );
+        assert!(
+            !saw_frame.load(std::sync::atomic::Ordering::SeqCst),
+            "strict PipeClient must abort before transmitting any frame"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv_task).await;
     }
 }

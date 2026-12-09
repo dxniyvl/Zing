@@ -62,13 +62,25 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, CoreError> {
     {
         return Ok(ProxyConfig {
             kind: ProxyKind::None,
-            ..Default::default()
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         });
     }
     if trimmed.eq_ignore_ascii_case("system") {
         return Ok(ProxyConfig {
             kind: ProxyKind::System,
-            ..Default::default()
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         });
     }
 
@@ -115,7 +127,8 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, CoreError> {
         username,
         password,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     })
 }
 
@@ -382,7 +395,8 @@ fn parse_windows_entry(
         username: None,
         password: None,
         no_proxy: no_proxy.to_vec(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     })
 }
 
@@ -527,6 +541,22 @@ impl CachedDnsResolver {
             entries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+
+    fn invalidate(&self, host: &str) {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&key);
+        }
+    }
+}
+
+/// Evicts a host's cached DNS resolution so the next connection attempt resolves fresh IPs
+/// (e.g. after a retryable connect/transfer error during CDN failover).
+pub fn invalidate_dns_cache(host: &str) {
+    shared_dns_resolver().invalidate(host);
 }
 
 impl Resolve for CachedDnsResolver {
@@ -648,9 +678,18 @@ fn build_http_client_with_windows_proxy_rules_inner(
     follow_redirects: bool,
     http1_only: bool,
 ) -> Result<Client, CoreError> {
-    let mut builder =
+    let builder =
         base_client_builder_with_redirect(extra_ca_der, follow_redirects, http1_only)?;
+    let builder = apply_windows_proxy_rules_to_builder(builder, rules)?;
+    builder
+        .build()
+        .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
+}
 
+pub(crate) fn apply_windows_proxy_rules_to_builder(
+    mut builder: reqwest::ClientBuilder,
+    rules: &WindowsProxyRules,
+) -> Result<reqwest::ClientBuilder, CoreError> {
     if rules.bypass_local {
         let http_url = rules
             .http_proxy
@@ -717,9 +756,7 @@ fn build_http_client_with_windows_proxy_rules_inner(
         }
     }
 
-    builder
-        .build()
-        .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
+    Ok(builder)
 }
 
 /// Builds a `reqwest::Client` configured for byte-exact range transfers, 30 s read timeout,
@@ -908,6 +945,93 @@ fn build_http_client_with_proxy_and_options_uncached(
         .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
 }
 
+pub(crate) fn windows_proxy_hosts(rules: &WindowsProxyRules) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for cfg in [
+        rules.http_proxy.as_ref(),
+        rules.https_proxy.as_ref(),
+        rules.socks_proxy.as_ref(),
+        rules.all_proxy.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let h = cfg.host.trim();
+        if !h.is_empty() {
+            hosts.push(h.to_ascii_lowercase());
+        }
+    }
+    hosts
+}
+
+pub(crate) fn build_http_client_no_redirect_with_proxy_and_dns(
+    proxy_cfg: Option<&ProxyConfig>,
+    dns_resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
+) -> Result<Client, CoreError> {
+    let mut builder = base_client_builder_with_redirect(&[], false, false)?;
+    if let Some(resolver) = dns_resolver {
+        builder = builder.dns_resolver(resolver);
+    }
+
+    let effective = match proxy_cfg {
+        Some(cfg) if cfg.kind == ProxyKind::None => {
+            builder = builder.no_proxy();
+            None
+        }
+        Some(cfg) => Some(cfg),
+        None => None,
+    };
+
+    if let Some(cfg) = effective {
+        if matches!(cfg.kind, ProxyKind::System | ProxyKind::None) {
+            if cfg.kind == ProxyKind::System
+                && let Some(rules) = detect_windows_system_proxy_rules()
+            {
+                builder = apply_windows_proxy_rules_to_builder(builder, &rules)?;
+            }
+            return builder
+                .build()
+                .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")));
+        }
+
+        let proxy_uri = format_proxy_uri(cfg)?;
+        let has_local_bypass = cfg
+            .no_proxy
+            .iter()
+            .any(|e| e.trim().eq_ignore_ascii_case("<local>"));
+
+        let proxy = if has_local_bypass {
+            let parsed_proxy = Url::parse(&proxy_uri)
+                .map_err(|e| CoreError::Proxy(format!("invalid proxy URI: {e}")))?;
+            let no_proxy = cfg.no_proxy.clone();
+            let mut p = Proxy::custom(move |url| {
+                if should_bypass_proxy_host(url.host_str(), true, &no_proxy) {
+                    None
+                } else {
+                    Some(parsed_proxy.clone())
+                }
+            });
+            if cfg.kind != ProxyKind::Socks4
+                && let Some(user) = &cfg.username
+                && !user.is_empty()
+            {
+                p = p.basic_auth(user, cfg.password.as_deref().unwrap_or(""));
+            }
+            p
+        } else {
+            let p = Proxy::all(&proxy_uri)
+                .map_err(|e| CoreError::Proxy(format!("invalid proxy configuration: {e}")))?;
+            apply_proxy_auth_and_bypass(p, cfg, &cfg.no_proxy)
+        };
+
+        builder = builder.proxy(proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
+}
+
 /// Builds a `reqwest::Client` configured for byte-exact range transfers and optional proxy routing.
 pub fn build_http_client_with_proxy(proxy_cfg: Option<&ProxyConfig>) -> Result<Client, CoreError> {
     build_http_client_with_proxy_and_roots(proxy_cfg, &[])
@@ -932,7 +1056,13 @@ pub fn expand_proxy_candidates(proxy_cfg: Option<&ProxyConfig>) -> Vec<Option<Pr
     if allow_direct {
         out.push(Some(ProxyConfig {
             kind: ProxyKind::None,
-            ..Default::default()
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         }));
     }
     out
@@ -966,7 +1096,21 @@ mod windows_sys_proxy {
             }
             let enabled = query_dword(hkey, "ProxyEnable").unwrap_or(0);
             if enabled == 0 {
+                let pac_url = query_string(hkey, "AutoConfigURL")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let auto_detect = query_dword(hkey, "AutoDetect").unwrap_or(0) != 0;
                 RegCloseKey(hkey);
+                if pac_url.is_some() || auto_detect {
+                    static WARNED_PAC: std::sync::Once = std::sync::Once::new();
+                    WARNED_PAC.call_once(|| {
+                        tracing::warn!(
+                            has_pac_url = pac_url.is_some(),
+                            auto_detect = auto_detect,
+                            "Windows Internet Settings specifies PAC/WPAD auto-proxy while ProxyEnable=0; Zing only reads explicit ProxyServer entries in System Proxy mode"
+                        );
+                    });
+                }
                 return None;
             }
             let server = query_string(hkey, "ProxyServer");
@@ -1086,7 +1230,8 @@ mod tests {
             username: Some("alice@evil.com:9999".to_string()),
             password: None,
             no_proxy: Vec::new(),
-            ..Default::default()
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         };
         let uri = format_proxy_uri(&cfg).expect("socks4 uri");
         assert_eq!(uri, "socks4://alice%40evil.com%3A9999@127.0.0.1:1080");
@@ -1102,7 +1247,11 @@ mod tests {
             kind: ProxyKind::Http,
             host: "127.0.0.1".to_string(),
             port: 8888,
-            ..Default::default()
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         };
         let default_a = build_http_client_with_proxy(Some(&proxy)).expect("default client");
         let bulk_a = build_http1_bulk_client_with_proxy(Some(&proxy)).expect("bulk client");
@@ -1124,7 +1273,9 @@ mod tests {
             port: 8080,
             username: Some("secret_user".to_string()),
             password: Some("super_secret_pw_123".to_string()),
-            ..Default::default()
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         };
         let key = hash_proxy_cache_key(&(true, false, Some(&proxy))).expect("hash key");
         assert_eq!(key.len(), 64);
@@ -1141,5 +1292,20 @@ mod tests {
         );
         clear_http_client_cache();
         assert!(http_client_cache().lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn invalidate_dns_cache_evicts_only_matching_host() {
+        let resolver = CachedDnsResolver::new();
+        {
+            let mut guard = resolver.entries.lock().expect("lock");
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+            guard.insert("a.example.com".to_string(), (vec![addr], Instant::now()));
+            guard.insert("b.example.com".to_string(), (vec![addr], Instant::now()));
+        }
+        resolver.invalidate("A.Example.COM");
+        let guard = resolver.entries.lock().expect("lock");
+        assert!(!guard.contains_key("a.example.com"));
+        assert!(guard.contains_key("b.example.com"));
     }
 }

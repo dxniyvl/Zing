@@ -50,8 +50,8 @@ pub struct ActiveTelemetry {
     pub id: Uuid,
     pub total_bytes: AtomicU64,
     pub has_total: AtomicBool,
-    /// When `true`, `total_bytes` is a smoothed estimate (e.g. `yt-dlp` / `ffmpeg` clip estimate)
-    /// rather than an exact Content-Length.
+    /// When `true`, `total_bytes` is a smoothed estimate for a trimmed/clipped video
+    /// (`yt-dlp` / `ffmpeg` `--download-sections`) rather than an exact full-video total.
     pub total_is_estimated: AtomicBool,
     pub downloaded_bytes: AtomicU64,
     /// Bytes restored from local resume cache (excluded from network EWMA speed calculation).

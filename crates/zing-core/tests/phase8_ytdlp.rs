@@ -697,6 +697,7 @@ async fn extracts_sorted_manifest_playlist_drm_guard_and_incognito_privacy() {
                 path: "/".to_string(),
                 secure: true,
                 http_only: true,
+                host_only: false,
                 expires_at_ms: None,
             }],
             ephemeral_session: true,
@@ -939,6 +940,7 @@ async fn temp_netscape_cookie_file_is_always_deleted_on_success_and_failure() {
         path: "/".to_string(),
         secure: true,
         http_only: true,
+        host_only: false,
         expires_at_ms: Some(2_000_000_000_000),
     }];
 

@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use base64::Engine as _;
 use serde_json::Value;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::io::AsyncReadExt as _;
 use zing_core::ipc_server::dispatch_rpc;
 use zing_core::nmh_installer::{
     NmhInstallOptions, discover_nmh_binary_path, inspect_browser_integration,
@@ -20,14 +21,30 @@ use crate::dwm::{self, AppearanceState};
 use crate::updater::{AppUpdateCheckResult, AppUpdateProgress};
 use crate::{AppState, PendingMainEvent, associations, autostart, clipboard, shell, tray, updater};
 
+fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized window caller".to_string());
+    }
+    Ok(())
+}
+
 /// Direct in-process JSON-RPC dispatch into `zing-core`, avoiding Named Pipe loopback overhead.
 #[tauri::command]
 pub async fn rpc_call(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if window.label() != "main" && !matches!(method.as_str(), "download.pause_all" | "settings.get")
+    {
+        return Err(RpcError::new(
+            zing_ipc::ErrorCode::InvalidParams,
+            format!("RPC method '{method}' is restricted to the main window"),
+            false,
+        ));
+    }
     let payload = params.unwrap_or_else(|| Value::Object(Default::default()));
 
     // Apply Windows startup registry changes BEFORE persisting `launch_on_startup` so SQLite and
@@ -151,10 +168,12 @@ pub fn poll_telemetry(
 #[tauri::command]
 pub fn apply_appearance(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     theme: String,
     backdrop_mode: String,
 ) -> Result<AppearanceState, String> {
+    ensure_main_window(&window)?;
     if let Ok(mut guard) = state.last_appearance.lock() {
         *guard = (theme.clone(), backdrop_mode.clone());
     }
@@ -214,16 +233,42 @@ pub fn get_appearance_state(
 
 /// Shows (lazily creating) or hides (destroying to reclaim WebView2 RAM) the Floating Drop Basket.
 #[tauri::command]
-pub fn set_basket_visible(
+pub async fn set_basket_visible(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     visible: bool,
 ) -> Result<bool, String> {
-    if visible {
-        crate::show_or_create_basket(&app, &state)?;
+    if std::thread::current().id() == state.main_thread_id {
+        if visible {
+            crate::show_or_create_basket(&app, &state)?;
+        } else {
+            crate::destroy_basket(&app, &state);
+        }
     } else {
-        crate::destroy_basket(&app, &state);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let res = if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                if visible {
+                    crate::show_or_create_basket(&handle, &st)
+                } else {
+                    crate::destroy_basket(&handle, &st);
+                    Ok(())
+                }
+            } else {
+                Err("AppState unavailable".to_string())
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| "main thread cancelled".to_string())??;
     }
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = engine
+            .update_settings_async(serde_json::json!({ "show_drop_basket": visible }))
+            .await;
+    });
     Ok(visible)
 }
 
@@ -291,9 +336,24 @@ pub(crate) async fn read_torrent_file_limited(path: &Path) -> Result<PickedTorre
             MAX_TORRENT_FILE_READ_BYTES / (1024 * 1024)
         ));
     }
-    let bytes = tokio::fs::read(path)
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("failed to open torrent file: {e}"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_TORRENT_FILE_READ_BYTES as usize));
+    let mut limited = file.take(MAX_TORRENT_FILE_READ_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
         .await
         .map_err(|e| format!("failed to read torrent file: {e}"))?;
+    if bytes.is_empty() {
+        return Err("selected torrent file is empty".to_string());
+    }
+    if bytes.len() as u64 > MAX_TORRENT_FILE_READ_BYTES {
+        return Err(format!(
+            "selected torrent file exceeds {} MiB limit",
+            MAX_TORRENT_FILE_READ_BYTES / (1024 * 1024)
+        ));
+    }
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -307,11 +367,42 @@ pub(crate) async fn read_torrent_file_limited(path: &Path) -> Result<PickedTorre
     })
 }
 
+async fn read_dropped_text_file_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
+    shell::reject_unc_path(path)?;
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("failed to stat dropped file: {e}"))?;
+    if !meta.is_file() {
+        return Err("dropped path is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "dropped text file exceeds maximum allowed {max_bytes} bytes"
+        ));
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("failed to open dropped file: {e}"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    let mut limited = file.take(max_bytes + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("failed to read dropped file: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "dropped text file exceeds maximum allowed {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("dropped file is not valid UTF-8: {e}"))
+}
+
 /// Extracts URLs, `magnet:` URIs, and `.torrent` files dropped onto the Drop Basket or Main Window
 /// and forwards them to the Main Window's Add Download / Batch / Torrent Preview flows.
 #[tauri::command]
 pub async fn dispatch_dropped_payload(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     raw_text: Option<String>,
     file_paths: Option<Vec<String>>,
@@ -332,9 +423,11 @@ pub async fn dispatch_dropped_payload(
     if let Some(text) = raw_text {
         push_extracted(clipboard::extract_download_urls(&text));
     }
+
     if let Some(paths) = file_paths {
         for p in paths {
             let path = PathBuf::from(&p);
+            shell::reject_unc_path(&path)?;
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -352,13 +445,10 @@ pub async fn dispatch_dropped_payload(
                 } else {
                     MAX_TEXT_BYTES
                 };
-                if let Ok(meta) = tokio::fs::metadata(&path).await
-                    && meta.len() <= max_bytes
-                    && let Ok(content) = tokio::fs::read_to_string(&path).await
-                {
+                if let Ok(content) = read_dropped_text_file_limited(&path, max_bytes).await {
                     if ext == "ef2" {
                         if let Ok(entries) = zing_core::batch::import_ef2(&content) {
-                            push_extracted(entries.into_iter().map(|e| e.url).collect());
+                            push_extracted(entries.iter().map(|e| e.url.clone()).collect());
                         }
                     } else {
                         push_extracted(clipboard::extract_download_urls(&content));
@@ -382,20 +472,48 @@ pub async fn dispatch_dropped_payload(
         crate::emit_or_queue_main_event(
             &app,
             &state,
-            PendingMainEvent::OpenTorrentInputs(magnet_uris),
+            PendingMainEvent::OpenTorrentInputs(crate::OpenTorrentInputsPayload {
+                inputs: magnet_uris,
+                ephemeral_session: false,
+            }),
         );
     }
     if !torrent_files.is_empty() {
         crate::emit_or_queue_main_event(
             &app,
             &state,
-            PendingMainEvent::OpenTorrentFiles(torrent_files),
+            PendingMainEvent::OpenTorrentFiles(crate::OpenTorrentFilesPayload {
+                files: torrent_files,
+                ephemeral_session: false,
+            }),
         );
     }
     if !returned.is_empty() {
         tray::restore_main_window(&app);
     }
+    if window.label() != "main" {
+        return Ok(Vec::new());
+    }
     Ok(returned)
+}
+
+fn resolve_confined_subpath(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel.trim().is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let candidate = root.join(rel_path);
+    let canon_root = root.canonicalize().ok()?;
+    let canon_cand = candidate.canonicalize().ok()?;
+    if canon_cand.starts_with(&canon_root) {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 async fn resolve_torrent_shell_target(
@@ -414,11 +532,11 @@ async fn resolve_torrent_shell_target(
         && let Some(t) = detail.torrent
     {
         let selected: Vec<_> = t.files.iter().filter(|f| f.selected).collect();
-        if selected.len() == 1 {
-            let candidate = default_target.join(&selected[0].path);
-            if candidate.is_file() {
-                return candidate;
-            }
+        if selected.len() == 1
+            && let Some(candidate) = resolve_confined_subpath(&default_target, &selected[0].path)
+            && candidate.is_file()
+        {
+            return candidate;
         }
     }
 
@@ -433,10 +551,12 @@ async fn resolve_torrent_shell_target(
 /// Resolves the canonical target strictly from `StateDb` so JS never controls raw shell paths.
 #[tauri::command]
 pub async fn reveal_in_explorer(
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     download_id: Option<String>,
     grabber_project_id: Option<String>,
 ) -> Result<(), String> {
+    ensure_main_window(&window)?;
     let target: PathBuf = if let Some(raw_id) = download_id {
         let id = uuid::Uuid::parse_str(raw_id.trim())
             .map_err(|e| format!("invalid download_id: {e}"))?;
@@ -471,9 +591,11 @@ pub async fn reveal_in_explorer(
 /// multi-file torrent directories). Resolves target strictly from `StateDb`.
 #[tauri::command]
 pub async fn open_downloaded_file(
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     download_id: String,
 ) -> Result<(), String> {
+    ensure_main_window(&window)?;
     let id = uuid::Uuid::parse_str(download_id.trim())
         .map_err(|e| format!("invalid download_id: {e}"))?;
     let summary = state
@@ -501,9 +623,11 @@ pub async fn open_downloaded_file(
 #[tauri::command]
 pub fn set_clipboard_watcher(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
-) -> bool {
+) -> Result<bool, String> {
+    ensure_main_window(&window)?;
     state.clipboard_enabled.store(enabled, Ordering::Relaxed);
     state.clipboard_wake.notify_one();
     if let Ok(guard) = state.tray.lock()
@@ -512,20 +636,21 @@ pub fn set_clipboard_watcher(
         let _ = handles.clipboard_item.set_checked(enabled);
     }
     let _ = app.emit_to("main", "zing://clipboard-watcher-changed", enabled);
-    enabled
-}
-
-#[tauri::command]
-pub fn get_clipboard_watcher(state: State<'_, Arc<AppState>>) -> bool {
-    state.clipboard_enabled.load(Ordering::Relaxed)
+    Ok(enabled)
 }
 
 /// Records a URL just copied by Zing's own "Copy URL" action so the clipboard watcher ignores it.
 #[tauri::command]
-pub fn suppress_clipboard_url(state: State<'_, Arc<AppState>>, url: String) {
+pub fn suppress_clipboard_url(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<(), String> {
+    ensure_main_window(&window)?;
     if let Ok(mut guard) = state.clipboard_self_copied.lock() {
-        *guard = Some(url.trim().to_string());
+        *guard = Some((url.trim().to_string(), std::time::Instant::now()));
     }
+    Ok(())
 }
 
 /// Updates the Windows tray icon tooltip with live transfer summary.
@@ -547,7 +672,11 @@ pub struct PickedBatchFile {
 /// Opens a native file dialog for `.ef2`/`.txt` batch import and reads up to 10 MiB in Rust so
 /// webview JavaScript never controls raw filesystem paths.
 #[tauri::command]
-pub async fn pick_and_read_batch_file(app: AppHandle) -> Result<Option<PickedBatchFile>, String> {
+pub async fn pick_and_read_batch_file(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<Option<PickedBatchFile>, String> {
+    ensure_main_window(&window)?;
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -595,7 +724,12 @@ pub async fn pick_and_read_batch_file(app: AppHandle) -> Result<Option<PickedBat
 /// Opens a native save dialog for `.ef2` batch export and writes the UTF-8 content in Rust so
 /// webview JavaScript never controls raw filesystem write paths.
 #[tauri::command]
-pub async fn pick_and_write_ef2_file(app: AppHandle, content: String) -> Result<bool, String> {
+pub async fn pick_and_write_ef2_file(
+    window: WebviewWindow,
+    app: AppHandle,
+    content: String,
+) -> Result<bool, String> {
+    ensure_main_window(&window)?;
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -629,7 +763,11 @@ pub async fn get_autostart_status() -> Result<autostart::AutostartStatus, String
 
 /// Explicitly enables or disables Zing's quoted `HKCU\...\Run\Zing` startup entry.
 #[tauri::command]
-pub async fn set_autostart_enabled(enabled: bool) -> Result<autostart::AutostartStatus, String> {
+pub async fn set_autostart_enabled(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<autostart::AutostartStatus, String> {
+    ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || autostart::set_enabled(enabled))
         .await
         .map_err(|e| e.to_string())?
@@ -650,9 +788,17 @@ pub async fn get_browser_integration_status() -> Result<BrowserIntegrationStatus
 /// Installs Native Messaging Host manifests and `HKCU` Registry keys for Chromium & Firefox.
 #[tauri::command]
 pub async fn install_browser_integration(
+    window: WebviewWindow,
     chromium_extension_ids: Option<Vec<String>>,
     browsers: Option<Vec<BrowserTarget>>,
 ) -> Result<BrowserIntegrationStatus, String> {
+    ensure_main_window(&window)?;
+    if shell::is_portable_mode() {
+        return Err(
+            "Browser integration installation is disabled in Portable Mode to avoid modifying host Windows Registry keys."
+                .to_string(),
+        );
+    }
     tokio::task::spawn_blocking(move || {
         let manifest_dir = shell::resolve_data_dir().join("native-messaging");
         let host_bin = discover_nmh_binary_path();
@@ -673,7 +819,10 @@ pub async fn install_browser_integration(
 
 /// Removes Native Messaging Host `HKCU` Registry keys and manifest files.
 #[tauri::command]
-pub async fn uninstall_browser_integration() -> Result<BrowserIntegrationStatus, String> {
+pub async fn uninstall_browser_integration(
+    window: WebviewWindow,
+) -> Result<BrowserIntegrationStatus, String> {
+    ensure_main_window(&window)?;
     tokio::task::spawn_blocking(|| {
         let manifest_dir = shell::resolve_data_dir().join("native-messaging");
         let host_bin = discover_nmh_binary_path();
@@ -687,7 +836,12 @@ pub async fn uninstall_browser_integration() -> Result<BrowserIntegrationStatus,
 /// Opens an `http://` or `https://` URL in the user's default browser (e.g. `source_page_url`
 /// when refreshing an expired download link) via `tauri-plugin-opener` without invoking a shell.
 #[tauri::command]
-pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+pub fn open_external_url(
+    window: WebviewWindow,
+    app: AppHandle,
+    url: String,
+) -> Result<(), String> {
+    ensure_main_window(&window)?;
     use tauri_plugin_opener::OpenerExt;
 
     let parsed = url::Url::parse(url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
@@ -713,9 +867,11 @@ const UPDATE_CHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 /// and caches the result for 6 hours across close-to-tray main window reopen cycles.
 #[tauri::command]
 pub async fn check_app_update(
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     force: bool,
 ) -> Result<AppUpdateCheckResult, String> {
+    ensure_main_window(&window)?;
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     if shell::is_msix_packaged() {
         return Ok(AppUpdateCheckResult {
@@ -786,10 +942,16 @@ pub async fn check_app_update(
 
 /// Remembers for this session that the user dismissed the prompt for `version`.
 #[tauri::command]
-pub fn dismiss_app_update(state: State<'_, Arc<AppState>>, version: String) {
+pub fn dismiss_app_update(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    version: String,
+) -> Result<(), String> {
+    ensure_main_window(&window)?;
     if let Ok(mut guard) = state.dismissed_update_version.lock() {
         *guard = Some(version);
     }
+    Ok(())
 }
 
 struct UpdateInstallGuard {
@@ -816,10 +978,12 @@ impl Drop for UpdateInstallGuard {
 /// exit so files can be replaced cleanly.
 #[tauri::command]
 pub async fn install_app_update(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     on_progress: Channel<AppUpdateProgress>,
 ) -> Result<(), String> {
+    ensure_main_window(&window)?;
     if shell::is_msix_packaged() {
         return Err(
             "Updates for the Microsoft Store edition are delivered through Microsoft Store."
@@ -850,10 +1014,10 @@ pub async fn install_app_update(
             .map(PathBuf::from)
             .unwrap_or_else(shell::resolve_default_downloads_dir)
     } else {
-        state.data_dir.join("tmp")
+        state.data_dir.join("updates")
     };
 
-    let installer_path = updater::download_and_verify_installer(
+    let (installer_path, verified_sha256) = updater::download_and_verify_installer_with_digest(
         &cached_info,
         &download_dir,
         proxy.as_ref(),
@@ -869,9 +1033,15 @@ pub async fn install_app_update(
             downloaded_bytes: 0,
             total_bytes: None,
         });
-        if shell::open_downloaded_file(&installer_path).is_err() {
-            shell::reveal_in_explorer(&installer_path)?;
-        }
+        let target = installer_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if shell::open_downloaded_file(&target).is_err() {
+                shell::reveal_in_explorer(&target)?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("portable update open task failed: {e}"))??;
         return Ok(());
     }
 
@@ -880,6 +1050,11 @@ pub async fn install_app_update(
         downloaded_bytes: 0,
         total_bytes: None,
     });
+
+    // Claim the quitting flag BEFORE cancelling `state.shutdown` so `shutdown_watch` ->
+    // `initiate_graceful_exit` does not race `app.exit(0)` and kill the process before the
+    // installer spawns.
+    state.quitting.store(true, Ordering::SeqCst);
 
     // Shut down the download engine cleanly BEFORE launching the installer so SQLite/file locks
     // are released before NSIS/MSI checks for running processes.
@@ -890,21 +1065,43 @@ pub async fn install_app_update(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
-    if is_msi {
-        let msiexec = std::env::var("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("msiexec.exe"))
-            .unwrap_or_else(|_| PathBuf::from("msiexec.exe"));
-        std::process::Command::new(msiexec)
-            .arg("/i")
-            .arg(&installer_path)
-            .spawn()
-            .map_err(|e| format!("failed to launch MSI installer: {e}"))?;
-    } else {
-        shell::open_downloaded_file(&installer_path)
-            .map_err(|e| format!("failed to launch installer: {e}"))?;
+    let launch_path = installer_path.clone();
+    let launch_res = tokio::task::spawn_blocking(move || {
+        // Re-verify SHA-256 and hold a write-blocking handle across spawn to prevent TOCTOU swaps.
+        let locked_installer =
+            updater::reverify_and_lock_installer(&launch_path, &verified_sha256)?;
+        if is_msi {
+            let msiexec = std::env::var("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("msiexec.exe"))
+                .unwrap_or_else(|_| PathBuf::from("msiexec.exe"));
+            std::process::Command::new(msiexec)
+                .arg("/i")
+                .arg(&launch_path)
+                .spawn()
+                .map(|_| locked_installer)
+                .map_err(|e| format!("failed to launch MSI installer: {e}"))
+        } else {
+            shell::open_trusted_installer(&launch_path)
+                .map(|_| locked_installer)
+                .map_err(|e| format!("failed to launch installer: {e}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("installer launch task panicked: {e}"))
+    .and_then(|res| res);
+
+    match launch_res {
+        Ok(locked_file) => {
+            if let Ok(mut guard) = state.locked_installer.lock() {
+                *guard = Some(locked_file);
+            }
+        }
+        Err(err) => {
+            state.quitting.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
     }
 
-    state.quitting.store(true, Ordering::SeqCst);
     install_guard.disarm();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -915,7 +1112,12 @@ pub async fn install_app_update(
 
 /// Cleanly initiates application exit (flushes SQLite WAL and pauses active transfers).
 #[tauri::command]
-pub async fn quit_app(app: AppHandle, _state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn quit_app(
+    window: WebviewWindow,
+    app: AppHandle,
+    _state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    ensure_main_window(&window)?;
     crate::initiate_graceful_exit(app);
     Ok(())
 }
@@ -923,8 +1125,10 @@ pub async fn quit_app(app: AppHandle, _state: State<'_, Arc<AppState>>) -> Resul
 /// Opens a native file dialog for `.torrent` files and reads up to 32 MiB in Rust.
 #[tauri::command]
 pub async fn pick_and_read_torrent_file(
+    window: WebviewWindow,
     app: AppHandle,
 ) -> Result<Option<PickedTorrentFile>, String> {
+    ensure_main_window(&window)?;
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -954,7 +1158,10 @@ pub async fn get_torrent_association_status() -> Result<TorrentAssociationStatus
 
 /// Registers opt-in HKCU `.torrent` and `magnet:` protocol associations pointing to `zing-desktop.exe`.
 #[tauri::command]
-pub async fn register_torrent_associations() -> Result<TorrentAssociationStatus, String> {
+pub async fn register_torrent_associations(
+    window: WebviewWindow,
+) -> Result<TorrentAssociationStatus, String> {
+    ensure_main_window(&window)?;
     tokio::task::spawn_blocking(associations::register)
         .await
         .map_err(|e| e.to_string())?
@@ -962,7 +1169,10 @@ pub async fn register_torrent_associations() -> Result<TorrentAssociationStatus,
 
 /// Removes Zing's per-user HKCU `.torrent` and `magnet:` registrations cleanly.
 #[tauri::command]
-pub async fn unregister_torrent_associations() -> Result<TorrentAssociationStatus, String> {
+pub async fn unregister_torrent_associations(
+    window: WebviewWindow,
+) -> Result<TorrentAssociationStatus, String> {
+    ensure_main_window(&window)?;
     tokio::task::spawn_blocking(associations::unregister)
         .await
         .map_err(|e| e.to_string())?
@@ -1002,6 +1212,57 @@ mod tests {
             .decode(picked.base64)
             .expect("decode b64");
         assert_eq!(decoded, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolve_confined_subpath_blocks_traversal_and_absolute_paths() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zing_cmd_confine_test_{}",
+            uuid::Uuid::now_v7()
+        ));
+        let root = tmp_dir.join("torrent_root");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let safe_file = sub.join("movie.mkv");
+        std::fs::write(&safe_file, b"ok").expect("write safe");
+        let outside = tmp_dir.join("evil.exe");
+        std::fs::write(&outside, b"MZ").expect("write outside");
+
+        assert!(resolve_confined_subpath(&root, "sub/movie.mkv").is_some());
+        assert!(resolve_confined_subpath(&root, "../evil.exe").is_none());
+        assert!(resolve_confined_subpath(&root, r"..\evil.exe").is_none());
+        assert!(resolve_confined_subpath(&root, r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(resolve_confined_subpath(&root, r"\\host\share\x.exe").is_none());
+        assert!(resolve_confined_subpath(&root, "").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn read_dropped_text_file_limited_rejects_unc_and_directories() {
+        for unc in [
+            r"\\host\share\urls.txt",
+            r"\/host\share\urls.txt",
+            "//host/share/urls.ef2",
+        ] {
+            assert!(read_dropped_text_file_limited(Path::new(unc), 512 * 1024).await.is_err());
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zing_cmd_drop_txt_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        assert!(read_dropped_text_file_limited(&tmp_dir, 512 * 1024).await.is_err());
+
+        let ok_txt = tmp_dir.join("urls.txt");
+        std::fs::write(&ok_txt, "https://example.com/a.zip\n").expect("write txt");
+        let content = read_dropped_text_file_limited(&ok_txt, 512 * 1024)
+            .await
+            .expect("read local txt");
+        assert!(content.contains("https://example.com/a.zip"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

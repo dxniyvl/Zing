@@ -96,6 +96,23 @@ pub struct ProxyConfig {
     pub fallback_to_direct: bool,
 }
 
+impl Drop for ProxyConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.host.zeroize();
+        if let Some(ref mut u) = self.username {
+            u.zeroize();
+        }
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+        self.no_proxy.clear();
+        self.fallback_proxies.clear();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for ProxyConfig {}
+
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyConfig")
@@ -151,6 +168,8 @@ pub struct ZipArchivePreview {
     pub is_zip64: bool,
     pub comment: String,
     pub entries: Vec<ZipEntryInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_token: Option<String>,
 }
 
 /// Filename collision resolution policy when target file already exists.
@@ -317,6 +336,30 @@ pub struct Ef2Entry {
     #[serde(default)]
     pub password: Option<String>,
 }
+
+impl Drop for Ef2Entry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.url.zeroize();
+        for opt in [
+            &mut self.referer,
+            &mut self.cookies,
+            &mut self.user_agent,
+            &mut self.description,
+            &mut self.filename,
+            &mut self.save_dir,
+            &mut self.username,
+            &mut self.password,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            opt.zeroize();
+        }
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for Ef2Entry {}
 
 impl std::fmt::Debug for Ef2Entry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -547,8 +590,22 @@ pub struct CookieSpec {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+    #[serde(default)]
+    pub host_only: bool,
     pub expires_at_ms: Option<i64>,
 }
+
+impl Drop for CookieSpec {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.name.zeroize();
+        self.value.zeroize();
+        self.domain.zeroize();
+        self.path.zeroize();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for CookieSpec {}
 
 impl std::fmt::Debug for CookieSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -559,6 +616,7 @@ impl std::fmt::Debug for CookieSpec {
             .field("path", &self.path)
             .field("secure", &self.secure)
             .field("http_only", &self.http_only)
+            .field("host_only", &self.host_only)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }

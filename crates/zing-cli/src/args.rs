@@ -15,7 +15,7 @@ use zing_ipc::{CategoryKind, FtpMode, ProxyConfig, ProxyKind, SeedingMode, Seedi
 )]
 pub struct CliArgs {
     /// Download URL, magnet URI, or `.torrent` file path (also accepted via IDM `/d <URL>`)
-    #[arg(long = "url")]
+    #[arg(long = "url", allow_hyphen_values = true)]
     pub url: Option<String>,
 
     /// Optional positional download URL, magnet URI, or local `.torrent` file path
@@ -23,11 +23,11 @@ pub struct CliArgs {
     pub input: Option<String>,
 
     /// Destination directory (also accepted via IDM `/p <local_path>`)
-    #[arg(long = "path")]
+    #[arg(long = "path", allow_hyphen_values = true)]
     pub local_path: Option<PathBuf>,
 
     /// Destination filename (also accepted via IDM `/f <local_filename>`)
-    #[arg(long = "filename")]
+    #[arg(long = "filename", allow_hyphen_values = true)]
     pub local_filename: Option<String>,
 
     /// Silent mode (IDM `/n`)
@@ -285,7 +285,11 @@ pub fn parse_rate_limit(raw: &str) -> Result<Option<u64>> {
     if !val.is_finite() || val < 0.0 {
         bail!("speed limit must be non-negative: '{raw}'");
     }
-    let bps = (val * mult).round() as u64;
+    let scaled = val * mult;
+    if !scaled.is_finite() || scaled > u64::MAX as f64 {
+        bail!("speed limit overflows u64 bytes/sec: '{raw}'");
+    }
+    let bps = scaled.round() as u64;
     if bps == 0 {
         Ok(None)
     } else {
@@ -347,13 +351,25 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyConfig> {
     {
         return Ok(ProxyConfig {
             kind: ProxyKind::None,
-            ..Default::default()
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         });
     }
     if trimmed.eq_ignore_ascii_case("system") {
         return Ok(ProxyConfig {
             kind: ProxyKind::System,
-            ..Default::default()
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            fallback_proxies: Vec::new(),
+            fallback_to_direct: false,
         });
     }
 
@@ -405,7 +421,8 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyConfig> {
         username,
         password,
         no_proxy: Vec::new(),
-        ..Default::default()
+        fallback_proxies: Vec::new(),
+        fallback_to_direct: false,
     })
 }
 
@@ -566,5 +583,19 @@ mod tests {
             sub.command,
             Some(CliSubcommand::TorrentPreview { ref input }) if input == r"C:\tmp\test.torrent"
         ));
+    }
+
+    #[test]
+    fn rejects_overflowing_rate_limit_and_allows_hyphen_filename() {
+        assert!(parse_rate_limit("1e308G").is_err());
+        let parsed = parse_cli_args([
+            "zing",
+            "/d",
+            "https://example.com/file.pdf",
+            "/f",
+            "-report.pdf",
+        ])
+        .expect("hyphenated filename must parse");
+        assert_eq!(parsed.local_filename.as_deref(), Some("-report.pdf"));
     }
 }

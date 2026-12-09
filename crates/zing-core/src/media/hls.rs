@@ -515,6 +515,11 @@ pub fn parse_media_playlist(
         }
 
         // Media segment URI
+        if segments.len() >= MAX_HLS_SEGMENTS {
+            return Err(CoreError::Media(format!(
+                "HLS playlist exceeds maximum segment count ({MAX_HLS_SEGMENTS})"
+            )));
+        }
         let seg_url = resolve_url(&base, line)?;
         let seq = media_seq.saturating_add(segments.len() as u64);
         total_duration_secs += pending_duration;
@@ -543,6 +548,10 @@ pub fn parse_media_playlist(
         aes_128_encrypted,
     })
 }
+
+/// Hard cap on HLS media segments per playlist (matches DASH `MAX_GLOBAL_MPD_SEGMENTS`)
+/// to prevent OOM DoS from pathological playlists.
+pub const MAX_HLS_SEGMENTS: usize = 200_000;
 
 /// Computes the 16-byte AES-128-CBC IV for an HLS segment (explicit `IV` or big-endian sequence).
 pub fn effective_segment_iv(key: &HlsKeyInfo, media_sequence: u64) -> [u8; 16] {

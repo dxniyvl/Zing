@@ -54,6 +54,16 @@ pub fn validate_zip_entry_path(name: &str) -> Result<PathBuf, CoreError> {
             "ZIP entry path contains forbidden NUL byte".to_string(),
         ));
     }
+    if name.chars().any(|c| {
+        matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
+    }) {
+        return Err(CoreError::ZipPreview(
+            "ZIP entry path contains forbidden Unicode BiDi control character".to_string(),
+        ));
+    }
     if name.starts_with('/') || name.starts_with('\\') {
         return Err(CoreError::ZipPreview(format!(
             "ZIP entry path must be relative (rejected rooted/UNC path '{name}')"
@@ -244,6 +254,29 @@ pub async fn zip_preview(
 
     let url = Url::parse(&probe.final_url)
         .map_err(|e| CoreError::InvalidUrl(sanitize_error_text(&e.to_string())))?;
+
+    let mut effective_headers;
+    let range_headers: &HashMap<String, String> = if let Ok(orig) = Url::parse(raw_url)
+        && !orig.username().is_empty()
+        && orig.origin() == url.origin()
+        && !headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"))
+    {
+        effective_headers = headers.clone();
+        let user = crate::net::probe::percent_decode(orig.username());
+        let pass = orig
+            .password()
+            .map(crate::net::probe::percent_decode)
+            .unwrap_or_default();
+        effective_headers.insert(
+            "Authorization".to_string(),
+            crate::net::auth::build_basic_header(&user, &pass),
+        );
+        &effective_headers
+    } else {
+        headers
+    };
     let mut bytes_fetched = 0u64;
 
     // 1. Fetch tail window to locate EOCD (+ optional ZIP64 locator/EOCD).
@@ -257,7 +290,7 @@ pub async fn zip_preview(
     let (tail, _) = fetch_range(
         client,
         &url,
-        headers,
+        range_headers,
         cookies,
         proxy,
         vault,
@@ -316,7 +349,7 @@ pub async fn zip_preview(
             let (fetched, _) = fetch_range(
                 client,
                 &url,
-                headers,
+                range_headers,
                 cookies,
                 proxy,
                 vault,
@@ -375,7 +408,7 @@ pub async fn zip_preview(
         let (fetched, _) = fetch_range(
             client,
             &url,
-            headers,
+            range_headers,
             cookies,
             proxy,
             vault,
@@ -397,7 +430,69 @@ pub async fn zip_preview(
         is_zip64,
         comment,
         entries,
+        preview_token: None,
     })
+}
+
+/// Validates a batch of remote ZIP entries against multi-entry / overlapping-LFH ZIP bombs.
+pub fn validate_zip_extract_batch(entries: &[ZipEntryInfo]) -> Result<(), CoreError> {
+    const MAX_ZIP_BATCH_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    const AGGREGATE_RATIO_MIN_BYTES: u64 = 10 * 1024 * 1024;
+    const MAX_DECOMPRESSION_RATIO: u64 = 100;
+
+    let mut total_uncompressed: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(entry.uncompressed_size)
+            .ok_or_else(|| {
+                CoreError::ZipPreview("ZIP batch total uncompressed size overflows u64".to_string())
+            })?;
+        if total_uncompressed > MAX_ZIP_BATCH_EXTRACT_BYTES {
+            return Err(CoreError::ZipPreview(format!(
+                "ZIP batch exceeds maximum extractable size ({MAX_ZIP_BATCH_EXTRACT_BYTES} bytes)"
+            )));
+        }
+        total_compressed = total_compressed.saturating_add(entry.compressed_size);
+        if entry.compressed_size > 0 {
+            let start = entry.local_header_offset;
+            let end = start
+                .checked_add(30)
+                .and_then(|v| v.checked_add(entry.compressed_size))
+                .ok_or_else(|| {
+                    CoreError::ZipPreview(format!(
+                        "ZIP entry '{}' offset/size overflows u64",
+                        entry.name
+                    ))
+                })?;
+            spans.push((start, end));
+        }
+    }
+
+    if total_uncompressed > AGGREGATE_RATIO_MIN_BYTES
+        && (total_compressed == 0 || total_uncompressed / total_compressed > MAX_DECOMPRESSION_RATIO)
+    {
+        return Err(CoreError::ZipPreview(format!(
+            "ZIP batch rejected: suspicious aggregate decompression ratio ({total_compressed} -> {total_uncompressed} bytes)"
+        )));
+    }
+
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(CoreError::ZipPreview(
+                "ZIP batch rejected: overlapping local file header payload spans detected"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Selectively downloads and extracts a single entry from a remote ZIP archive into `root_dir`,
@@ -463,9 +558,9 @@ pub async fn extract_zip_entry(
     }
 
     // Zip-bomb safety caps: enforce hard per-entry max size (4 GiB) and suspicious expansion ratio
-    // (> 100:1 for entries larger than 10 MiB).
+    // (> 100:1 for entries larger than 1 MiB).
     const MAX_ZIP_EXTRACT_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    const RATIO_CHECK_MIN_BYTES: u64 = 10 * 1024 * 1024;
+    const RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
     const MAX_DECOMPRESSION_RATIO: u64 = 100;
     if entry.uncompressed_size > MAX_ZIP_EXTRACT_ENTRY_BYTES {
         return Err(CoreError::ZipPreview(format!(
@@ -1015,7 +1110,7 @@ fn parse_central_directory(
 
         let name = String::from_utf8_lossy(&cd[name_start..extra_start]).into_owned();
         let _ = validate_zip_entry_path(&name)?;
-        let is_dir = name.ends_with('/');
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
 
         let mut uncompressed_size = u64::from(uncomp_32);
         let mut compressed_size = u64::from(comp_32);
@@ -1188,5 +1283,204 @@ mod tests {
 
         let ok = validate_zip_entry_path("docs/readme.txt").expect("valid relative path");
         assert_eq!(ok, PathBuf::from("docs").join("readme.txt"));
+    }
+
+    #[tokio::test]
+    async fn zip_preview_preserves_embedded_basic_auth_across_range_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut zip_buf = Vec::new();
+        {
+            let cur = std::io::Cursor::new(&mut zip_buf);
+            let mut zw = MinimalZipWriter::new(cur);
+            zw.add_stored_file("hello.txt", b"hello-zip");
+            zw.finish();
+        }
+        let zip_arc = std::sync::Arc::new(zip_buf);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let expected_auth = format!(
+            "authorization: {}",
+            crate::net::auth::build_basic_header("alice", "s3cr3t").to_ascii_lowercase()
+        );
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let zip_data = zip_arc.clone();
+                let exp_auth = expected_auth.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_lower = req.to_ascii_lowercase();
+                    if !req_lower.contains(&exp_auth) {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"zip\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let total = zip_data.len();
+                    if req.starts_with("HEAD ") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+                    let mut start = 0usize;
+                    let mut end = total - 1;
+                    for line in req.lines() {
+                        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                            && let Some((a, b)) = rest.trim().split_once('-')
+                        {
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(total - 1).min(total - 1);
+                        }
+                    }
+                    let slice = &zip_data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().expect("client");
+        let url = format!("http://alice:s3cr3t@{addr}/archive.zip");
+        let preview = zip_preview(&client, &url, &HashMap::new(), &[], None, None)
+            .await
+            .expect("basic auth zip preview");
+        assert!(!preview.url.contains("alice"));
+        assert!(!preview.url.contains("s3cr3t"));
+        assert_eq!(preview.entries.len(), 1);
+        assert_eq!(preview.entries[0].name, "hello.txt");
+        server.abort();
+    }
+
+    struct MinimalZipWriter<W: Write> {
+        inner: W,
+        offset: u32,
+        entries: Vec<(String, u32, u32, u32)>,
+    }
+
+    impl<W: Write> MinimalZipWriter<W> {
+        fn new(inner: W) -> Self {
+            Self {
+                inner,
+                offset: 0,
+                entries: Vec::new(),
+            }
+        }
+
+        fn add_stored_file(&mut self, name: &str, data: &[u8]) {
+            let crc = crc32fast::hash(data);
+            let len = data.len() as u32;
+            let name_b = name.as_bytes();
+            let lfh_off = self.offset;
+            let mut lfh = Vec::with_capacity(30 + name_b.len());
+            lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            lfh.extend_from_slice(&20u16.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(&crc.to_le_bytes());
+            lfh.extend_from_slice(&len.to_le_bytes());
+            lfh.extend_from_slice(&len.to_le_bytes());
+            lfh.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(name_b);
+            self.inner.write_all(&lfh).unwrap();
+            self.inner.write_all(data).unwrap();
+            self.offset += lfh.len() as u32 + len;
+            self.entries.push((name.to_string(), crc, len, lfh_off));
+        }
+
+        fn finish(mut self) {
+            let cd_start = self.offset;
+            let mut cd_size = 0u32;
+            for (name, crc, len, lfh_off) in &self.entries {
+                let name_b = name.as_bytes();
+                let mut cdh = Vec::with_capacity(46 + name_b.len());
+                cdh.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cdh.extend_from_slice(&20u16.to_le_bytes());
+                cdh.extend_from_slice(&20u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&crc.to_le_bytes());
+                cdh.extend_from_slice(&len.to_le_bytes());
+                cdh.extend_from_slice(&len.to_le_bytes());
+                cdh.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u16.to_le_bytes());
+                cdh.extend_from_slice(&0u32.to_le_bytes());
+                cdh.extend_from_slice(&lfh_off.to_le_bytes());
+                cdh.extend_from_slice(name_b);
+                self.inner.write_all(&cdh).unwrap();
+                cd_size += cdh.len() as u32;
+            }
+            let count = self.entries.len() as u16;
+            let mut eocd = Vec::with_capacity(22);
+            eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            eocd.extend_from_slice(&count.to_le_bytes());
+            eocd.extend_from_slice(&count.to_le_bytes());
+            eocd.extend_from_slice(&cd_size.to_le_bytes());
+            eocd.extend_from_slice(&cd_start.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            self.inner.write_all(&eocd).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_unicode_bidi_control_chars_in_zip_entry_paths() {
+        assert!(validate_zip_entry_path("safe\u{202E}exe.txt").is_err());
+        assert!(validate_zip_entry_path("dir/\u{2066}hidden.pdf").is_err());
+    }
+
+    #[test]
+    fn validate_zip_extract_batch_rejects_overlapping_lfh_zip_bombs() {
+        let mk = |index: usize, name: &str, offset: u64, comp: u64, uncomp: u64| ZipEntryInfo {
+            index,
+            name: name.to_string(),
+            compressed_size: comp,
+            uncompressed_size: uncomp,
+            compression_method: 8,
+            crc32: 0,
+            local_header_offset: offset,
+            is_dir: false,
+            modified_timestamp_ms: None,
+        };
+        // Non-overlapping normal entries succeed
+        assert!(
+            validate_zip_extract_batch(&[
+                mk(0, "a.bin", 0, 1000, 2000),
+                mk(1, "b.bin", 2000, 1000, 2000),
+            ])
+            .is_ok()
+        );
+        // Overlapping LFH payloads rejected
+        assert!(
+            validate_zip_extract_batch(&[
+                mk(0, "a.bin", 0, 1000, 5_000_000),
+                mk(1, "b.bin", 0, 1000, 5_000_000),
+            ])
+            .is_err()
+        );
     }
 }

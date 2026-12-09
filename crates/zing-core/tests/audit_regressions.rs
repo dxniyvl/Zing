@@ -226,11 +226,12 @@ async fn resume_existing_preserves_and_resumes_existing_zingpart() {
         .expect("lock")
         .clone();
     assert!(!starts.is_empty(), "expected range requests for remaining bytes");
+    let canary_mid_start = prefix_len / 2 - 32;
     let canary_tail_start = prefix_len.saturating_sub(64);
     assert!(
         starts
             .iter()
-            .filter(|&&s| s != 0 && s != canary_tail_start)
+            .filter(|&&s| s != 0 && s != canary_mid_start && s != canary_tail_start)
             .all(|&s| s >= prefix_len),
         "ResumeExisting re-downloaded bulk bytes below preserved prefix {prefix_len}: starts={starts:?}"
     );
@@ -1362,5 +1363,561 @@ async fn head_accept_ranges_206_missing_content_range_falls_back_cleanly() {
     );
 
     srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn cross_origin_refresh_and_canary_strip_sensitive_headers_and_host_cookies() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let payload: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let tmp = TempDir::new().expect("tmp");
+    let expected_path = tmp.path().join("expected_mirror.bin");
+    std::fs::write(&expected_path, &payload).expect("write expected");
+    let expected_hash = compute_sha256_file(&expected_path).expect("expected sha");
+    let data = Arc::new(payload);
+
+    let leaked_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let addr_b = listener_b.local_addr().expect("addr B");
+    let data_b = Arc::clone(&data);
+    let leaked_b = Arc::clone(&leaked_headers);
+    let srv_b = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_b.accept().await {
+            let data = Arc::clone(&data_b);
+            let leaked = Arc::clone(&leaked_b);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let kl = k.to_ascii_lowercase();
+                        if kl == "authorization" || kl == "cookie" {
+                            if let Ok(mut g) = leaked.lock() {
+                                g.push(format!("{kl}: {}", v.trim()));
+                            }
+                        } else if kl == "range" {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                if let Some(rg) = range_hdr
+                    && let Some(spec) = rg.strip_prefix("bytes=")
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let Ok(start) = s_str.parse::<usize>()
+                {
+                    let end = e_str
+                        .parse::<usize>()
+                        .unwrap_or(data.len() - 1)
+                        .min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(slice).await;
+                    }
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = w.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let save_dir = tmp.path().join("downloads");
+    let db_path = tmp.path().join("state.db");
+    let engine = make_engine(&tmp);
+
+    let mut params = AddDownloadParams::new("http://127.0.0.1:9/origin.bin".to_string());
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("mirror.bin".to_string());
+    params.start_mode = StartMode::Paused;
+    params.headers
+        .insert("Authorization".to_string(), "Bearer old-origin-secret".to_string());
+    params.cookies.push(zing_ipc::CookieSpec {
+        name: "sid".to_string(),
+        value: "host-only-secret".to_string(),
+        domain: String::new(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: true,
+        host_only: false,
+        expires_at_ms: None,
+    });
+    let added = engine.add_download(params).expect("add paused");
+
+    let final_path = save_dir.join("mirror.bin");
+    let part_path = part_path_for(&final_path);
+    let mut part_bytes = vec![0u8; data.len()];
+    part_bytes[..65_536].copy_from_slice(&data[..65_536]);
+    std::fs::write(&part_path, &part_bytes).expect("write part");
+
+    let db = StateDb::open_with_save_dir(&db_path, &save_dir).expect("open db");
+    let mut rec = db.load_download(added.id).unwrap().unwrap();
+    rec.summary.total_bytes = Some(data.len() as u64);
+    rec.summary.downloaded_bytes = 65_536;
+    rec.summary.resumable = true;
+    rec.part_path = part_path.to_string_lossy().into_owned();
+    db.upsert_download(&rec).unwrap();
+    db.checkpoint_segments(
+        added.id,
+        65_536,
+        &[SegmentSpan {
+            index: 0,
+            start_byte: 0,
+            end_byte: data.len() as u64,
+            downloaded_bytes: 65_536,
+            active: false,
+        }],
+    )
+    .unwrap();
+    drop(db);
+
+    engine
+        .refresh_download_address_with_context_async(
+            added.id,
+            Some(format!("http://{addr_b}/mirror.bin")),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("cross-origin refresh");
+
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait");
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(
+        compute_sha256_file(&final_path).expect("sha"),
+        expected_hash
+    );
+
+    let leaked = leaked_headers.lock().expect("lock").clone();
+    assert!(
+        leaked.is_empty(),
+        "old-origin credentials leaked to new origin: {leaked:?}"
+    );
+
+    srv_b.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn orphan_part_with_valid_head_but_zero_tail_fails_canary_and_truncates_cleanly() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let payload: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 29 + 11) % 251) as u8)
+        .collect();
+    let tmp = TempDir::new().expect("tmp");
+    let expected_path = tmp.path().join("expected_orphan_tail.bin");
+    std::fs::write(&expected_path, &payload).expect("write expected");
+    let expected_hash = compute_sha256_file(&expected_path).expect("expected sha");
+    let data = Arc::new(payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let data_srv = Arc::clone(&data);
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let data = Arc::clone(&data_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_string());
+                    }
+                }
+                if let Some(rg) = range_hdr
+                    && let Some(spec) = rg.strip_prefix("bytes=")
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let Ok(start) = s_str.parse::<usize>()
+                {
+                    let end = e_str
+                        .parse::<usize>()
+                        .unwrap_or(data.len() - 1)
+                        .min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(slice).await;
+                    }
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = w.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+    let final_path = save_dir.join("orphan_tail.bin");
+    let part_path = part_path_for(&final_path);
+    let mut orphan = vec![0u8; 128 * 1024];
+    orphan[..65_536].copy_from_slice(&data[..65_536]);
+    std::fs::write(&part_path, &orphan).expect("write orphan");
+
+    let mut params = AddDownloadParams::new(format!("http://{addr}/orphan_tail.bin"));
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("orphan_tail.bin".to_string());
+    params.conflict_policy = ConflictPolicy::ResumeExisting;
+    let added = engine.add_download(params).expect("add");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait");
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(
+        compute_sha256_file(&final_path).expect("sha"),
+        expected_hash
+    );
+
+    srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn non_resumable_fallback_with_larger_orphan_part_truncates_cleanly() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let payload: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 19 + 3) % 251) as u8)
+        .collect();
+    let tmp = TempDir::new().expect("tmp");
+    let expected_path = tmp.path().join("expected_non_resumable.bin");
+    std::fs::write(&expected_path, &payload).expect("write expected");
+    let expected_hash = compute_sha256_file(&expected_path).expect("expected sha");
+    let data = Arc::new(payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let data_srv = Arc::clone(&data);
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let data = Arc::clone(&data_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = w.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+    let final_path = save_dir.join("non_resumable.bin");
+    let part_path = part_path_for(&final_path);
+    std::fs::write(&part_path, vec![0xAAu8; 128 * 1024]).expect("write larger orphan");
+
+    let mut params = AddDownloadParams::new(format!("http://{addr}/non_resumable.bin"));
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("non_resumable.bin".to_string());
+    params.conflict_policy = ConflictPolicy::ResumeExisting;
+    let added = engine.add_download(params).expect("add");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait");
+    assert_eq!(done.state, DownloadState::Completed);
+    assert_eq!(
+        std::fs::metadata(&final_path).expect("meta").len(),
+        data.len() as u64
+    );
+    assert_eq!(
+        compute_sha256_file(&final_path).expect("sha"),
+        expected_hash
+    );
+
+    srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn speed_limited_pause_and_immediate_remove_never_leaks_part_file_handle() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+    let final_path = save_dir.join("limited_cancel.bin");
+    let part_path = part_path_for(&final_path);
+
+    let mut params = AddDownloadParams::new(server.url("/range/4194304"));
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("limited_cancel.bin".to_string());
+    params.speed_limit_bps = Some(128 * 1024);
+    params.max_connections = Some(4);
+    let added = engine.add_download(params).expect("add");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if part_path.exists()
+            && engine
+                .get_download_async(added.id)
+                .await
+                .is_ok_and(|s| s.downloaded_bytes > 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let _ = engine.pause(added.id).await;
+    engine
+        .remove(added.id, true)
+        .await
+        .expect("remove with delete_files must succeed without Windows sharing violation");
+    assert!(
+        !part_path.exists(),
+        ".zingpart must be deleted cleanly without leaked file handle"
+    );
+
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn http_429_step_down_never_orphans_segment_or_fails_transfer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let size = 1024 * 1024usize;
+    let payload: Vec<u8> = (0..size).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let tmp = TempDir::new().expect("tmp");
+    let expected_path = tmp.path().join("expected_429.bin");
+    std::fs::write(&expected_path, &payload).expect("write expected");
+    let expected_hash = compute_sha256_file(&expected_path).expect("expected sha");
+    let data = Arc::new(payload);
+    let returned_429 = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let data_srv = Arc::clone(&data);
+    let ret_429_srv = Arc::clone(&returned_429);
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let data = Arc::clone(&data_srv);
+            let ret_429 = Arc::clone(&ret_429_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let mut range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_string());
+                    }
+                }
+                if let Some(rg) = range_hdr
+                    && let Some(spec) = rg.strip_prefix("bytes=")
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let Ok(start) = s_str.parse::<usize>()
+                {
+                    if start == 0 && !ret_429.swap(true, Ordering::AcqRel) {
+                        let _ = w
+                            .write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let end = e_str
+                        .parse::<usize>()
+                        .unwrap_or(data.len() - 1)
+                        .min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = w.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = w.write_all(slice).await;
+                    }
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = w.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = w.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+    let mut params = AddDownloadParams::new(format!("http://{addr}/stepdown.bin"));
+    params.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    params.filename_override = Some("stepdown.bin".to_string());
+    params.max_connections = Some(2);
+    let added = engine.add_download(params).expect("add");
+    let done = engine
+        .wait_for_terminal(added.id, Duration::from_secs(15))
+        .await
+        .expect("wait");
+    assert_eq!(done.state, DownloadState::Completed, "err={:?}", done.error);
+    assert!(returned_429.load(Ordering::Acquire));
+    assert_eq!(
+        compute_sha256_file(&save_dir.join("stepdown.bin")).expect("sha"),
+        expected_hash
+    );
+
+    srv.abort();
+    engine.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn resume_vs_remove_never_resurrects_deleted_download_or_drifts_queued_count() {
+    let server = MockHttpServer::start().await;
+    let tmp = TempDir::new().expect("tmp");
+    let engine = make_engine(&tmp);
+    let save_dir = tmp.path().join("downloads");
+
+    // Part A: Race resume_async(id, true) vs remove(id, true) across 10 iterations.
+    for i in 0..10 {
+        let mut p = AddDownloadParams::new(server.url("/range/1048576"));
+        p.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+        p.filename_override = Some(format!("race_rm_{i}.bin"));
+        p.start_mode = StartMode::Paused;
+        let added = engine.add_download(p).expect("add paused");
+
+        let (res_resume, res_remove) =
+            tokio::join!(engine.resume_async(added.id, true), engine.remove(added.id, true));
+        let _ = res_resume;
+        // Wait for any in-flight supervisor cleanup, then verify the deleted item stays deleted.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if res_remove.is_ok() {
+            let lookup = engine.get_download_async(added.id).await;
+            assert!(
+                matches!(lookup, Err(zing_core::CoreError::NotFound(_))),
+                "deleted download {} resurrected after resume/remove race: {lookup:?}",
+                added.id
+            );
+        }
+    }
+
+    // Part B: Race two concurrent resume_async(id, true) calls on a Queued item.
+    let mut pq1 = AddDownloadParams::new(server.url("/range/262144"));
+    pq1.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    pq1.filename_override = Some("queued_race_1.bin".to_string());
+    pq1.start_mode = StartMode::Queue;
+    let q1 = engine.add_download(pq1).expect("add q1").id;
+
+    let mut pq2 = AddDownloadParams::new(server.url("/range/262144"));
+    pq2.save_dir_override = Some(save_dir.to_string_lossy().into_owned());
+    pq2.filename_override = Some("queued_race_2.bin".to_string());
+    pq2.start_mode = StartMode::Queue;
+    let q2 = engine.add_download(pq2).expect("add q2").id;
+
+    assert_eq!(engine.queued_count(), 2);
+    let (r1, r2) = tokio::join!(engine.resume_async(q1, true), engine.resume_async(q1, true));
+    r1.expect("first resume");
+    r2.expect("second resume");
+    assert_eq!(
+        engine.queued_count(),
+        1,
+        "concurrent resume_async(q1, true) must decrement queued_count exactly once"
+    );
+
+    let _ = engine.remove(q1, true).await;
+    let _ = engine.remove(q2, true).await;
     engine.shutdown_graceful().await;
 }

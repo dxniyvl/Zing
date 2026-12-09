@@ -175,7 +175,7 @@ export const ZingSelect: React.FC<ZingSelectProps> = ({
           if (!disabled) setOpen((prev) => !prev);
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={`flex items-center justify-between gap-2 text-left transition-colors ${
+        className={`flex items-center justify-between gap-2 text-start transition-colors ${
           disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
         } ${className}`}
       >
@@ -214,7 +214,7 @@ export const ZingSelect: React.FC<ZingSelectProps> = ({
                     setOpen(false);
                     triggerRef.current?.focus();
                   }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-start text-[12px] transition-colors ${
                     opt.disabled
                       ? "cursor-not-allowed text-[var(--text-muted)] opacity-40"
                       : selected

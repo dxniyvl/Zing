@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zing_cli::args::parse_cli_args;
-use zing_cli::{CliOutcome, execute_cli};
+use zing_cli::{CliOutcome, execute_cli_for_test as execute_cli};
 use zing_core::ipc_server::serve_named_pipe_for_test as serve_named_pipe;
 use zing_core::storage::file::compute_sha256_file;
 use zing_core::{DownloadEngine, EngineConfig};
@@ -817,7 +817,7 @@ async fn cli_torrent_preview_and_loopback_wait_exits_at_completed_without_blocki
 
     // 3b. `system.open_torrent_inputs` from UiMain emits TorrentPromptRequested + FocusUi, rejected from NmhChrome.
     let mut daemon_ev = daemon.subscribe_events();
-    let pipe_client = zing_ipc::PipeClient::new(&pipe_name);
+    let pipe_client = zing_ipc::PipeClient::new_for_test(&pipe_name);
     let nmh_res = pipe_client
         .call(
             zing_ipc::ClientKind::NmhChrome,
@@ -987,7 +987,7 @@ async fn p1_3_70_concurrent_idle_clients_do_not_starve_fast_fail_probes() {
     }
 
     // Fast-fail probe & active RPC MUST succeed promptly while 70 idle clients sit open!
-    let probe_client = zing_ipc::PipeClient::new(&pipe_name);
+    let probe_client = zing_ipc::PipeClient::new_for_test(&pipe_name);
     let started = std::time::Instant::now();
     assert!(
         probe_client.is_running().await,

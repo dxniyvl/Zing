@@ -189,7 +189,7 @@ async function hydrate() {
     mediaList.innerHTML = "";
     for (const s of streams) {
       const row = document.createElement("div");
-      row.className = "link-row";
+      row.className = "link-item";
       const title = document.createElement("span");
       title.className = "link-name";
       const badgeTag = s.probing

@@ -252,9 +252,18 @@ pub fn build_digest_header(
         .get("algorithm")
         .map(String::as_str)
         .unwrap_or("MD5");
-    let algo_upper = algo_raw.to_ascii_uppercase();
-    let use_sha256 = algo_upper.starts_with("SHA-256") || algo_upper.starts_with("SHA256");
-    let is_sess = algo_upper.ends_with("-SESS");
+    let algo_upper = algo_raw.trim().to_ascii_uppercase();
+    let (use_sha256, is_sess, algo_canonical) = match algo_upper.as_str() {
+        "MD5" => (false, false, "MD5"),
+        "MD5-SESS" => (false, true, "MD5-sess"),
+        "SHA-256" => (true, false, "SHA-256"),
+        "SHA-256-SESS" => (true, true, "SHA-256-sess"),
+        _ => {
+            return Err(CoreError::Internal(format!(
+                "unsupported Digest algorithm '{algo_raw}'"
+            )));
+        }
+    };
 
     let hash_hex = |data: &str| -> String {
         if use_sha256 {
@@ -274,11 +283,22 @@ pub fn build_digest_header(
     }
     let ha2 = hash_hex(&format!("{method}:{request_uri}"));
 
-    let qop_opt = challenge.params.get("qop").and_then(|q| {
-        q.split(',')
-            .map(str::trim)
-            .find(|token| token.eq_ignore_ascii_case("auth"))
-    });
+    let qop_opt = match challenge.params.get("qop") {
+        Some(raw_qop) => {
+            if raw_qop
+                .split(',')
+                .map(str::trim)
+                .any(|token| token.eq_ignore_ascii_case("auth"))
+            {
+                Some("auth")
+            } else {
+                return Err(CoreError::Internal(format!(
+                    "unsupported Digest qop '{raw_qop}'"
+                )));
+            }
+        }
+        None => None,
+    };
 
     let nc_hex = format!("{nc:08x}");
     let response = if let Some(qop) = qop_opt {
@@ -293,7 +313,7 @@ pub fn build_digest_header(
         format!("nonce=\"{}\"", escape_quoted(nonce)),
         format!("uri=\"{}\"", escape_quoted(request_uri)),
         format!("response=\"{response}\""),
-        format!("algorithm={algo_raw}"),
+        format!("algorithm={algo_canonical}"),
     ];
     if let Some(qop) = qop_opt {
         parts.push(format!("qop={qop}"));
@@ -328,7 +348,7 @@ pub fn lookup_site_credentials(
 
     let host = url.host_str()?;
     let entry: CredentialEntry = vault?.find(CredentialScope::Site, host, realm).ok()??;
-    Some((entry.username, entry.password, entry.domain))
+    Some((entry.username.clone(), entry.password.clone(), entry.domain.clone()))
 }
 
 /// Resolves proxy credentials from an explicit `ProxyConfig` or the DPAPI-backed
@@ -366,7 +386,15 @@ pub fn lookup_proxy_credentials(
     let entry: CredentialEntry = vault?
         .find(CredentialScope::Proxy, &effective.host, realm)
         .ok()??;
-    Some((entry.username, entry.password))
+    Some((entry.username.clone(), entry.password.clone()))
+}
+
+fn generate_digest_cnonce() -> String {
+    let mut h = Sha256::new();
+    h.update(uuid::Uuid::now_v7().as_bytes());
+    h.update(uuid::Uuid::now_v7().as_bytes());
+    let digest = h.finalize();
+    hex::encode(&digest[..16])
 }
 
 /// Computes an `Authorization` header in response to HTTP `401 Unauthorized` challenges
@@ -386,7 +414,7 @@ pub fn respond_to_challenges(
     if let Some(ch) = challenges.iter().find(|c| c.scheme == AuthScheme::Digest)
         && let Some((user, pass, _)) = lookup_site_credentials(url, ch.realm.as_deref(), vault)
     {
-        let cnonce = hex::encode(&uuid::Uuid::now_v7().as_bytes()[..8]);
+        let cnonce = generate_digest_cnonce();
         let header = build_digest_header(ch, method, &request_uri, &user, &pass, 1, &cnonce)?;
         return Ok(Some(header));
     }
@@ -417,7 +445,7 @@ pub fn respond_to_proxy_challenges(
         && let Some((user, pass)) =
             lookup_proxy_credentials(proxy, url.scheme(), ch.realm.as_deref(), vault)
     {
-        let cnonce = hex::encode(&uuid::Uuid::now_v7().as_bytes()[..8]);
+        let cnonce = generate_digest_cnonce();
         let header = build_digest_header(ch, method, &request_uri, &user, &pass, 1, &cnonce)?;
         return Ok(Some(header));
     }
@@ -468,5 +496,37 @@ mod tests {
             vec!["Negotiate", "NTLM"]
         );
         assert!(find_unsupported_auth_schemes(&["Basic realm=\"x\""]).is_empty());
+    }
+
+    #[test]
+    fn digest_hardens_cnonce_entropy_and_rejects_injected_or_unsupported_params() {
+        let c1 = generate_digest_cnonce();
+        let c2 = generate_digest_cnonce();
+        assert_eq!(c1.len(), 32);
+        assert_eq!(c2.len(), 32);
+        assert_ne!(c1, c2);
+        assert_ne!(&c1[..12], &c2[..12]);
+
+        let injected = parse_auth_challenges(&[
+            r#"Digest realm="r", nonce="n", qop="auth", algorithm="MD5, foo=bar""#,
+        ]);
+        assert!(build_digest_header(&injected[0], "GET", "/", "u", "p", 1, &c1).is_err());
+
+        let sha512 = parse_auth_challenges(&[
+            r#"Digest realm="r", nonce="n", qop="auth", algorithm="SHA-512-256""#,
+        ]);
+        assert!(build_digest_header(&sha512[0], "GET", "/", "u", "p", 1, &c1).is_err());
+
+        let auth_int = parse_auth_challenges(&[
+            r#"Digest realm="r", nonce="n", qop="auth-int", algorithm="SHA-256""#,
+        ]);
+        assert!(build_digest_header(&auth_int[0], "GET", "/", "u", "p", 1, &c1).is_err());
+
+        let multi_qop = parse_auth_challenges(&[
+            r#"Digest realm="r", nonce="n", qop="auth, auth-int", algorithm="SHA-256""#,
+        ]);
+        let hdr = build_digest_header(&multi_qop[0], "GET", "/", "u", "p", 1, &c1).expect("auth");
+        assert!(hdr.contains("algorithm=SHA-256"));
+        assert!(hdr.contains("qop=auth"));
     }
 }

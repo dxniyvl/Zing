@@ -188,6 +188,27 @@ pub struct PersistedDownload {
     pub media_selection: Option<MediaSelection>,
 }
 
+impl Drop for PersistedDownload {
+    fn drop(&mut self) {
+        for v in self.headers.values_mut() {
+            zeroize::Zeroize::zeroize(v);
+        }
+        for c in &mut self.cookies {
+            zeroize::Zeroize::zeroize(&mut c.value);
+        }
+        if let Some(ref mut p) = self.proxy {
+            if let Some(ref mut pass) = p.password {
+                zeroize::Zeroize::zeroize(pass);
+            }
+            for fb in &mut p.fallback_proxies {
+                if let Some(ref mut pass) = fb.password {
+                    zeroize::Zeroize::zeroize(pass);
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for PersistedDownload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut safe_summary = self.summary.clone();
@@ -537,7 +558,7 @@ fn init_write_connection(path: &Path) -> Result<Connection, CoreError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(crate::storage::file::to_windows_extended_path(parent))?;
     }
 
     let conn = Connection::open(path)?;
@@ -765,6 +786,25 @@ impl StateDb {
     }
 
     /// Purges all RAM-only Incognito (`ephemeral_session == true`) download, segment, and torrent records.
+    /// Returns `(id, part_path, save_dir)` for incomplete ephemeral downloads so shutdown can purge
+    /// partial `.zingpart` and `.zing_<id>` files from disk before clearing RAM state.
+    pub fn incomplete_ephemeral_cleanup_targets(&self) -> Vec<(Uuid, String, String)> {
+        let Ok(g) = self.ephemeral.lock() else {
+            return Vec::new();
+        };
+        g.downloads
+            .values()
+            .filter(|rec| rec.summary.state != DownloadState::Completed)
+            .map(|rec| {
+                (
+                    rec.summary.id,
+                    rec.part_path.clone(),
+                    rec.summary.save_dir.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn clear_ephemeral(&self) {
         if let Ok(mut g) = self.ephemeral.lock() {
             g.downloads.clear();
@@ -855,6 +895,27 @@ impl StateDb {
             .await
     }
 
+    /// Updates an existing download row without re-inserting it if concurrently deleted.
+    /// Returns `Ok(true)` if the row existed and was updated, or `Ok(false)` if it was absent.
+    pub async fn update_download_if_exists_async(
+        &self,
+        rec: PersistedDownload,
+    ) -> Result<bool, CoreError> {
+        if rec.ephemeral_session {
+            if let Ok(mut g) = self.ephemeral.lock() {
+                if g.downloads.contains_key(&rec.summary.id) {
+                    g.downloads
+                        .insert(rec.summary.id, sanitize_ephemeral_record(&rec));
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        self.actor
+            .write_async(move |conn| write_download_on_conn(conn, &rec, true))
+            .await
+    }
+
     /// Atomically inserts or updates a batch of downloads inside a single SQLite transaction.
     pub fn upsert_downloads_batch(&self, recs: &[PersistedDownload]) -> Result<(), CoreError> {
         let mut persistent = Vec::with_capacity(recs.len());
@@ -938,6 +999,19 @@ impl StateDb {
         error: Option<DownloadErrorInfo>,
         completed_at_ms: Option<i64>,
     ) -> Result<(), CoreError> {
+        let _ = self
+            .update_download_state_if_exists_async(id, state, error, completed_at_ms)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_download_state_if_exists_async(
+        &self,
+        id: Uuid,
+        state: DownloadState,
+        error: Option<DownloadErrorInfo>,
+        completed_at_ms: Option<i64>,
+    ) -> Result<bool, CoreError> {
         if let Ok(mut g) = self.ephemeral.lock()
             && let Some(rec) = g.downloads.get_mut(&id)
         {
@@ -946,11 +1020,17 @@ impl StateDb {
             if let Some(ts) = completed_at_ms {
                 rec.summary.completed_at_ms = Some(ts);
             }
-            return Ok(());
+            return Ok(true);
         }
         self.actor
             .write_async(move |conn| {
-                update_download_state_on_conn(conn, id, state, error.as_ref(), completed_at_ms)
+                update_download_state_on_conn_checked(
+                    conn,
+                    id,
+                    state,
+                    error.as_ref(),
+                    completed_at_ms,
+                )
             })
             .await
     }
@@ -1771,6 +1851,32 @@ impl StateDb {
             .await
     }
 
+    /// Detaches `part_path` and segment spans from `prior_id` when another download adopts its
+    /// `.zingpart` via `ConflictPolicy::ResumeExisting`, preventing dual concurrent writers.
+    pub async fn detach_part_path_async(&self, prior_id: Uuid) -> Result<(), CoreError> {
+        if let Ok(mut g) = self.ephemeral.lock()
+            && let Some(rec) = g.downloads.get_mut(&prior_id)
+        {
+            rec.part_path.clear();
+            rec.summary.downloaded_bytes = 0;
+            g.segments.remove(&prior_id);
+            return Ok(());
+        }
+        self.actor
+            .write_async(move |conn| {
+                let id_str = prior_id.to_string();
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE downloads SET part_path = '', downloaded_bytes = 0 WHERE id = ?1",
+                    params![&id_str],
+                )?;
+                tx.execute("DELETE FROM segments WHERE download_id = ?1", params![&id_str])?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Returns `true` if any existing non-completed download (persistent or ephemeral) owns `part_path`,
     /// excluding `exclude_id`, so `ConflictPolicy::Overwrite` cannot truncate another download's `.zingpart`.
     pub async fn has_non_completed_by_part_path_async(
@@ -2549,6 +2655,15 @@ fn upsert_sync_item_on_conn(
 }
 
 fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result<(), CoreError> {
+    let _ = write_download_on_conn(conn, rec, false)?;
+    Ok(())
+}
+
+fn write_download_on_conn(
+    conn: &Connection,
+    rec: &PersistedDownload,
+    only_if_exists: bool,
+) -> Result<bool, CoreError> {
     let s = &rec.summary;
     // For Incognito (`ephemeral_session == true`), never persist real URLs, source pages,
     // headers, cookies, or media_selection metadata into SQLite.
@@ -2635,6 +2750,81 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
     };
     let ftp_mode_str = ftp_mode_to_str(rec.ftp_mode);
     let conflict_policy_str = conflict_policy_to_str(rec.conflict_policy);
+
+    if only_if_exists {
+        let mut stmt = conn.prepare_cached(
+            "
+            UPDATE downloads SET
+                url = ?2,
+                source_page_url = ?3,
+                filename = ?4,
+                save_dir = ?5,
+                part_path = ?6,
+                category = ?7,
+                queue_id = ?8,
+                state = ?9,
+                total_bytes = ?10,
+                downloaded_bytes = ?11,
+                resumable = ?12,
+                max_connections = ?13,
+                speed_limit_bps = ?14,
+                source_kind = ?15,
+                etag = ?16,
+                last_modified = ?17,
+                expected_checksum_json = ?18,
+                error_json = ?19,
+                headers_json = ?20,
+                cookies_json = ?21,
+                link_refresh_armed = ?22,
+                completed_at_ms = ?23,
+                proxy_blob = ?24,
+                ftp_mode = ?25,
+                conflict_policy = ?26,
+                explicit_save_dir = ?27,
+                headers_blob = ?28,
+                cookies_blob = ?29,
+                ephemeral_session = ?30,
+                explicit_category = ?31,
+                media_selection_json = ?32
+            WHERE id = ?1
+            ",
+        )?;
+        let rows = stmt.execute(params![
+            s.id.to_string(),
+            safe_url,
+            safe_source_page_url,
+            s.filename,
+            s.save_dir,
+            rec.part_path,
+            cat_str,
+            s.queue_id,
+            state_str,
+            s.total_bytes.map(|v| v as i64),
+            s.downloaded_bytes as i64,
+            i32::from(s.resumable),
+            i64::from(s.max_connections),
+            s.speed_limit_bps.map(|v| v as i64),
+            kind_str,
+            s.etag,
+            s.last_modified,
+            checksum_json,
+            error_json,
+            headers_json,
+            cookies_json,
+            i32::from(s.link_refresh_armed),
+            s.completed_at_ms,
+            proxy_blob,
+            ftp_mode_str,
+            conflict_policy_str,
+            i32::from(rec.explicit_save_dir),
+            headers_blob,
+            cookies_blob,
+            i32::from(rec.ephemeral_session),
+            i32::from(rec.explicit_category),
+            safe_media_selection_json,
+        ])?;
+        return Ok(rows > 0);
+    }
 
     let mut stmt = conn.prepare_cached(
         "
@@ -2726,7 +2916,7 @@ fn upsert_download_on_conn(conn: &Connection, rec: &PersistedDownload) -> Result
         i32::from(rec.explicit_category),
         safe_media_selection_json,
     ])?;
-    Ok(())
+    Ok(true)
 }
 
 fn upsert_downloads_batch_on_conn(
@@ -2753,8 +2943,9 @@ pub(crate) fn scrub_urls_for_ephemeral(msg: &str) -> String {
         // Walk backwards over ASCII scheme chars before `://`.
         let before = &rest[..pos];
         let scheme_start = before
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
-            .map(|idx| idx + 1)
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map(|(idx, c)| idx + c.len_utf8())
             .unwrap_or(0);
         let scheme = &before[scheme_start..];
         let after = &rest[pos + 3..];
@@ -2809,6 +3000,17 @@ fn update_download_state_on_conn(
     error: Option<&DownloadErrorInfo>,
     completed_at_ms: Option<i64>,
 ) -> Result<(), CoreError> {
+    let _ = update_download_state_on_conn_checked(conn, id, state, error, completed_at_ms)?;
+    Ok(())
+}
+
+fn update_download_state_on_conn_checked(
+    conn: &Connection,
+    id: Uuid,
+    state: DownloadState,
+    error: Option<&DownloadErrorInfo>,
+    completed_at_ms: Option<i64>,
+) -> Result<bool, CoreError> {
     let id_str = id.to_string();
     let is_ephemeral: bool = conn
         .query_row(
@@ -2834,8 +3036,8 @@ fn update_download_state_on_conn(
     let mut stmt = conn.prepare_cached(
         "UPDATE downloads SET state = ?2, error_json = ?3, completed_at_ms = COALESCE(?4, completed_at_ms) WHERE id = ?1",
     )?;
-    stmt.execute(params![id_str, state_str, error_json, completed_at_ms])?;
-    Ok(())
+    let rows = stmt.execute(params![id_str, state_str, error_json, completed_at_ms])?;
+    Ok(rows > 0)
 }
 
 fn checkpoint_segments_on_conn(
@@ -2858,13 +3060,16 @@ fn checkpoint_segments_on_conn(
         let mut del = tx.prepare_cached("DELETE FROM segments WHERE download_id = ?1")?;
         del.execute(params![id_str])?;
     } else {
-        let existing_count: i64 = {
-            let mut cnt = tx.prepare_cached(
-                "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+        let is_dense_from_zero = spans
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.index as usize == i);
+        if is_dense_from_zero {
+            let mut del_stale = tx.prepare_cached(
+                "DELETE FROM segments WHERE download_id = ?1 AND (seg_index < 0 OR seg_index >= ?2)",
             )?;
-            cnt.query_row(params![id_str], |r| r.get(0))?
-        };
-        if existing_count as usize > spans.len() {
+            del_stale.execute(params![id_str, spans.len() as i64])?;
+        } else {
             let mut del = tx.prepare_cached("DELETE FROM segments WHERE download_id = ?1")?;
             del.execute(params![id_str])?;
         }
@@ -3064,25 +3269,45 @@ fn load_segments_on_conn(conn: &Connection, id: Uuid) -> Result<Vec<SegmentSpan>
     let mut stmt = conn.prepare_cached(
         "SELECT seg_index, start_byte, current_byte, end_byte FROM segments WHERE download_id = ?1 ORDER BY seg_index ASC",
     )?;
-    let rows = stmt
+    let raw_rows = stmt
         .query_map(params![id.to_string()], |row| {
-            let index: i64 = row.get(0)?;
-            let start_byte: i64 = row.get(1)?;
-            let current_byte: i64 = row.get(2)?;
-            let end_byte: i64 = row.get(3)?;
-            let start = start_byte.max(0) as u64;
-            let current = current_byte.max(start_byte) as u64;
-            let end = end_byte.max(current_byte) as u64;
-            Ok(SegmentSpan {
-                index: index.max(0) as u32,
-                start_byte: start,
-                end_byte: end,
-                downloaded_bytes: current.saturating_sub(start),
-                active: false,
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for (index, start_byte, current_byte, end_byte) in raw_rows {
+        if index < 0
+            || start_byte < 0
+            || current_byte < 0
+            || end_byte < 0
+            || current_byte < start_byte
+            || current_byte > end_byte
+        {
+            return Err(CoreError::Internal(format!(
+                "corrupt segment bounds in SQLite for {id}: idx={index}, start={start_byte}, cur={current_byte}, end={end_byte}"
+            )));
+        }
+        let start = start_byte as u64;
+        let current = current_byte as u64;
+        let end = end_byte as u64;
+        let idx = u32::try_from(index).map_err(|_| {
+            CoreError::Internal(format!("segment index {index} out of u32 range for {id}"))
+        })?;
+        out.push(SegmentSpan {
+            index: idx,
+            start_byte: start,
+            end_byte: end,
+            downloaded_bytes: current.saturating_sub(start),
+            active: false,
+        });
+    }
+    Ok(out)
 }
 
 fn list_categories_on_conn(conn: &Connection) -> Result<Vec<CategoryRule>, CoreError> {
@@ -4267,5 +4492,115 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seg_count, 0, "segments must be deleted on completion");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_prunes_non_dense_ghost_segments_and_loader_rejects_corrupt_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open_with_save_dir(&dir.path().join("state.db"), dir.path()).unwrap();
+        let id = Uuid::now_v7();
+        let rec = PersistedDownload {
+            summary: DownloadSummary {
+                id,
+                url: "https://example.com/a.bin".to_string(),
+                source_page_url: None,
+                filename: "a.bin".to_string(),
+                save_dir: dir.path().to_string_lossy().into_owned(),
+                category: CategoryKind::General,
+                queue_id: "main".to_string(),
+                state: DownloadState::Paused,
+                total_bytes: Some(4096),
+                downloaded_bytes: 0,
+                resumable: true,
+                max_connections: 4,
+                active_connections: 0,
+                speed_bps: 0,
+                eta_seconds: None,
+                speed_limit_bps: None,
+                source_kind: SourceKind::Http,
+                etag: None,
+                last_modified: None,
+                expected_checksum: None,
+                error: None,
+                link_refresh_armed: false,
+                created_at_ms: 1,
+                completed_at_ms: None,
+                ephemeral_session: false,
+                torrent: None,
+            },
+            part_path: String::new(),
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            proxy: None,
+            ftp_mode: FtpMode::default(),
+            conflict_policy: ConflictPolicy::AutoRename,
+            explicit_save_dir: false,
+            explicit_category: false,
+            ephemeral_session: false,
+            media_selection: None,
+        };
+        db.upsert_download_async(rec).await.unwrap();
+
+        // Seed non-dense ghost segment indices [10, 11]
+        db.checkpoint_segments_async(
+            id,
+            0,
+            vec![
+                SegmentSpan { index: 10, start_byte: 0, end_byte: 511, downloaded_bytes: 0, active: false },
+                SegmentSpan { index: 11, start_byte: 512, end_byte: 1023, downloaded_bytes: 0, active: false },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Checkpoint 4 dense segments [0..3]; ghost indices 10, 11 must be deleted!
+        let dense: Vec<SegmentSpan> = (0u32..4)
+            .map(|i| SegmentSpan {
+                index: i,
+                start_byte: u64::from(i) * 1024,
+                end_byte: u64::from(i) * 1024 + 1023,
+                downloaded_bytes: 0,
+                active: false,
+            })
+            .collect();
+        db.checkpoint_segments_async(id, 0, dense).await.unwrap();
+        let loaded = db.load_segments_async(id).await.unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded.iter().map(|s| s.index).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+
+        // Negative or inverted bounds must return Err instead of wrapping to u64::MAX / inflating end_byte
+        db.actor
+            .write_sync(move |conn| {
+                conn.execute(
+                    "UPDATE segments SET current_byte = -5 WHERE download_id = ?1 AND seg_index = 0",
+                    params![id.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(db.load_segments_async(id).await.is_err());
+
+        db.actor
+            .write_sync(move |conn| {
+                conn.execute(
+                    "UPDATE segments SET current_byte = 9999 WHERE download_id = ?1 AND seg_index = 0",
+                    params![id.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(db.load_segments_async(id).await.is_err());
+    }
+
+    #[test]
+    fn scrub_urls_for_ephemeral_handles_multibyte_utf8_before_scheme() {
+        let s1 = "下载失败：https://example.com/secret?t=1";
+        assert_eq!(scrub_urls_for_ephemeral(s1), "下载失败：ephemeral://redacted");
+
+        let s2 = "error—ftp://user:pass@host/a and 🦀http://127.0.0.1/x";
+        assert_eq!(
+            scrub_urls_for_ephemeral(s2),
+            "error—ephemeral://redacted and 🦀ephemeral://redacted"
+        );
     }
 }

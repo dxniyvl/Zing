@@ -23,6 +23,13 @@ import type {
   TorrentSettings,
 } from "@zing/protocol";
 import { formatBytes, formatInfoHashShort } from "../lib/format";
+import {
+  clampRatioLimitOnBlur,
+  clampTimeLimitOnBlur,
+  formatRatioPercentDraft,
+  parseRatioLimitDraft,
+  parseTimeLimitDraft,
+} from "../lib/numericDraft";
 import { api, isTauriRuntime } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { useZingMotion } from "../lib/motion";
@@ -69,7 +76,13 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
   const [seedingPolicy, setSeedingPolicy] = useState<SeedingPolicy>(() => ({
     ...defaultTorrentSettings.default_seeding_policy,
   }));
-  const [sequential, setSequential] = useState(defaultTorrentSettings.sequential_default);
+  const [ratioLimitInput, setRatioLimitInput] = useState<string>(() =>
+    formatRatioPercentDraft(defaultTorrentSettings.default_seeding_policy.ratio_limit_percent)
+  );
+  const [timeLimitInput, setTimeLimitInput] = useState<string>(() =>
+    String(defaultTorrentSettings.default_seeding_policy.time_limit_secs)
+  );
+  const sequential = defaultTorrentSettings.sequential_default;
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -81,6 +94,7 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
       .previewTorrent({
         input: target.input ?? null,
         torrent_base64: target.torrent_base64 ?? null,
+        ephemeral_session: Boolean(target.ephemeral_session),
       })
       .then((res) => {
         if (!active) return;
@@ -326,13 +340,13 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
 
                 {/* Search + File List */}
                 <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <Search className="pointer-events-none absolute start-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="text"
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
                     placeholder={t("torrent.filterPlaceholder")}
-                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] py-1.5 pl-8 pr-2.5 text-[12px] text-[var(--text-primary)]"
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] py-1.5 ps-8 pe-2.5 text-[12px] text-[var(--text-primary)]"
                   />
                 </div>
 
@@ -445,15 +459,28 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                         min={0.1}
                         max={100}
                         step={0.1}
-                        value={(seedingPolicy.ratio_limit_percent / 100).toFixed(2)}
+                        value={ratioLimitInput}
                         onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v > 0) {
+                          const raw = e.target.value;
+                          setRatioLimitInput(raw);
+                          const pct = parseRatioLimitDraft(raw);
+                          if (pct !== undefined) {
                             setSeedingPolicy((p) => ({
                               ...p,
-                              ratio_limit_percent: Math.round(v * 100),
+                              ratio_limit_percent: pct,
                             }));
                           }
+                        }}
+                        onBlur={() => {
+                          const { percent, text } = clampRatioLimitOnBlur(
+                            ratioLimitInput,
+                            seedingPolicy.ratio_limit_percent
+                          );
+                          setRatioLimitInput(text);
+                          setSeedingPolicy((p) => ({
+                            ...p,
+                            ratio_limit_percent: percent,
+                          }));
                         }}
                         className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
                       />
@@ -469,15 +496,28 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                         type="number"
                         min={60}
                         step={60}
-                        value={seedingPolicy.time_limit_secs}
+                        value={timeLimitInput}
                         onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && valSafePositive(v)) {
+                          const raw = e.target.value;
+                          setTimeLimitInput(raw);
+                          const secs = parseTimeLimitDraft(raw);
+                          if (secs !== undefined) {
                             setSeedingPolicy((p) => ({
                               ...p,
-                              time_limit_secs: Math.round(v),
+                              time_limit_secs: secs,
                             }));
                           }
+                        }}
+                        onBlur={() => {
+                          const { secs, text } = clampTimeLimitOnBlur(
+                            timeLimitInput,
+                            seedingPolicy.time_limit_secs
+                          );
+                          setTimeLimitInput(text);
+                          setSeedingPolicy((p) => ({
+                            ...p,
+                            time_limit_secs: secs,
+                          }));
                         }}
                         className="font-telemetry w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
                       />
@@ -485,14 +525,19 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
                   )}
                 </div>
 
-                <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)]">
+                <label
+                  className="flex cursor-not-allowed items-center gap-2 text-[12px] text-[var(--text-muted)] opacity-60"
+                  title={t("torrent.unsupportedSettingHint")}
+                >
                   <input
                     type="checkbox"
                     checked={sequential}
-                    onChange={(e) => setSequential(e.target.checked)}
+                    disabled
                     className="accent-[var(--accent)]"
                   />
-                  <span>{t("torrent.sequential")}</span>
+                  <span>
+                    {t("torrent.sequential")} ({t("torrent.unsupportedSettingShort")})
+                  </span>
                 </label>
               </>
             )
@@ -530,7 +575,3 @@ export const TorrentPreviewModal: React.FC<TorrentPreviewModalProps> = ({
     </div>
   );
 };
-
-function valSafePositive(v: number): boolean {
-  return v >= 60;
-}

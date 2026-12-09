@@ -48,14 +48,26 @@ pub struct AddDownloadPromptPayload {
     pub session_token: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OpenTorrentInputsPayload {
+    pub inputs: Vec<String>,
+    pub ephemeral_session: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OpenTorrentFilesPayload {
+    pub files: Vec<commands::PickedTorrentFile>,
+    pub ephemeral_session: bool,
+}
+
 /// Queued `main`-targeted UI events buffered while the `main` WebView2 is destroyed in tray or
 /// still booting after reopen so zero clipboard/Drop-Basket/deep-link actions are ever dropped.
 #[derive(Debug, Clone)]
 pub enum PendingMainEvent {
     DroppedUrls(Vec<String>),
     ClipboardUrls(Vec<String>),
-    OpenTorrentInputs(Vec<String>),
-    OpenTorrentFiles(Vec<commands::PickedTorrentFile>),
+    OpenTorrentInputs(OpenTorrentInputsPayload),
+    OpenTorrentFiles(OpenTorrentFilesPayload),
     OpenAddDownloadPrompt(AddDownloadPromptPayload),
     UiAction(String),
 }
@@ -66,6 +78,7 @@ pub enum PendingMainEvent {
 pub struct MainEventGate {
     pub ready: bool,
     pub suspended: bool,
+    pub flushing: bool,
     pub queue: VecDeque<PendingMainEvent>,
 }
 
@@ -74,6 +87,7 @@ impl MainEventGate {
         Self {
             ready: false,
             suspended,
+            flushing: false,
             queue: VecDeque::new(),
         }
     }
@@ -83,7 +97,7 @@ impl MainEventGate {
         has_window: bool,
         ev: PendingMainEvent,
     ) -> Option<PendingMainEvent> {
-        if has_window && self.ready && !self.suspended {
+        if has_window && self.ready && !self.suspended && !self.flushing {
             return Some(ev);
         }
         while self.queue.len() >= MAX_PENDING_MAIN_EVENTS {
@@ -110,6 +124,32 @@ impl MainEventGate {
         }
     }
 
+    pub fn begin_flush_if_ready(&mut self, has_window: bool) -> Option<Vec<PendingMainEvent>> {
+        if has_window && self.ready && !self.suspended && !self.flushing && !self.queue.is_empty() {
+            self.flushing = true;
+            Some(self.queue.drain(..).collect())
+        } else {
+            None
+        }
+    }
+
+    pub fn set_ready_and_begin_flush(
+        &mut self,
+        has_window: bool,
+    ) -> Option<Vec<PendingMainEvent>> {
+        self.ready = true;
+        self.begin_flush_if_ready(has_window)
+    }
+
+    pub fn continue_or_finish_flush(&mut self, has_window: bool) -> Vec<PendingMainEvent> {
+        if has_window && self.ready && !self.suspended && !self.queue.is_empty() {
+            self.queue.drain(..).collect()
+        } else {
+            self.flushing = false;
+            Vec::new()
+        }
+    }
+
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
     }
@@ -127,7 +167,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub clipboard_wake: Arc<Notify>,
-    pub clipboard_self_copied: Arc<Mutex<Option<String>>>,
+    pub clipboard_self_copied: Arc<Mutex<Option<(String, Instant)>>>,
     pub close_to_tray: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
     pub main_suspended: Arc<AtomicBool>,
@@ -135,6 +175,11 @@ pub struct AppState {
     pub main_dirty: Arc<AtomicBool>,
     pub main_pending_reveal: Arc<AtomicBool>,
     pub main_reveal_gen: Arc<AtomicU64>,
+    pub main_destroying: Arc<AtomicBool>,
+    pub main_reopen_requested: Arc<AtomicBool>,
+    pub basket_destroying: Arc<AtomicBool>,
+    pub basket_reopen_requested: Arc<AtomicBool>,
+    pub main_thread_id: std::thread::ThreadId,
     pub main_event_gate: Mutex<MainEventGate>,
     pub last_appearance: Mutex<(String, String)>,
     pub tray: Mutex<Option<tray::TrayHandles>>,
@@ -143,6 +188,7 @@ pub struct AppState {
         tokio::sync::Mutex<Option<(Instant, Option<updater::AppUpdateInfo>)>>,
     pub dismissed_update_version: Mutex<Option<String>>,
     pub update_installing: Arc<AtomicBool>,
+    pub locked_installer: Mutex<Option<std::fs::File>>,
 }
 
 #[inline]
@@ -158,11 +204,11 @@ fn emit_pending_event_now(app: &tauri::AppHandle, ev: PendingMainEvent) {
         PendingMainEvent::ClipboardUrls(urls) => {
             let _ = app.emit_to("main", "zing://clipboard-urls", &urls);
         }
-        PendingMainEvent::OpenTorrentInputs(inputs) => {
-            let _ = app.emit_to("main", "zing://open-torrent-inputs", &inputs);
+        PendingMainEvent::OpenTorrentInputs(payload) => {
+            let _ = app.emit_to("main", "zing://open-torrent-inputs", &payload);
         }
-        PendingMainEvent::OpenTorrentFiles(files) => {
-            let _ = app.emit_to("main", "zing://open-torrent-files", &files);
+        PendingMainEvent::OpenTorrentFiles(payload) => {
+            let _ = app.emit_to("main", "zing://open-torrent-files", &payload);
         }
         PendingMainEvent::OpenAddDownloadPrompt(prompt) => {
             let _ = app.emit_to("main", "zing://open-add-download-prompt", &prompt);
@@ -216,6 +262,7 @@ async fn enqueue_torrent_inputs_for_ui(
     app: &tauri::AppHandle,
     state: &AppState,
     inputs: Vec<String>,
+    ephemeral_session: bool,
 ) {
     let mut magnets = Vec::new();
     let mut files = Vec::new();
@@ -242,10 +289,24 @@ async fn enqueue_torrent_inputs_for_ui(
     }
 
     if !magnets.is_empty() {
-        emit_or_queue_main_event(app, state, PendingMainEvent::OpenTorrentInputs(magnets));
+        emit_or_queue_main_event(
+            app,
+            state,
+            PendingMainEvent::OpenTorrentInputs(OpenTorrentInputsPayload {
+                inputs: magnets,
+                ephemeral_session,
+            }),
+        );
     }
     if !files.is_empty() {
-        emit_or_queue_main_event(app, state, PendingMainEvent::OpenTorrentFiles(files));
+        emit_or_queue_main_event(
+            app,
+            state,
+            PendingMainEvent::OpenTorrentFiles(OpenTorrentFilesPayload {
+                files,
+                ephemeral_session,
+            }),
+        );
     }
 }
 
@@ -267,17 +328,51 @@ pub(crate) fn emit_or_queue_main_event(
     }
 }
 
+struct MainFlushGuard<'a> {
+    gate: &'a Mutex<MainEventGate>,
+}
+
+impl Drop for MainFlushGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut gate) = self.gate.lock() {
+            gate.flushing = false;
+        }
+    }
+}
+
+fn drain_gate_in_fifo_order(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    initial_batch: Option<Vec<PendingMainEvent>>,
+) {
+    let Some(mut batch) = initial_batch else {
+        return;
+    };
+    let _guard = MainFlushGuard {
+        gate: &state.main_event_gate,
+    };
+    while !batch.is_empty() {
+        for ev in batch {
+            emit_pending_event_now(app, ev);
+        }
+        let has_window = app.get_webview_window("main").is_some();
+        batch = state
+            .main_event_gate
+            .lock()
+            .map(|mut gate| gate.continue_or_finish_flush(has_window))
+            .unwrap_or_default();
+    }
+}
+
 /// Flushes any buffered `PendingMainEvent`s once `main` is visible and JS listeners are attached.
 pub(crate) fn flush_pending_main_events(app: &tauri::AppHandle, state: &AppState) {
     let has_window = app.get_webview_window("main").is_some();
-    let drained: Vec<PendingMainEvent> = state
+    let initial = state
         .main_event_gate
         .lock()
-        .map(|mut gate| gate.flush_if_ready(has_window))
-        .unwrap_or_default();
-    for ev in drained {
-        emit_pending_event_now(app, ev);
-    }
+        .ok()
+        .and_then(|mut gate| gate.begin_flush_if_ready(has_window));
+    drain_gate_in_fifo_order(app, state, initial);
 }
 
 /// Reveals and focuses a newly created `main` window once React hydration + DWM appearance sync
@@ -295,7 +390,9 @@ pub(crate) fn reveal_main_window_if_pending(app: &tauri::AppHandle, state: &AppS
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| ("system".to_string(), "auto".to_string()));
-    let _ = win.restore_state(StateFlags::MAXIMIZED);
+    if !shell::is_portable_mode() {
+        let _ = win.restore_state(StateFlags::MAXIMIZED);
+    }
     let _ = dwm::apply_window_material(&win, &theme, &backdrop, false);
     let _ = win.show();
     let _ = win.set_focus();
@@ -307,13 +404,30 @@ pub(crate) fn reveal_main_window_if_pending(app: &tauri::AppHandle, state: &AppS
 pub(crate) fn mark_main_ready_and_flush(app: &tauri::AppHandle, state: &AppState) {
     reveal_main_window_if_pending(app, state);
     let has_window = app.get_webview_window("main").is_some();
-    let drained: Vec<PendingMainEvent> = state
+    let initial = state
         .main_event_gate
         .lock()
-        .map(|mut gate| gate.set_ready_and_drain(has_window))
-        .unwrap_or_default();
-    for ev in drained {
-        emit_pending_event_now(app, ev);
+        .ok()
+        .and_then(|mut gate| gate.set_ready_and_begin_flush(has_window));
+    drain_gate_in_fifo_order(app, state, initial);
+}
+
+pub(crate) fn compute_telemetry_mode(
+    main_visible: bool,
+    main_focused: bool,
+    basket_visible: bool,
+    has_inspected: bool,
+) -> TelemetryMode {
+    if main_visible && main_focused && has_inspected {
+        TelemetryMode::Interactive60Hz
+    } else if main_visible && main_focused {
+        TelemetryMode::Balanced30Hz
+    } else if main_visible {
+        TelemetryMode::Background15Hz
+    } else if basket_visible {
+        TelemetryMode::Basket4Hz
+    } else {
+        TelemetryMode::Idle0Hz
     }
 }
 
@@ -334,18 +448,17 @@ pub(crate) fn recompute_telemetry_mode(app: &tauri::AppHandle, state: &AppState)
         .is_some_and(|w| w.is_visible().unwrap_or(false));
     let has_inspected = state.engine.has_inspected_download();
 
-    let next_mode = if main_visible && main_focused && has_inspected {
-        TelemetryMode::Interactive60Hz
-    } else if main_visible && main_focused {
-        TelemetryMode::Balanced30Hz
-    } else if main_visible {
-        TelemetryMode::Background15Hz
-    } else if basket_visible {
-        TelemetryMode::Basket4Hz
-    } else {
-        TelemetryMode::Idle0Hz
-    };
+    let next_mode = compute_telemetry_mode(main_visible, main_focused, basket_visible, has_inspected);
     state.engine.set_telemetry_mode(next_mode);
+}
+
+pub(crate) fn handle_main_window_build_error(
+    pending_reveal: &AtomicBool,
+    main_already_exists: bool,
+) {
+    if !main_already_exists {
+        pending_reveal.store(false, Ordering::Release);
+    }
 }
 
 /// Lazily creates (or restores/focuses) the `main` WebView2 window, keeping a newly created
@@ -355,6 +468,26 @@ pub(crate) fn show_or_create_main_window(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
+    if std::thread::current().id() == state.main_thread_id {
+        return show_or_create_main_window_on_main_thread(app, state);
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+            let _ = show_or_create_main_window_on_main_thread(&handle, &st);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn show_or_create_main_window_on_main_thread(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
+    if state.main_destroying.load(Ordering::Acquire) {
+        state.main_reopen_requested.store(true, Ordering::Release);
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window("main") {
         if state.main_pending_reveal.load(Ordering::Acquire) {
             return Ok(());
@@ -369,7 +502,7 @@ pub(crate) fn show_or_create_main_window(
             let _ = win.unminimize();
         }
         if !win.is_maximized().unwrap_or(false) {
-            dwm::ensure_basket_in_bounds(&win);
+            dwm::ensure_main_window_visible(&win);
         }
         let _ = win.show();
         let _ = win.set_focus();
@@ -417,7 +550,10 @@ pub(crate) fn show_or_create_main_window(
     let win = match builder.build() {
         Ok(win) => win,
         Err(e) => {
-            state.main_pending_reveal.store(false, Ordering::Release);
+            handle_main_window_build_error(
+                &state.main_pending_reveal,
+                app.get_webview_window("main").is_some(),
+            );
             return Err(e.to_string());
         }
     };
@@ -449,7 +585,22 @@ pub(crate) fn show_or_create_main_window(
 /// Saves window geometry, cancels `main` IPC subscriptions, and destroys the `main` WebView2
 /// window so closing to tray frees 100% of `main` renderer + GPU WebView2 Private Commit.
 pub(crate) fn destroy_main_window(app: &tauri::AppHandle, state: &AppState) {
-    let _ = app.save_window_state(StateFlags::all());
+    if std::thread::current().id() == state.main_thread_id {
+        destroy_main_window_on_main_thread(app, state);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+            destroy_main_window_on_main_thread(&handle, &st);
+        }
+    });
+}
+
+fn destroy_main_window_on_main_thread(app: &tauri::AppHandle, state: &AppState) {
+    if !shell::is_portable_mode() {
+        let _ = app.save_window_state(StateFlags::all());
+    }
     state.main_pending_reveal.store(false, Ordering::Release);
     state.main_reveal_gen.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut subs) = state.event_subs.lock()
@@ -464,7 +615,13 @@ pub(crate) fn destroy_main_window(app: &tauri::AppHandle, state: &AppState) {
     state.main_suspended.store(true, Ordering::Release);
     state.main_minimized.store(false, Ordering::Release);
     if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.destroy();
+        // Hide immediately before async `destroy()` so `recompute_telemetry_mode` sees `Idle0Hz`
+        // right away instead of observing stale `is_visible() == true` while `WM_DESTROY` is queued.
+        state.main_destroying.store(true, Ordering::Release);
+        let _ = main_win.hide();
+        if main_win.destroy().is_err() {
+            state.main_destroying.store(false, Ordering::Release);
+        }
     }
     recompute_telemetry_mode(app, state);
     let eng = state.engine.clone();
@@ -479,6 +636,26 @@ pub(crate) fn show_or_create_basket(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
+    if std::thread::current().id() == state.main_thread_id {
+        return show_or_create_basket_on_main_thread(app, state);
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+            let _ = show_or_create_basket_on_main_thread(&handle, &st);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn show_or_create_basket_on_main_thread(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
+    if state.basket_destroying.load(Ordering::Acquire) {
+        state.basket_reopen_requested.store(true, Ordering::Release);
+        return Ok(());
+    }
     let (theme, backdrop) = state
         .last_appearance
         .lock()
@@ -494,6 +671,7 @@ pub(crate) fn show_or_create_basket(
             WebviewWindowBuilder::new(app, "basket", WebviewUrl::App("basket.html".into()))
                 .title("Zing Drop Basket")
                 .inner_size(148.0, 50.0)
+                .position(0.0, 0.0)
                 .resizable(false)
                 .maximizable(false)
                 .minimizable(false)
@@ -535,13 +713,30 @@ pub(crate) fn show_or_create_basket(
 /// Destroys the Floating Drop Basket WebView2 window and cancels its telemetry subscription
 /// so hiding the basket reclaims 100% of its WebView2 RAM (~35–80 MB).
 pub(crate) fn destroy_basket(app: &tauri::AppHandle, state: &AppState) {
+    if std::thread::current().id() == state.main_thread_id {
+        destroy_basket_on_main_thread(app, state);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(st) = handle.try_state::<Arc<AppState>>() {
+            destroy_basket_on_main_thread(&handle, &st);
+        }
+    });
+}
+
+fn destroy_basket_on_main_thread(app: &tauri::AppHandle, state: &AppState) {
     if let Ok(mut subs) = state.event_subs.lock()
         && let Some(tok) = subs.remove("basket")
     {
         tok.cancel();
     }
     if let Some(basket) = app.get_webview_window("basket") {
-        let _ = basket.destroy();
+        state.basket_destroying.store(true, Ordering::Release);
+        let _ = basket.hide();
+        if basket.destroy().is_err() {
+            state.basket_destroying.store(false, Ordering::Release);
+        }
     }
     if let Ok(guard) = state.tray.lock()
         && let Some(handles) = guard.as_ref()
@@ -741,9 +936,13 @@ fn resolve_daemon_pipe_name(pipe_arg: Option<&str>, db_arg: Option<&std::path::P
         return p.to_string();
     }
     if let Some(db) = db_arg {
-        let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+        let normalized = zing_ipc::normalize_db_path_for_pipe_hash(db);
         let mut hasher = Sha256::new();
-        hasher.update(canonical.to_string_lossy().as_bytes());
+        hasher.update(zing_ipc::current_user_sid().as_bytes());
+        hasher.update(b":");
+        hasher.update(zing_ipc::current_session_id().to_le_bytes());
+        hasher.update(b":");
+        hasher.update(normalized.as_bytes());
         let digest = hex::encode(hasher.finalize());
         return format!(r"\\.\pipe\zing.engine.db.{}", &digest[..16]);
     }
@@ -770,6 +969,51 @@ fn mimalloc_idle_trim_hook() -> Arc<dyn Fn() + Send + Sync> {
             mi_collect(true);
         }
     })
+}
+
+#[cfg(any(windows, test))]
+fn daemon_mutex_name(
+    pipe_arg: Option<&str>,
+    db_arg: Option<&std::path::Path>,
+    resolved_pipe_name: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    if pipe_arg.is_some() {
+        let mut hasher = Sha256::new();
+        hasher.update(resolved_pipe_name.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("Local\\Zing.Instance.Custom.{}", &digest[..16])
+    } else if let Some(db) = db_arg {
+        let normalized = zing_ipc::normalize_db_path_for_pipe_hash(db);
+        let mut hasher = Sha256::new();
+        hasher.update(normalized.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("Local\\Zing.Instance.Db.{}", &digest[..16])
+    } else {
+        #[cfg(windows)]
+        {
+            default_mutex_name()
+        }
+        #[cfg(not(windows))]
+        {
+            "Local\\Zing.Instance.Default".to_string()
+        }
+    }
+}
+
+fn absolutize_torrent_inputs(inputs: Vec<String>) -> Vec<String> {
+    inputs
+        .into_iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if zing_core::torrent::is_magnet_uri(trimmed) {
+                return trimmed.to_string();
+            }
+            std::path::absolute(std::path::Path::new(trimmed))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| trimmed.to_string())
+        })
+        .collect()
 }
 
 fn run_headless_daemon_from_args() {
@@ -833,21 +1077,11 @@ fn run_headless_daemon_from_args() {
 
         #[cfg(windows)]
         let engine = {
-            let sanitize = |raw: &str| -> String {
-                raw.chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                    .collect()
-            };
-            let mutex_name = if opts.pipe_name.is_some() {
-                format!("Local\\Zing.Instance.Custom.{}", sanitize(&pipe_name))
-            } else if let Some(ref db) = opts.db_path {
-                format!(
-                    "Local\\Zing.Instance.Db.{}",
-                    sanitize(&db.to_string_lossy())
-                )
-            } else {
-                default_mutex_name()
-            };
+            let mutex_name = daemon_mutex_name(
+                opts.pipe_name.as_deref(),
+                opts.db_path.as_deref(),
+                &pipe_name,
+            );
             let guard = SingleInstanceGuard::acquire(&mutex_name)
                 .map_err(|e| format!("failed to acquire single-instance mutex: {e}"))?;
             Arc::new(
@@ -907,9 +1141,9 @@ pub fn run() {
         return;
     }
 
-    let startup_torrent_inputs = parse_startup_torrent_inputs(std::env::args());
+    let startup_torrent_inputs = parse_startup_torrent_inputs(raw_args.iter().cloned());
     let start_background =
-        std::env::args().any(|a| a == "--background") && startup_torrent_inputs.is_empty();
+        raw_args.iter().any(|a| a == "--background") && startup_torrent_inputs.is_empty();
 
     // Enforce single authoritative engine instance per Windows user session.
     #[cfg(windows)]
@@ -917,6 +1151,7 @@ pub fn run() {
         Ok(guard) => Some(guard),
         Err(IpcError::AlreadyRunning) => {
             if !startup_torrent_inputs.is_empty() {
+                let forwarded_inputs = absolutize_torrent_inputs(startup_torrent_inputs);
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -926,7 +1161,7 @@ pub fn run() {
                         ClientKind::UiMain,
                         "system.open_torrent_inputs",
                         serde_json::json!({
-                            "inputs": startup_torrent_inputs,
+                            "inputs": forwarded_inputs,
                             "source": "cli_open",
                         }),
                         std::time::Duration::from_secs(5),
@@ -953,14 +1188,20 @@ pub fn run() {
             return;
         }
         Err(e) => {
-            warn!("failed to acquire single-instance mutex: {e}");
-            None
+            let msg = format!("failed to acquire single-instance mutex: {e}");
+            append_crash_log("FATAL", &msg);
+            eprintln!("Zing startup error: {msg}");
+            std::process::exit(1);
         }
     };
 
+    let is_portable = shell::is_portable_mode();
+    let is_msix = shell::is_msix_packaged();
     let data_dir = shell::resolve_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let _ = zing_core::nmh_installer::repair_legacy_nmh_manifests();
+    if !is_portable && !is_msix {
+        let _ = zing_core::nmh_installer::repair_legacy_nmh_manifests();
+    }
     let db_path = data_dir.join("state.db");
     let default_downloads = shell::resolve_default_downloads_dir();
     let _ = std::fs::create_dir_all(&default_downloads);
@@ -1009,17 +1250,15 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(
+        .plugin(tauri_plugin_opener::init());
+    if !is_portable {
+        builder = builder.plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_denylist(&["basket"])
                 .with_state_flags(window_state_flags)
                 .build(),
-        )
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--background"]),
-        ));
+        );
+    }
 
     #[cfg(windows)]
     let guard_slot = Arc::new(Mutex::new(instance_guard));
@@ -1105,7 +1344,8 @@ pub fn run() {
 
             let clipboard_enabled = Arc::new(AtomicBool::new(initial_settings.clipboard_watcher));
             let clipboard_wake = Arc::new(Notify::new());
-            let clipboard_self_copied: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let clipboard_self_copied: Arc<Mutex<Option<(String, Instant)>>> =
+                Arc::new(Mutex::new(None));
             let close_to_tray = Arc::new(AtomicBool::new(initial_settings.close_to_tray));
             let quitting = Arc::new(AtomicBool::new(false));
             let initial_theme_str = initial_settings.theme.clone();
@@ -1126,6 +1366,11 @@ pub fn run() {
                 main_dirty: Arc::new(AtomicBool::new(false)),
                 main_pending_reveal: Arc::new(AtomicBool::new(false)),
                 main_reveal_gen: Arc::new(AtomicU64::new(0)),
+                main_destroying: Arc::new(AtomicBool::new(false)),
+                main_reopen_requested: Arc::new(AtomicBool::new(false)),
+                basket_destroying: Arc::new(AtomicBool::new(false)),
+                basket_reopen_requested: Arc::new(AtomicBool::new(false)),
+                main_thread_id: std::thread::current().id(),
                 main_event_gate: Mutex::new(MainEventGate::new(start_background)),
                 last_appearance: Mutex::new((initial_theme_str.clone(), initial_backdrop_str.clone())),
                 tray: Mutex::new(None),
@@ -1133,6 +1378,7 @@ pub fn run() {
                 update_check_cache: tokio::sync::Mutex::new(None),
                 dismissed_update_version: Mutex::new(None),
                 update_installing: Arc::new(AtomicBool::new(false)),
+                locked_installer: Mutex::new(None),
             });
 
             if !shell::is_msix_packaged() {
@@ -1169,6 +1415,7 @@ pub fn run() {
                     app.handle(),
                     &app_state,
                     startup_torrents_for_setup,
+                    false,
                 ));
             }
 
@@ -1203,10 +1450,19 @@ pub fn run() {
                                             tray::restore_main_window(&handle);
                                         }
                                     }
-                                    Ok(ServerEvent::TorrentPromptRequested { input, .. }) => {
+                                    Ok(ServerEvent::TorrentPromptRequested {
+                                        input,
+                                        ephemeral_session,
+                                        ..
+                                    }) => {
                                         if let Some(st) = handle.try_state::<Arc<AppState>>() {
-                                            enqueue_torrent_inputs_for_ui(&handle, &st, vec![input])
-                                                .await;
+                                            enqueue_torrent_inputs_for_ui(
+                                                &handle,
+                                                &st,
+                                                vec![input],
+                                                ephemeral_session,
+                                            )
+                                            .await;
                                         }
                                         tray::restore_main_window(&handle);
                                     }
@@ -1325,6 +1581,30 @@ pub fn run() {
                 WindowEvent::Focused(_) if label == "main" => {
                     recompute_telemetry_mode(app, &state);
                 }
+                WindowEvent::Destroyed => {
+                    if label == "main" {
+                        state.main_destroying.store(false, Ordering::Release);
+                        if state.main_reopen_requested.swap(false, Ordering::AcqRel) {
+                            let handle = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                                    let _ = show_or_create_main_window_on_main_thread(&handle, &st);
+                                }
+                            });
+                        }
+                    } else if label == "basket" {
+                        state.basket_destroying.store(false, Ordering::Release);
+                        if state.basket_reopen_requested.swap(false, Ordering::AcqRel) {
+                            let handle = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                                    let _ = show_or_create_basket_on_main_thread(&handle, &st);
+                                }
+                            });
+                        }
+                    }
+                    recompute_telemetry_mode(app, &state);
+                }
                 _ => {}
             }
         })
@@ -1342,7 +1622,6 @@ pub fn run() {
             commands::reveal_in_explorer,
             commands::open_downloaded_file,
             commands::set_clipboard_watcher,
-            commands::get_clipboard_watcher,
             commands::suppress_clipboard_url,
             commands::update_tray_tooltip,
             commands::pick_and_read_batch_file,
@@ -1501,5 +1780,143 @@ mod startup_tests {
         assert_eq!(opts.pipe_name.as_deref(), Some(r"\\.\pipe\custom"));
         assert_eq!(opts.limit.as_deref(), Some("2M"));
         assert_eq!(opts.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn compute_telemetry_mode_drops_to_idle_0hz_when_all_windows_hidden() {
+        assert_eq!(
+            compute_telemetry_mode(false, false, false, true),
+            TelemetryMode::Idle0Hz
+        );
+        assert_eq!(
+            compute_telemetry_mode(false, false, true, false),
+            TelemetryMode::Basket4Hz
+        );
+        assert_eq!(
+            compute_telemetry_mode(true, false, false, false),
+            TelemetryMode::Background15Hz
+        );
+        assert_eq!(
+            compute_telemetry_mode(true, true, false, false),
+            TelemetryMode::Balanced30Hz
+        );
+        assert_eq!(
+            compute_telemetry_mode(true, true, false, true),
+            TelemetryMode::Interactive60Hz
+        );
+    }
+
+    #[test]
+    fn handle_main_window_build_error_preserves_pending_reveal_when_window_exists() {
+        let pending = AtomicBool::new(true);
+        handle_main_window_build_error(&pending, true);
+        assert!(
+            pending.load(Ordering::Acquire),
+            "concurrent build error when main already exists must not cancel winner's reveal"
+        );
+
+        handle_main_window_build_error(&pending, false);
+        assert!(
+            !pending.load(Ordering::Acquire),
+            "build error when no main window exists must clear pending_reveal"
+        );
+    }
+
+    #[test]
+    fn resolve_daemon_pipe_name_is_stable_before_and_after_db_file_creation() {
+        let tmp = std::env::temp_dir().join(format!("zing_daemon_pipe_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let fresh_db = tmp.join("fresh.db");
+        let before = resolve_daemon_pipe_name(None, Some(&fresh_db));
+        std::fs::write(&fresh_db, b"").expect("create db");
+        let after = resolve_daemon_pipe_name(None, Some(&fresh_db));
+        assert_eq!(before, after);
+        assert!(before.starts_with(r"\\.\pipe\zing.engine.db."));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn capabilities_allow_basket_clipboard_read_and_omit_autostart_plugin() {
+        let basket: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/basket.json"))
+                .expect("parse basket.json");
+        let basket_perms = basket["permissions"]
+            .as_array()
+            .expect("basket permissions array");
+        assert!(
+            basket_perms
+                .iter()
+                .any(|p| p.as_str() == Some("clipboard-manager:allow-read-text")),
+            "basket.json must allow clipboard-manager:allow-read-text"
+        );
+
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("parse default.json");
+        let default_perms = default_cap["permissions"]
+            .as_array()
+            .expect("default permissions array");
+        assert!(
+            !default_perms
+                .iter()
+                .any(|p| p.as_str().is_some_and(|s| s.starts_with("autostart:"))),
+            "default.json must not expose unused autostart: permissions"
+        );
+    }
+
+    #[test]
+    fn main_event_gate_preserves_strict_fifo_when_new_events_arrive_mid_flush() {
+        let mut gate = MainEventGate::new(false);
+        assert!(gate
+            .decide_or_enqueue(true, PendingMainEvent::UiAction("first".into()))
+            .is_none());
+        assert!(gate
+            .decide_or_enqueue(true, PendingMainEvent::UiAction("second".into()))
+            .is_none());
+
+        let batch1 = gate
+            .set_ready_and_begin_flush(true)
+            .expect("initial flush batch");
+        assert!(gate.flushing);
+
+        // New event arriving while batch1 is being emitted must be queued, not emitted ahead of batch1.
+        assert!(gate
+            .decide_or_enqueue(true, PendingMainEvent::UiAction("third".into()))
+            .is_none());
+
+        let batch2 = gate.continue_or_finish_flush(true);
+        assert_eq!(batch1.len(), 2);
+        assert_eq!(batch2.len(), 1);
+        assert!(gate.continue_or_finish_flush(true).is_empty());
+        assert!(!gate.flushing);
+
+        let order: Vec<String> = batch1
+            .into_iter()
+            .chain(batch2)
+            .filter_map(|e| match e {
+                PendingMainEvent::UiAction(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, vec!["first", "second", "third"]);
+    }
+
+    #[test]
+    fn daemon_mutex_name_hashes_long_db_paths_within_max_path_and_absolutizes_torrents() {
+        let long_dir = "a".repeat(280);
+        let long_db = std::path::PathBuf::from(format!(r"C:\tmp\{long_dir}\state.db"));
+        let mutex = daemon_mutex_name(None, Some(&long_db), r"\\.\pipe\zing.engine.db.1234567890abcdef");
+        assert!(mutex.len() < 64, "mutex name must stay short: {mutex}");
+        assert!(mutex.starts_with(r"Local\Zing.Instance.Db."));
+
+        let inputs = absolutize_torrent_inputs(vec![
+            "relative_sample.torrent".to_string(),
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+        ]);
+        assert!(std::path::Path::new(&inputs[0]).is_absolute());
+        assert_eq!(
+            inputs[1],
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        );
     }
 }

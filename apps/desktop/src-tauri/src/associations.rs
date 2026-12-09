@@ -16,14 +16,27 @@ pub const SUBKEY_MAGNET_CMD: &str = r"Software\Classes\magnet\shell\open\command
 pub const BACKUP_VALUE_TORRENT: &str = "ZingBackup";
 pub const BACKUP_VALUE_MAGNET_CMD: &str = "ZingBackupCmd";
 
+/// Strips the Win32 `\\?\` extended-length path prefix (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`)
+/// so Windows Shell registry values remain valid for Explorer and `DefaultIcon`.
+pub fn strip_win32_extended_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// Formats the Windows shell `open\command` string for opening `.torrent` / `magnet:` targets.
 pub fn format_open_command(exe_path: &Path) -> String {
-    format!("\"{}\" --open \"%1\"", exe_path.display())
+    format!("\"{}\" --open \"%1\"", strip_win32_extended_prefix(exe_path))
 }
 
 /// Formats the `DefaultIcon` registry value pointing to `zing-desktop.exe`.
 pub fn format_default_icon(exe_path: &Path) -> String {
-    format!("{},0", exe_path.display())
+    format!("\"{}\",0", strip_win32_extended_prefix(exe_path))
 }
 
 /// Returns `true` when an existing Windows Registry command line targets Zing (`zing-desktop.exe`).
@@ -91,9 +104,24 @@ pub fn get_status() -> TorrentAssociationStatus {
     )
 }
 
+fn associations_disallowed_reason(is_portable: bool, is_msix: bool) -> Option<&'static str> {
+    if is_portable {
+        Some("File/protocol associations are disabled in Portable Mode to avoid modifying host Windows Registry keys.")
+    } else if is_msix {
+        Some("File/protocol associations for the Microsoft Store edition are managed by Windows.")
+    } else {
+        None
+    }
+}
+
 /// Explicitly registers opt-in per-user (`HKCU\Software\Classes`) `.torrent` file and `magnet:`
 /// URI handlers pointing to the current `zing-desktop.exe` binary.
 pub fn register() -> Result<TorrentAssociationStatus, String> {
+    if let Some(reason) =
+        associations_disallowed_reason(shell::is_portable_mode(), shell::is_msix_packaged())
+    {
+        return Err(reason.to_string());
+    }
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to locate current desktop executable: {e}"))?;
     let cmd = format_open_command(&exe);
@@ -126,11 +154,17 @@ pub fn register() -> Result<TorrentAssociationStatus, String> {
     write_hkcu_string(SUBKEY_MAGNET_ICON, None, &icon)?;
     write_hkcu_string(SUBKEY_MAGNET_CMD, None, &cmd)?;
 
+    notify_shell_assoc_changed();
     Ok(get_status())
 }
 
 /// Removes Zing's per-user `.torrent` and `magnet:` registrations without clobbering third-party handlers.
 pub fn unregister() -> Result<TorrentAssociationStatus, String> {
+    if let Some(reason) =
+        associations_disallowed_reason(shell::is_portable_mode(), shell::is_msix_packaged())
+    {
+        return Err(reason.to_string());
+    }
     // 1. Restore or clear `.torrent` default if currently owned by Zing.
     if read_hkcu_string(SUBKEY_EXT_TORRENT, None)
         .as_deref()
@@ -195,7 +229,24 @@ pub fn unregister() -> Result<TorrentAssociationStatus, String> {
         }
     }
 
+    notify_shell_assoc_changed();
     Ok(get_status())
+}
+
+fn notify_shell_assoc_changed() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        // SAFETY: Standard Win32 notification that file/protocol associations changed.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -389,7 +440,17 @@ mod tests {
         );
         assert_eq!(
             format_default_icon(&exe),
-            r"C:\Program Files\Zing\zing-desktop.exe,0"
+            r#""C:\Program Files\Zing\zing-desktop.exe",0"#
+        );
+
+        let ext_exe = PathBuf::from(r"\\?\C:\Program Files\Zing\zing-desktop.exe");
+        assert_eq!(
+            format_open_command(&ext_exe),
+            r#""C:\Program Files\Zing\zing-desktop.exe" --open "%1""#
+        );
+        assert_eq!(
+            format_default_icon(&ext_exe),
+            r#""C:\Program Files\Zing\zing-desktop.exe",0"#
         );
 
         assert!(command_belongs_to_zing(
@@ -417,5 +478,12 @@ mod tests {
             status.registered_command.as_deref(),
             Some(r#""D:\ZingPortable\zing-desktop.exe" --open "%1""#)
         );
+    }
+
+    #[test]
+    fn portable_and_msix_modes_disallow_association_registry_writes() {
+        assert!(associations_disallowed_reason(false, false).is_none());
+        assert!(associations_disallowed_reason(true, false).is_some());
+        assert!(associations_disallowed_reason(false, true).is_some());
     }
 }

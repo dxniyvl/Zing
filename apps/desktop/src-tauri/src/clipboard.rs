@@ -100,7 +100,11 @@ pub fn extract_download_urls(text: &str) -> Vec<String> {
         if candidate.is_empty() || !has_supported_scheme_prefix(candidate) {
             continue;
         }
-        if candidate.as_bytes()[..8].eq_ignore_ascii_case(b"magnet:?") {
+        if candidate
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"magnet:?"))
+        {
             if is_valid_magnet_uri(candidate) {
                 let normalized = candidate.to_string();
                 if local_seen.insert(normalized.clone()) {
@@ -182,6 +186,31 @@ pub(crate) fn is_clipboard_url_eligible(raw_url: &str, settings: &zing_ipc::AppS
     false
 }
 
+const SELF_COPIED_TTL: Duration = Duration::from_secs(5);
+
+pub(crate) fn should_suppress_self_copied(
+    slot: &mut Option<(String, std::time::Instant)>,
+    urls: &[String],
+    now: std::time::Instant,
+) -> Option<String> {
+    let (sup, recorded_at) = slot.as_ref()?;
+    if now.duration_since(*recorded_at) > SELF_COPIED_TTL {
+        *slot = None;
+        return None;
+    }
+    let matched = urls.iter().any(|u| {
+        u == sup
+            || url::Url::parse(sup)
+                .ok()
+                .is_some_and(|p| p.as_str() == u)
+    });
+    if matched {
+        slot.take().map(|(s, _)| s)
+    } else {
+        None
+    }
+}
+
 /// Spawns a lightweight background clipboard URL watcher that emits `"zing://clipboard-urls"`
 /// to the `main` window when enabled and new downloadable URLs are copied.
 /// Parks at 0 Hz on `wake` whenever disabled.
@@ -190,7 +219,7 @@ pub fn spawn_clipboard_watcher(
     engine: Arc<zing_core::DownloadEngine>,
     enabled: Arc<AtomicBool>,
     wake: Arc<Notify>,
-    self_copied: Arc<std::sync::Mutex<Option<String>>>,
+    self_copied: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
     shutdown: CancellationToken,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -232,7 +261,10 @@ pub fn spawn_clipboard_watcher(
             if let Ok(Ok(text)) = text_res {
                 let urls = extract_download_urls(&text);
                 if !urls.is_empty() {
-                    let suppressed = self_copied.lock().ok().and_then(|mut g| g.take());
+                    let suppressed = self_copied
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| should_suppress_self_copied(&mut g, &urls, std::time::Instant::now()));
                     let settings = engine.get_settings_async().await.unwrap_or_default();
                     let eligible: Vec<String> = urls
                         .into_iter()
@@ -333,5 +365,55 @@ mod tests {
 
         settings.torrent.clipboard_capture_magnets = false;
         assert!(!is_clipboard_url_eligible(mag1, &settings));
+    }
+
+    #[test]
+    fn extract_download_urls_handles_short_ftp_and_scheme_prefixes_without_panicking() {
+        assert_eq!(extract_download_urls("ftp://a"), vec!["ftp://a/".to_string()]);
+        assert_eq!(extract_download_urls("ftp://x,"), vec!["ftp://x/".to_string()]);
+        assert_eq!(extract_download_urls("http://a"), vec!["http://a/".to_string()]);
+        assert_eq!(extract_download_urls("ftps://a"), vec!["ftps://a".to_string()]);
+        assert_eq!(extract_download_urls("https://a"), vec!["https://a/".to_string()]);
+        assert!(extract_download_urls("magnet:?").is_empty());
+
+        let samples = [
+            "http://a.test",
+            "https://a.test",
+            "ftp://a.test",
+            "ftps://a.test",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        ];
+        for s in samples {
+            for len in 0..=s.len().min(16) {
+                let prefix = &s[..len];
+                let _ = extract_download_urls(prefix);
+                let wrapped = format!("\"{prefix},)\"");
+                let _ = extract_download_urls(&wrapped);
+            }
+        }
+    }
+
+    #[test]
+    fn self_copied_suppression_preserves_slot_on_non_matching_urls() {
+        let now = std::time::Instant::now();
+        let mut slot = Some(("https://example.com/file.zip".to_string(), now));
+
+        // Unrelated URL must NOT consume the self-copied slot.
+        assert_eq!(
+            should_suppress_self_copied(&mut slot, &["https://other.test/a.iso".to_string()], now),
+            None
+        );
+        assert!(slot.is_some());
+
+        // Matching URL consumes and returns the suppressed URL.
+        assert_eq!(
+            should_suppress_self_copied(
+                &mut slot,
+                &["https://example.com/file.zip".to_string()],
+                now
+            ),
+            Some("https://example.com/file.zip".to_string())
+        );
+        assert!(slot.is_none());
     }
 }

@@ -36,6 +36,12 @@ pub struct CredentialEntry {
     pub password: String,
 }
 
+impl Drop for CredentialEntry {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 impl std::fmt::Debug for CredentialEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CredentialEntry")
@@ -191,8 +197,12 @@ fn find_credential_on_conn(
     };
 
     let plain = dpapi_unprotect(&blob)?;
-    let password = String::from_utf8(plain)
-        .map_err(|e| CoreError::Internal(format!("invalid utf-8 credential: {e}")))?;
+    let password = String::from_utf8(plain).map_err(|e| {
+        let msg = format!("invalid utf-8 credential: {e}");
+        let mut bytes = e.into_bytes();
+        zeroize::Zeroize::zeroize(&mut bytes);
+        CoreError::Internal(msg)
+    })?;
     let scheme = scheme_str
         .and_then(|s| serde_json::from_str::<AuthScheme>(&format!("\"{s}\"")).ok());
 
@@ -216,8 +226,11 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
         };
 
+        let cb_data = u32::try_from(plaintext.len()).map_err(|_| {
+            CoreError::Internal("DPAPI plaintext payload exceeds u32::MAX bytes".to_string())
+        })?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: plaintext.len() as u32,
+            cbData: cb_data,
             pbData: plaintext.as_ptr() as *mut u8,
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -276,8 +289,11 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
             return Ok(Vec::new());
         }
 
+        let cb_data = u32::try_from(ciphertext.len()).map_err(|_| {
+            CoreError::Internal("DPAPI ciphertext payload exceeds u32::MAX bytes".to_string())
+        })?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: ciphertext.len() as u32,
+            cbData: cb_data,
             pbData: ciphertext.as_ptr() as *mut u8,
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {

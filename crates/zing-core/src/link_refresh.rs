@@ -222,6 +222,31 @@ pub fn select_canary_ranges(segments: &[SegmentSpan], total_downloaded: u64) -> 
     ranges
 }
 
+/// Selects start, middle, and tail canary ranges across `[0, prefix_len)` when adopting an orphan
+/// `.zingpart` prefix under `ResumeExisting`, catching non-sparse/exFAT files that have valid
+/// header bytes (or start+tail) but zero-filled or corrupted middle/tails.
+pub fn select_orphan_prefix_canary_ranges(prefix_len: u64) -> Vec<(u64, usize)> {
+    let mut ranges = Vec::new();
+    if prefix_len == 0 {
+        return ranges;
+    }
+    let sample = CANARY_LEN as u64;
+    ranges.push((0, prefix_len.min(sample) as usize));
+    if prefix_len >= sample * 3 {
+        let mid_off = prefix_len / 2 - sample / 2;
+        if !ranges.iter().any(|(o, _)| *o == mid_off) {
+            ranges.push((mid_off, CANARY_LEN));
+        }
+    }
+    if prefix_len >= sample * 2 {
+        let tail_off = prefix_len - sample;
+        if !ranges.iter().any(|(o, _)| *o == tail_off) {
+            ranges.push((tail_off, CANARY_LEN));
+        }
+    }
+    ranges
+}
+
 /// Only offsets guaranteed to have been written to `.zingpart` (within committed ranges of
 /// segments) are sampled, avoiding sparse zero holes from unstarted segments.
 pub fn select_canary_offsets(segments: &[SegmentSpan], total_downloaded: u64) -> Vec<u64> {
@@ -257,6 +282,19 @@ pub fn select_canary_offsets(segments: &[SegmentSpan], total_downloaded: u64) ->
 /// Before swapping a download's URL and writing new bytes into `.zingpart`, fetches
 /// `Range: bytes=<offset>-<offset+len-1>` from `candidate_url`, validates `206 Partial Content`
 /// and `Content-Range`, and verifies byte-for-byte equality against `.zingpart` on disk.
+pub(crate) fn validate_identity_content_encoding(headers: &HeaderMap) -> Result<(), CoreError> {
+    if let Some(val) = headers.get(reqwest::header::CONTENT_ENCODING) {
+        let s = val.to_str().unwrap_or("<non-ascii>").trim().to_ascii_lowercase();
+        if !s.is_empty() && s != "identity" {
+            return Err(CoreError::RemoteFileChanged {
+                expected: "identity Content-Encoding for byte-range response".to_string(),
+                actual: format!("Content-Encoding: {s}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_canary_integrity(
     client: &Client,
@@ -268,8 +306,37 @@ pub async fn verify_canary_integrity(
     part_path: &Path,
     segments: &[SegmentSpan],
     total_downloaded: u64,
+    expected_total: Option<u64>,
 ) -> Result<(), CoreError> {
     let ranges = select_canary_ranges(segments, total_downloaded);
+    verify_canary_ranges(
+        client,
+        candidate_url,
+        headers,
+        cookies,
+        proxy,
+        vault,
+        part_path,
+        &ranges,
+        expected_total,
+    )
+    .await
+}
+
+/// Verifies every `(offset, len)` byte range in `ranges` against `part_path` on disk via HTTP
+/// `206 Partial Content` requests.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_canary_ranges(
+    client: &Client,
+    candidate_url: &str,
+    headers: &HashMap<String, String>,
+    cookies: &[CookieSpec],
+    proxy: Option<&ProxyConfig>,
+    vault: Option<&CredentialVault>,
+    part_path: &Path,
+    ranges: &[(u64, usize)],
+    expected_total: Option<u64>,
+) -> Result<(), CoreError> {
     if ranges.is_empty() {
         return Ok(());
     }
@@ -279,13 +346,13 @@ pub async fn verify_canary_integrity(
         .await
         .map_err(|e| {
             CoreError::RemoteFileChanged {
-                expected: format!("existing .zingpart with >= {total_downloaded} committed bytes"),
+                expected: "existing .zingpart for canary verification".to_string(),
                 actual: format!("unable to stat .zingpart: {e}"),
             }
         })?
         .len();
 
-    for (offset, len) in ranges {
+    for &(offset, len) in ranges {
         if offset.saturating_add(len as u64) > file_len {
             return Err(CoreError::RemoteFileChanged {
                 expected: format!("at least {} bytes in .zingpart", offset + len as u64),
@@ -333,26 +400,39 @@ pub async fn verify_canary_integrity(
             });
         }
 
-        // Validate Content-Range offset so a server ignoring the requested byte offset cannot pass.
-        if let Some(cr_hdr) = resp
+        validate_identity_content_encoding(resp.headers())?;
+
+        // Require and validate `Content-Range` on every 206 canary response.
+        let cr_raw = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-        {
-            match crate::net::probe::parse_content_range(cr_hdr) {
-                Some(cr) if cr.start == offset => {}
-                Some(cr) => {
+            .ok_or_else(|| CoreError::RemoteFileChanged {
+                expected: format!("Content-Range starting at {offset}"),
+                actual: "<missing Content-Range>".to_string(),
+            })?;
+        match crate::net::probe::parse_content_range(cr_raw) {
+            Some(cr) => {
+                if cr.start != offset {
                     return Err(CoreError::RemoteFileChanged {
                         expected: format!("Content-Range starting at {offset}"),
                         actual: format!("Content-Range starting at {}", cr.start),
                     });
                 }
-                None => {
+                if let (Some(exp_total), Some(act_total)) = (expected_total, cr.total)
+                    && exp_total != act_total
+                {
                     return Err(CoreError::RemoteFileChanged {
-                        expected: format!("valid Content-Range starting at {offset}"),
-                        actual: format!("malformed Content-Range '{cr_hdr}'"),
+                        expected: format!("Content-Range total={exp_total}"),
+                        actual: format!("Content-Range total={act_total}"),
                     });
                 }
+            }
+            None => {
+                return Err(CoreError::RemoteFileChanged {
+                    expected: format!("valid Content-Range starting at {offset}"),
+                    actual: format!("malformed Content-Range '{cr_hdr}'", cr_hdr = cr_raw),
+                });
             }
         }
 
@@ -545,5 +625,98 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn select_orphan_prefix_canary_ranges_covers_start_middle_and_tail() {
+        assert!(select_orphan_prefix_canary_ranges(0).is_empty());
+        assert_eq!(select_orphan_prefix_canary_ranges(32), vec![(0, 32)]);
+        assert_eq!(
+            select_orphan_prefix_canary_ranges(128),
+            vec![(0, 64), (64, 64)]
+        );
+        assert_eq!(
+            select_orphan_prefix_canary_ranges(192),
+            vec![(0, 64), (64, 64), (128, 64)]
+        );
+        assert_eq!(
+            select_orphan_prefix_canary_ranges(65_536),
+            vec![(0, 64), (32_768 - 32, 64), (65_536 - 64, 64)]
+        );
+    }
+
+    #[test]
+    fn validate_identity_content_encoding_rejects_compressed_responses() {
+        let mut hdrs = HeaderMap::new();
+        assert!(validate_identity_content_encoding(&hdrs).is_ok());
+
+        hdrs.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("identity"),
+        );
+        assert!(validate_identity_content_encoding(&hdrs).is_ok());
+
+        hdrs.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("gzip"),
+        );
+        assert!(matches!(
+            validate_identity_content_encoding(&hdrs),
+            Err(CoreError::RemoteFileChanged { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn canary_rejects_missing_content_range_mismatched_total_and_gzip_encoding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let part = tmp.path().join("sample.zingpart");
+        std::fs::write(&part, b"0123456789abcdef").expect("write part");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. 206 without Content-Range
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\n\r\n0123456789abcdef",
+                // 2. 206 with mismatched total
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/999\r\nContent-Length: 16\r\n\r\n0123456789abcdef",
+                // 3. 206 with Content-Encoding: gzip
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\n\r\n0123456789abcdef",
+            ];
+            for raw in responses {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                sock.write_all(raw.as_bytes()).await.expect("write");
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().expect("client");
+        let url = format!("http://{addr}/file.bin");
+        let headers = HashMap::new();
+
+        for expected_total in [Some(16), Some(16), Some(16)] {
+            let err = verify_canary_ranges(
+                &client,
+                &url,
+                &headers,
+                &[],
+                None,
+                None,
+                &part,
+                &[(0, 16)],
+                expected_total,
+            )
+            .await
+            .expect_err("invalid 206 canary response must be rejected");
+            assert!(matches!(err, CoreError::RemoteFileChanged { .. }));
+        }
+
+        server.await.expect("server");
     }
 }

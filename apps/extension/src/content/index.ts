@@ -11,7 +11,14 @@ import {
 } from "./runtime";
 
 const CONFIG_STORAGE_KEY = "zing.ext.config";
-const mediaPill = new ZingMediaPill();
+const IS_TOP_FRAME = (() => {
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+})();
+const mediaPill = IS_TOP_FRAME ? new ZingMediaPill() : null;
 
 let configuredBypassModifier: BypassModifier = "alt";
 let extEnabled = true;
@@ -109,6 +116,7 @@ document.addEventListener(
 window.addEventListener(
   "keydown",
   (e) => {
+    if (!e.isTrusted) return;
     if (configuredBypassModifier === "none" || isEditableTarget(e.target)) return;
     if (isConfiguredModifierHeld(e)) {
       reportModifier(true, configuredBypassModifier);
@@ -120,6 +128,7 @@ window.addEventListener(
 window.addEventListener(
   "keyup",
   (e) => {
+    if (!e.isTrusted) return;
     if (!lastHeld) return;
     if (!isConfiguredModifierHeld(e)) {
       reportModifier(false, lastMod);
@@ -139,12 +148,13 @@ window.addEventListener(
 let hasRenderedStreams = false;
 
 addRuntimeMessageListener((raw: unknown) => {
+  if (!IS_TOP_FRAME) return undefined;
   const msg = raw as ExtensionMessage;
   if (!msg) return undefined;
 
   if (msg.type === "media_streams_updated") {
     hasRenderedStreams = Array.isArray(msg.streams) && msg.streams.length > 0;
-    mediaPill.update(msg.streams, {
+    mediaPill?.update(msg.streams, {
       theme: msg.theme,
       accentHex: msg.accentHex,
     });
@@ -194,6 +204,7 @@ function getEffectivePageTarget() {
 }
 
 function notifyPageUrlIfChanged() {
+  if (!IS_TOP_FRAME) return;
   const { href, effectiveUrl, titleHint, hasVideo } = getEffectivePageTarget();
   const targetKey = effectiveUrl ?? href;
   const titleImproved =
@@ -305,6 +316,7 @@ if (document.readyState === "loading") {
 }
 
 function hydrateTabMediaStreams() {
+  if (!IS_TOP_FRAME) return;
   const { effectiveUrl, titleHint, hasVideo } = getEffectivePageTarget();
   void sendRuntimeMessage({
     type: "get_tab_media_streams",
@@ -323,13 +335,13 @@ function hydrateTabMediaStreams() {
         | undefined;
       if (data?.showMediaPill !== false && Array.isArray(data?.streams) && data.streams.length > 0) {
         hasRenderedStreams = true;
-        mediaPill.update(data.streams, { theme: data.theme, accentHex: data.accentHex });
+        mediaPill?.update(data.streams, { theme: data.theme, accentHex: data.accentHex });
       }
     })
     .catch(() => {});
 }
 
-if (document.readyState === "loading") {
+if (IS_TOP_FRAME && document.readyState === "loading") {
   document.addEventListener(
     "DOMContentLoaded",
     () => {
@@ -358,7 +370,7 @@ window.addEventListener(
     stopInstagramSpaWatcher();
     navObserver?.disconnect();
     navObserver = null;
-    mediaPill.destroy();
+    mediaPill?.destroy();
   },
   { passive: true }
 );

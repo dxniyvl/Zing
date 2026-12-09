@@ -335,6 +335,9 @@ pub fn resolve_ffmpeg_binary_in_dirs(
 
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(exe_name);
             if candidate.is_file() && validate_ffmpeg_executable(&candidate, "ffmpeg").is_ok() {
                 return Some((candidate, MediaToolSource::Path));
@@ -594,6 +597,9 @@ pub fn collect_ffmpeg_candidates_in_dirs(
 
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             push_if_valid(dir.join(exe_name), MediaToolSource::Path);
         }
     }
@@ -709,6 +715,9 @@ pub fn resolve_ffprobe_binary_in_dirs(
 
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(probe_name);
             if candidate.is_file() && validate_ffmpeg_executable(&candidate, "ffprobe").is_ok() {
                 return Some(candidate);
@@ -834,7 +843,10 @@ impl Drop for JobObjectGuard {
 }
 
 #[cfg(windows)]
-pub(crate) fn assign_kill_on_close_job(child: &Child) -> Option<JobObjectGuard> {
+fn assign_raw_handle_to_kill_on_close_job(
+    raw_handle: Option<std::os::windows::io::RawHandle>,
+    pid: Option<u32>,
+) -> Option<JobObjectGuard> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -864,9 +876,9 @@ pub(crate) fn assign_kill_on_close_job(child: &Child) -> Option<JobObjectGuard> 
         }
 
         // Prefer the direct process handle owned by `Child` (zero PID-reuse race, no `OpenProcess`).
-        let assigned = if let Some(raw_h) = child.raw_handle() {
+        let assigned = if let Some(raw_h) = raw_handle {
             AssignProcessToJobObject(job, raw_h as windows_sys::Win32::Foundation::HANDLE)
-        } else if let Some(pid) = child.id() {
+        } else if let Some(pid) = pid {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc_handle.is_null() {
                 CloseHandle(job);
@@ -888,7 +900,20 @@ pub(crate) fn assign_kill_on_close_job(child: &Child) -> Option<JobObjectGuard> 
 }
 
 #[cfg(windows)]
-fn resume_process_threads(pid: u32) {
+pub(crate) fn assign_kill_on_close_job(child: &Child) -> Option<JobObjectGuard> {
+    assign_raw_handle_to_kill_on_close_job(child.raw_handle(), child.id())
+}
+
+#[cfg(windows)]
+pub(crate) fn assign_std_child_to_kill_on_close_job(
+    child: &std::process::Child,
+) -> Option<JobObjectGuard> {
+    use std::os::windows::io::AsRawHandle;
+    assign_raw_handle_to_kill_on_close_job(Some(child.as_raw_handle()), Some(child.id()))
+}
+
+#[cfg(windows)]
+pub(crate) fn resume_process_threads(pid: u32) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -897,21 +922,31 @@ fn resume_process_threads(pid: u32) {
         OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
+    if pid == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot resume threads for pid 0",
+        ));
+    }
+
     // SAFETY: Standard Win32 Toolhelp snapshot enumerating threads owned by `pid` to resume
     // a process spawned with `CREATE_SUSPENDED` immediately after Job Object assignment.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
+            return Err(std::io::Error::last_os_error());
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed_count: usize = 0;
         if Thread32First(snap, &mut entry) != 0 {
             loop {
                 if entry.th32OwnerProcessID == pid {
                     let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
                     if !th.is_null() {
-                        let _ = ResumeThread(th);
+                        if ResumeThread(th) != u32::MAX {
+                            resumed_count += 1;
+                        }
                         CloseHandle(th);
                     }
                 }
@@ -921,6 +956,12 @@ fn resume_process_threads(pid: u32) {
             }
         }
         CloseHandle(snap);
+        if resumed_count == 0 {
+            return Err(std::io::Error::other(format!(
+                "failed to resume any thread for suspended process {pid}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -935,12 +976,26 @@ pub(crate) fn spawn_in_kill_on_close_job(
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let child = cmd.spawn()?;
-        let job = assign_kill_on_close_job(&child);
-        if let Some(pid) = child.id() {
-            resume_process_threads(pid);
+        let mut child = cmd.spawn()?;
+        let Some(job) = assign_kill_on_close_job(&child) else {
+            let _ = child.start_kill();
+            return Err(std::io::Error::other(
+                "failed to assign child process to Windows kill-on-close Job Object",
+            ));
+        };
+        let Some(pid) = child.id() else {
+            let _ = child.start_kill();
+            drop(job);
+            return Err(std::io::Error::other(
+                "spawned child process has no PID for thread resume",
+            ));
+        };
+        if let Err(err) = resume_process_threads(pid) {
+            let _ = child.start_kill();
+            drop(job);
+            return Err(err);
         }
-        Ok((child, job))
+        Ok((child, Some(job)))
     }
     #[cfg(not(windows))]
     {
@@ -1111,6 +1166,7 @@ pub async fn run_ffmpeg_concat(
 ) -> Result<(), CoreError> {
     validate_ffmpeg_executable(ffmpeg_bin, "ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_bin);
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1199,6 +1255,7 @@ where
 {
     validate_ffmpeg_executable(req.ffmpeg_bin, "ffmpeg")?;
     let mut cmd = Command::new(req.ffmpeg_bin);
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1389,15 +1446,19 @@ pub async fn probe_with_ffprobe(
     validate_ffmpeg_executable(ffprobe_bin, "ffprobe")?;
     let is_url = target.contains("://");
     if is_url {
-        let lower = target.to_ascii_lowercase();
-        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        let parsed = url::Url::parse(target).map_err(|e| {
+            CoreError::InvalidUrl(format!("invalid ffprobe URL: {e}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(CoreError::InvalidUrl(
                 "ffprobe URL target must use http:// or https:// scheme".to_string(),
             ));
         }
+        crate::net::probe::validate_ssrf_url_host(&parsed).await?;
     }
     let safe_target = safe_ffprobe_target(target);
     let mut cmd = Command::new(ffprobe_bin);
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1563,5 +1624,39 @@ Encoders:
             !tail.contains("banner line 000"),
             "older banner lines should be evicted from rolling tail"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_in_kill_on_close_job_resumes_child_and_rejects_invalid_pid() {
+        assert!(super::resume_process_threads(0).is_err());
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.args(["/C", "exit", "0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let (mut child, job) = super::spawn_in_kill_on_close_job(&mut cmd).expect("spawn in job");
+        assert!(job.is_some());
+        let status = child.wait().await.expect("wait");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn probe_with_ffprobe_blocks_loopback_and_metadata_ssrf_urls() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let fake_ffprobe = dir.path().join("ffprobe.exe");
+        std::fs::write(&fake_ffprobe, b"stub").expect("write stub");
+
+        let loopback_err = super::probe_with_ffprobe(&fake_ffprobe, "http://127.0.0.1:8080/a.mp4")
+            .await
+            .expect_err("loopback URL must be blocked");
+        assert!(matches!(loopback_err, super::CoreError::InvalidUrl(_)));
+
+        let metadata_err = super::probe_with_ffprobe(
+            &fake_ffprobe,
+            "http://169.254.169.254/latest/meta-data",
+        )
+        .await
+        .expect_err("metadata URL must be blocked");
+        assert!(matches!(metadata_err, super::CoreError::InvalidUrl(_)));
     }
 }

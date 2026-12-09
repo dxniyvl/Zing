@@ -1,5 +1,10 @@
 import type { LinkRefreshWatcherInfo } from "@zing/protocol";
-import type { ExtensionConfig, PageLinkItem } from "./types";
+import {
+  isExtractorWatchUrl,
+  isInstagramCdnHost,
+  normalizeExtractorWatchUrl,
+} from "./media-sniffer";
+import type { BypassModifier, ExtensionConfig, PageLinkItem } from "./types";
 
 export const DEFAULT_INTERCEPT_EXTENSIONS: string[] = [
   "zip",
@@ -125,6 +130,55 @@ export function isHostBypassed(host: string | null, bypassDomains: string[]): bo
   });
 }
 
+/**
+ * Removes all bypass domain rules matching `host` (exact or parent domain/suffix match)
+ * so toggling site bypass off on a subdomain clears inherited parent rules too.
+ */
+export function removeBypassRulesForHost(bypassDomains: string[], host: string): string[] {
+  const norm = normalizeDomain(host);
+  if (!norm) return [...bypassDomains];
+  return bypassDomains.filter((d) => !isHostBypassed(norm, [d]));
+}
+
+/**
+ * Merges desktop-configured `bypass_domains` and `capture_extensions` into the effective
+ * interception configuration without overwriting the user's local extension rules.
+ */
+export function mergeDesktopInterceptionConfig(
+  local: ExtensionConfig,
+  desktop: { bypass_domains?: string[]; capture_extensions?: string[] } | null | undefined
+): ExtensionConfig {
+  if (!desktop) return local;
+
+  const bypassSet = new Set<string>();
+  const mergedBypass: string[] = [];
+  for (const raw of [...local.bypassDomains, ...(desktop.bypass_domains ?? [])]) {
+    const norm = normalizeDomain(raw);
+    if (norm && !bypassSet.has(norm)) {
+      bypassSet.add(norm);
+      mergedBypass.push(norm);
+    }
+  }
+
+  let mergedExts = local.interceptExtensions;
+  const desktopExts = (desktop.capture_extensions ?? [])
+    .map((e) => e.trim().replace(/^\.+/, "").toLowerCase())
+    .filter(Boolean);
+  if (local.interceptExtensions.length > 0 && desktopExts.length > 0) {
+    const extSet = new Set(local.interceptExtensions.map((e) => e.trim().replace(/^\.+/, "").toLowerCase()).filter(Boolean));
+    for (const ext of desktopExts) {
+      extSet.add(ext);
+    }
+    mergedExts = Array.from(extSet);
+  }
+
+  return {
+    ...local,
+    bypassDomains: mergedBypass,
+    interceptExtensions: mergedExts,
+  };
+}
+
 function normalizedOriginPath(raw: string | null | undefined): string | null {
   if (!raw) return null;
   try {
@@ -144,21 +198,58 @@ function normalizedHost(raw: string | null | undefined): string | null {
   }
 }
 
-function hostsShareSite(a: string | null, b: string | null): boolean {
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "com.br",
+  "com.cn",
+  "com.mx",
+  "co.nz",
+  "co.in",
+  "com.sg",
+  "com.tw",
+  "com.hk",
+  "co.kr",
+  "co.za",
+  "com.tr",
+  "com.ar",
+  "com.pl",
+  "com.ua",
+  "com.my",
+  "com.ph",
+  "com.vn",
+  "co.id",
+  "com.pk",
+  "com.sa",
+  "com.eg",
+  "com.ng",
+]);
+
+function registrableRoot(host: string): string {
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  const lastTwo = parts.slice(-2).join(".");
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) || parts[parts.length - 2].length <= 2) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+export function hostsShareSite(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
   if (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`)) return true;
   const partsA = a.split(".").filter(Boolean);
   const partsB = b.split(".").filter(Boolean);
   if (partsA.length >= 2 && partsB.length >= 2) {
-    const rootA = partsA.slice(-2).join(".");
-    const rootB = partsB.slice(-2).join(".");
-    // Compare 2-label domain roots (skip generic 2-letter second-level TLDs like co.uk)
-    if (rootA === rootB && partsA[partsA.length - 2].length > 2) {
-      return true;
-    }
-    if (partsA.length >= 3 && partsB.length >= 3) {
-      return partsA.slice(-3).join(".") === partsB.slice(-3).join(".");
-    }
+    return registrableRoot(a) === registrableRoot(b);
   }
   return false;
 }
@@ -377,4 +468,132 @@ export function deduplicatePageLinks(
   }
 
   return out;
+}
+
+export const OBSERVED_WEBREQUEST_TYPES = [
+  "main_frame",
+  "sub_frame",
+  "xmlhttprequest",
+  "media",
+  "other",
+] as const;
+
+export interface GlobalModifierSnapshot {
+  held: boolean;
+  modifier: BypassModifier;
+  updatedAt: number;
+  windowId?: number;
+}
+
+export function resolveBypassModifierHeld(opts: {
+  tabId?: number | null;
+  windowId?: number | null;
+  configuredModifier: BypassModifier;
+  byTab: Map<number, { held: boolean; modifier: BypassModifier }>;
+  lastGlobal: GlobalModifierSnapshot | null;
+  nowMs?: number;
+  graceMs?: number;
+}): boolean {
+  const {
+    tabId,
+    windowId,
+    configuredModifier,
+    byTab,
+    lastGlobal,
+    nowMs = Date.now(),
+    graceMs = 1500,
+  } = opts;
+  if (configuredModifier === "none") return false;
+  if (tabId != null && byTab.has(tabId)) {
+    const entry = byTab.get(tabId);
+    return Boolean(entry?.held && entry.modifier === configuredModifier);
+  }
+  if (!lastGlobal || lastGlobal.modifier !== configuredModifier) return false;
+  if (windowId != null && lastGlobal.windowId != null && windowId !== lastGlobal.windowId) {
+    return false;
+  }
+  return lastGlobal.held || nowMs - lastGlobal.updatedAt <= graceMs;
+}
+
+export function shouldPersistTabMedia(
+  tabId: number,
+  normalTabIds: ReadonlySet<number>,
+  incognitoTabIds: ReadonlySet<number>
+): boolean {
+  return normalTabIds.has(tabId) && !incognitoTabIds.has(tabId);
+}
+
+export function shouldSyncRefreshWatchersOnCandidate(opts: {
+  isEphemeral: boolean;
+  lastWatchersSyncMs: number;
+  nowMs: number;
+  ttlMs: number;
+  desktopOffline: boolean;
+}): boolean {
+  if (opts.isEphemeral || opts.desktopOffline) return false;
+  return opts.nowMs - opts.lastWatchersSyncMs > opts.ttlMs;
+}
+
+export function isAllowedIncognitoMediaRehydration(
+  requestedUrl: string,
+  tabUrl: string | undefined | null
+): boolean {
+  if (!tabUrl) return false;
+  let req: URL;
+  let tab: URL;
+  try {
+    req = new URL(requestedUrl);
+    tab = new URL(tabUrl);
+  } catch {
+    return false;
+  }
+  if (
+    (req.protocol !== "http:" && req.protocol !== "https:") ||
+    (tab.protocol !== "http:" && tab.protocol !== "https:")
+  ) {
+    return false;
+  }
+  if (
+    isExtractorWatchUrl(tabUrl) &&
+    normalizeExtractorWatchUrl(requestedUrl) === normalizeExtractorWatchUrl(tabUrl)
+  ) {
+    return true;
+  }
+  if (req.origin === tab.origin) {
+    return true;
+  }
+  if (isInstagramCdnHost(req.hostname)) {
+    return true;
+  }
+  return /\.(m3u8|mpd|mp4|webm|m4a|mp3|mov|mkv)(?:$|\?)/i.test(req.pathname);
+}
+
+export function groupUrlsByOrigin(urls: string[]): Map<string, string[]> {
+  const byOrigin = new Map<string, string[]>();
+  for (const raw of urls) {
+    try {
+      const origin = new URL(raw).origin;
+      const list = byOrigin.get(origin);
+      if (list) list.push(raw);
+      else byOrigin.set(origin, [raw]);
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return byOrigin;
+}
+
+export function shouldFailClosedCookieQuery(opts: {
+  isFirefox: boolean;
+  isIncognito: boolean;
+  tab?: { incognito?: boolean; cookieStoreId?: string } | null;
+  storeId?: string;
+}): boolean {
+  if ((opts.isIncognito || Boolean(opts.tab?.incognito)) && !opts.storeId) {
+    return true;
+  }
+  if (opts.isFirefox && !opts.tab && !opts.storeId) {
+    return true;
+  }
+  return false;
 }

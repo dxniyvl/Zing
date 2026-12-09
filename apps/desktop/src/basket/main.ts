@@ -184,6 +184,8 @@ function mountDropBasket(): void {
 
   const applyLocaleStrings = (loc: LocaleCode) => {
     strings = BASKET_I18N[loc];
+    document.documentElement.lang = loc;
+    document.documentElement.dir = loc === "ur" ? "rtl" : "ltr";
     btnOpen.title = strings.openZing;
     btnPaste.title = strings.pasteUrl;
     btnPause.title = strings.pauseAll;
@@ -330,6 +332,7 @@ function mountDropBasket(): void {
 
   let pollTimer: number | null = null;
   let pollInFlight = false;
+  let pendingWake = false;
 
   const clearPollTimer = () => {
     if (pollTimer !== null) {
@@ -352,6 +355,12 @@ function mountDropBasket(): void {
     } finally {
       pollInFlight = false;
     }
+    if (!document.hidden && pendingWake) {
+      pendingWake = false;
+      clearPollTimer();
+      void runPoll();
+      return;
+    }
     if (!document.hidden && activeCount > 0) {
       clearPollTimer();
       pollTimer = window.setTimeout(() => {
@@ -362,7 +371,12 @@ function mountDropBasket(): void {
   };
 
   const wakePoll = () => {
-    if (document.hidden || pollInFlight) return;
+    if (document.hidden) return;
+    if (pollInFlight) {
+      pendingWake = true;
+      return;
+    }
+    pendingWake = false;
     clearPollTimer();
     void runPoll();
   };

@@ -436,6 +436,15 @@ export class ZingMediaPill {
     }
     const host = document.createElement("div");
     host.id = HOST_ELEMENT_ID;
+    const enforceHostAntiClickjackStyles = () => {
+      host.style.setProperty("opacity", "1", "important");
+      host.style.setProperty("visibility", "visible", "important");
+      host.style.setProperty("transform", "none", "important");
+      host.style.setProperty("clip-path", "none", "important");
+      host.style.setProperty("filter", "none", "important");
+      host.style.setProperty("pointer-events", "auto", "important");
+    };
+    enforceHostAntiClickjackStyles();
     const shadow = host.attachShadow({ mode: "closed" });
 
     // Prefer Constructable Stylesheets (`adoptedStyleSheets`) so nonce-based `style-src` CSP
@@ -616,6 +625,21 @@ export class ZingMediaPill {
     }
   }
 
+  private isHostTampered(): boolean {
+    if (!this.host || typeof getComputedStyle !== "function") return false;
+    try {
+      const cs = getComputedStyle(this.host);
+      const opacity = Number.parseFloat(cs.opacity || "1");
+      if (!Number.isFinite(opacity) || opacity < 0.99) return true;
+      if (cs.visibility !== "visible") return true;
+      if (cs.transform && cs.transform !== "none") return true;
+      if (cs.clipPath && cs.clipPath !== "none") return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   private render() {
     if (!this.wrap || !this.shadow) return;
     // Use `replaceChildren()` rather than `innerHTML = ""` so Trusted Types CSP
@@ -665,7 +689,7 @@ export class ZingMediaPill {
     btn.appendChild(closeX);
 
     btn.addEventListener("click", (ev) => {
-      if (!ev.isTrusted) return;
+      if (!ev.isTrusted || this.isHostTampered()) return;
       this.expanded = !this.expanded;
       btn.setAttribute("aria-expanded", String(this.expanded));
       this.popover?.classList.toggle("open", this.expanded);

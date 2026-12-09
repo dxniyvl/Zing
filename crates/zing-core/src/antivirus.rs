@@ -115,6 +115,11 @@ fn validate_scanner_executable_single(exe: &Path) -> Result<(), CoreError> {
     }
 
     if let Some(fname) = exe.file_name().and_then(|n| n.to_str()) {
+        if fname.contains(':') {
+            return Err(CoreError::Internal(format!(
+                "refusing NTFS alternate data stream path '{fname}' as antivirus scanner"
+            )));
+        }
         let fname_lower = fname.to_ascii_lowercase();
         if matches!(
             fname_lower.as_str(),
@@ -167,8 +172,9 @@ fn validate_scanner_executable_single(exe: &Path) -> Result<(), CoreError> {
 }
 
 /// Validates that the configured scanner executable is an absolute native binary (never a shell
-/// wrapper, script interpreter, or symlink/reparse point resolving to one).
-pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
+/// wrapper, script interpreter, or symlink/reparse point resolving to one) and returns the
+/// canonicalized path when the file exists on disk.
+pub fn resolve_validated_scanner_executable(exe: &Path) -> Result<PathBuf, CoreError> {
     validate_scanner_executable_single(exe)?;
     let ext_exe = to_windows_extended_path(exe);
     if std::fs::symlink_metadata(&ext_exe).is_ok() {
@@ -179,7 +185,15 @@ pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
             ))
         })?;
         validate_scanner_executable_single(&canonical)?;
+        return Ok(canonical);
     }
+    Ok(ext_exe)
+}
+
+/// Validates that the configured scanner executable is an absolute native binary (never a shell
+/// wrapper, script interpreter, or symlink/reparse point resolving to one).
+pub fn validate_scanner_executable(exe: &Path) -> Result<(), CoreError> {
+    let _ = resolve_validated_scanner_executable(exe)?;
     Ok(())
 }
 
@@ -224,6 +238,39 @@ pub async fn scan_file(
     scan_file_cancellable(config, file_path, &CancellationToken::new()).await
 }
 
+fn strip_verbatim_prefix_for_short_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with(r"UNC\")
+        {
+            let candidate = Path::new(stripped);
+            if candidate.as_os_str().encode_wide().count() < 240 {
+                return candidate.to_path_buf();
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn threat_exit_code_for_scanner(exe: &Path) -> i32 {
+    let fname = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        fname.as_str(),
+        "clamscan" | "clamscan.exe" | "clamdscan" | "clamdscan.exe"
+    ) {
+        1
+    } else {
+        DEFENDER_EXIT_THREAT_DETECTED
+    }
+}
+
 /// Cancellable counterpart of [`scan_file`]: immediately terminates the scanner child process
 /// (and its Win32 Kill-on-Close Job Object) if `cancel` is triggered.
 pub async fn scan_file_cancellable(
@@ -252,13 +299,16 @@ pub async fn scan_file_cancellable(
             })?,
     };
 
-    validate_scanner_executable(&exe)?;
+    let exe_check = exe.clone();
+    let validated_exe = tokio::task::spawn_blocking(move || resolve_validated_scanner_executable(&exe_check))
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))??;
     validate_args_template(&config.args_template)?;
 
     let ext_file_path = to_windows_extended_path(file_path);
-    let canonical_path = tokio::fs::canonicalize(&ext_file_path).await?;
+    let canonical_path = strip_verbatim_prefix_for_short_path(&tokio::fs::canonicalize(&ext_file_path).await?);
 
-    let mut cmd = Command::new(to_windows_extended_path(&exe));
+    let mut cmd = Command::new(&validated_exe);
     for arg in &config.args_template {
         if arg == "{file}" {
             cmd.arg(&canonical_path);
@@ -337,19 +387,9 @@ pub async fn scan_file_cancellable(
         (true, true) => format!("scanner exited with code {exit_code}"),
     };
 
-    if exit_code == DEFENDER_EXIT_THREAT_DETECTED {
-        let quarantined_path = if config.quarantine_on_detect
-            && tokio::fs::try_exists(&ext_file_path).await.unwrap_or(false)
-        {
-            let mut q_os = file_path.as_os_str().to_os_string();
-            q_os.push(".zingquarantine");
-            let q_path = PathBuf::from(q_os);
-            let ext_q_path = to_windows_extended_path(&q_path);
-            if tokio::fs::try_exists(&ext_q_path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&ext_q_path).await;
-            }
-            tokio::fs::rename(&ext_file_path, &ext_q_path).await?;
-            Some(q_path.to_string_lossy().into_owned())
+    if exit_code == threat_exit_code_for_scanner(&validated_exe) {
+        let quarantined_path = if config.quarantine_on_detect {
+            quarantine_detected_file(file_path).await
         } else {
             None
         };
@@ -363,6 +403,40 @@ pub async fn scan_file_cancellable(
 
     // Exit code 1 or other non-zero codes indicate scanner/service/lock failures — never quarantine.
     Ok(AntivirusScanOutcome::ScanError { exit_code, details })
+}
+
+async fn quarantine_detected_file(file_path: &Path) -> Option<String> {
+    let ext_file_path = to_windows_extended_path(file_path);
+    if !tokio::fs::try_exists(&ext_file_path).await.unwrap_or(false) {
+        return None;
+    }
+    let mut q_os = file_path.as_os_str().to_os_string();
+    q_os.push(".zingquarantine");
+    let q_path = PathBuf::from(q_os);
+    let ext_q_path = to_windows_extended_path(&q_path);
+    let src = ext_file_path;
+    let dst = ext_q_path;
+    match tokio::task::spawn_blocking(move || crate::storage::file::move_file_ex_replace(&src, &dst))
+        .await
+    {
+        Ok(Ok(())) => Some(q_path.to_string_lossy().into_owned()),
+        Ok(Err(err)) => {
+            tracing::warn!(
+                path = %file_path.display(),
+                error = %err,
+                "failed to quarantine threat-detected file (likely already removed or locked by real-time AV); preserving ThreatDetected outcome"
+            );
+            None
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                path = %file_path.display(),
+                error = %join_err,
+                "quarantine task join failed; preserving ThreatDetected outcome"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -393,14 +467,39 @@ mod tests {
         assert!(validate_scanner_executable(Path::new("scan.bat")).is_err());
         assert!(validate_scanner_executable(Path::new("scan.CMD")).is_err());
         assert!(validate_scanner_executable(Path::new("MpCmdRun.exe")).is_err());
+        assert!(validate_scanner_executable(Path::new(r"C:\Windows\System32\cmd.exe:x.exe")).is_err());
         assert!(
             validate_scanner_executable(Path::new(r"C:\Program Files\Windows Defender\MpCmdRun.exe"))
                 .is_ok()
         );
+        assert_eq!(threat_exit_code_for_scanner(Path::new(r"C:\ClamAV\clamscan.exe")), 1);
+        assert_eq!(
+            threat_exit_code_for_scanner(Path::new(r"C:\Program Files\Windows Defender\MpCmdRun.exe")),
+            2
+        );
+        #[cfg(windows)]
+        {
+            let short = Path::new(r"\\?\C:\Windows\notepad.exe");
+            assert_eq!(strip_verbatim_prefix_for_short_path(short), Path::new(r"C:\Windows\notepad.exe"));
+        }
 
         assert!(validate_args_template(&["-Scan".into()]).is_err());
         assert!(validate_args_template(&["-File={file}".into()]).is_err());
         assert!(validate_args_template(&["echo {file}".into()]).is_err());
         assert!(validate_args_template(&["-File".into(), "{file}".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn quarantine_detected_file_handles_missing_and_existing_files_without_error() {
+        let tmp = TempDir::new().expect("tmp");
+        let missing = tmp.path().join("already_quarantined_by_defender.exe");
+        assert_eq!(quarantine_detected_file(&missing).await, None);
+
+        let present = tmp.path().join("eicar.bin");
+        std::fs::write(&present, b"eicar").expect("write");
+        let q = quarantine_detected_file(&present).await.expect("quarantined");
+        assert!(q.ends_with("eicar.bin.zingquarantine"));
+        assert!(!present.exists());
+        assert!(Path::new(&q).exists());
     }
 }

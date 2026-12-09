@@ -572,3 +572,109 @@ export function buildFallbackExtractorSummary(
     ...(probing ? { probing: true } : {}),
   };
 }
+
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "com.br",
+  "co.jp",
+  "co.in",
+  "com.sg",
+  "co.nz",
+  "co.za",
+  "com.mx",
+  "com.tr",
+  "com.cn",
+  "com.tw",
+  "com.hk",
+  "co.kr",
+]);
+
+function isIpLiteral(host: string): boolean {
+  if (host.includes(":")) return true; // IPv6
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function registrableSite(hostname: string): string {
+  const clean = hostname.toLowerCase().replace(/\.+$/, "");
+  if (!clean || isIpLiteral(clean)) return clean;
+  const parts = clean.split(".").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+export function isExplicitManifestMime(
+  streamKind: MediaStreamKind,
+  contentType: string | null | undefined
+): boolean {
+  const ct = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (!ct) return false;
+  if (streamKind === "hls") return HLS_MIME_RE.test(ct);
+  if (streamKind === "dash") return DASH_MIME_RE.test(ct);
+  return false;
+}
+
+export function isSameSiteUrl(
+  tabUrl: string | null | undefined,
+  requestUrl: string
+): boolean {
+  if (!tabUrl) return false;
+  try {
+    const tabParsed = new URL(tabUrl);
+    const reqParsed = new URL(requestUrl);
+    if (tabParsed.protocol !== reqParsed.protocol) return false;
+    const tabHost = tabParsed.hostname.toLowerCase().replace(/\.+$/, "");
+    const reqHost = reqParsed.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!tabHost || !reqHost) return false;
+    if (tabHost === reqHost) return true;
+    if (isIpLiteral(tabHost) || isIpLiteral(reqHost)) return false;
+    return registrableSite(tabHost) === registrableSite(reqHost);
+  } catch {
+    return false;
+  }
+}
+
+export function shouldAutoProbeObservedMedia(opts: {
+  streamKind: MediaStreamKind;
+  statusCode: number;
+  contentType?: string | null;
+  requestUrl: string;
+  tabUrl?: string | null;
+}): boolean {
+  if (opts.streamKind !== "hls" && opts.streamKind !== "dash") return false;
+  if (opts.statusCode < 200 || opts.statusCode >= 300) return false;
+  if (isExplicitManifestMime(opts.streamKind, opts.contentType)) {
+    return true;
+  }
+  if (!isSameSiteUrl(opts.tabUrl, opts.requestUrl)) {
+    return false;
+  }
+  const ct = (opts.contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (ct === "" || ct === "text/plain" || ct === "application/octet-stream") {
+    return true;
+  }
+  if (opts.streamKind === "dash" && (ct === "application/xml" || ct === "text/xml")) {
+    return true;
+  }
+  return false;
+}
+
+export function filterCookiesForMediaProbe<T extends { sameSite?: string }>(
+  cookies: T[],
+  tabUrl: string | null | undefined,
+  requestUrl: string
+): T[] {
+  if (isSameSiteUrl(tabUrl, requestUrl)) {
+    return cookies;
+  }
+  return cookies.filter((c) => c.sameSite === "no_restriction");
+}

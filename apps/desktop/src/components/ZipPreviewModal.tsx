@@ -81,14 +81,19 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
     if (!preview || selected.size === 0) return;
     let dest = defaultSaveDir;
     if (isTauriRuntime()) {
-      const picked = await openDialog({
-        directory: true,
-        multiple: false,
-        defaultPath: defaultSaveDir || undefined,
-      });
-      if (typeof picked === "string" && picked.trim()) {
-        dest = picked;
-      } else {
+      try {
+        const picked = await openDialog({
+          directory: true,
+          multiple: false,
+          defaultPath: defaultSaveDir || undefined,
+        });
+        if (typeof picked === "string" && picked.trim()) {
+          dest = picked;
+        } else {
+          return;
+        }
+      } catch (err) {
+        setError(String(err));
         return;
       }
     }
@@ -98,7 +103,12 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
     setError(null);
     setStatusMsg(null);
     try {
-      const res = await api.extractZipEntries(preview.url, entries, dest);
+      const res = await api.extractZipEntries(
+        preview.url,
+        entries,
+        dest,
+        preview.preview_token
+      );
       setStatusMsg(t("zip.extractedSuccess", { count: res.extracted_paths.length }));
     } catch (err) {
       setError(
@@ -162,13 +172,13 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
             </span>
             <div className="flex items-center gap-2">
               <div className="relative">
-                <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <Search className="pointer-events-none absolute start-2 top-1.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                 <input
                   type="text"
                   value={filter}
                   onChange={(e) => setFilter(e.target.value)}
                   placeholder="Filter files..."
-                  className="h-[26px] rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] pl-7 pr-2 text-[11.5px] text-[var(--text-primary)]"
+                  className="h-[26px] rounded-md border border-[var(--border-strong)] bg-[var(--surface-input)] ps-7 pe-2 text-[11.5px] text-[var(--text-primary)]"
                 />
               </div>
               <button
@@ -196,19 +206,25 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
               <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
               <span>Reading remote Central Directory via HTTP Range...</span>
             </div>
-          ) : error ? (
+          ) : error && !preview ? (
             <div className="my-4 rounded-xl border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 p-3 text-[var(--state-error)]">
               {error}
             </div>
           ) : (
-            <table className="w-full border-collapse">
+            <>
+              {error && (
+                <div className="my-2 rounded-xl border border-[var(--state-error)]/40 bg-[var(--state-error)]/10 px-3 py-2 text-[var(--state-error)]">
+                  {error}
+                </div>
+              )}
+              <table className="w-full border-collapse">
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                  <th className="w-7 py-1.5 text-left" />
-                  <th className="py-1.5 text-left">{t("zip.name")}</th>
-                  <th className="w-24 py-1.5 text-right">{t("zip.compressed")}</th>
-                  <th className="w-24 py-1.5 text-right">{t("zip.uncompressed")}</th>
-                  <th className="w-24 py-1.5 text-right">{t("zip.crc")}</th>
+                  <th className="w-7 py-1.5 text-start" />
+                  <th className="py-1.5 text-start">{t("zip.name")}</th>
+                  <th className="w-24 py-1.5 text-end">{t("zip.compressed")}</th>
+                  <th className="w-24 py-1.5 text-end">{t("zip.uncompressed")}</th>
+                  <th className="w-24 py-1.5 text-end">{t("zip.crc")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -231,7 +247,8 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
                           <input
                             type="checkbox"
                             checked={checked}
-                            onChange={() => {}}
+                            onChange={() => toggle(entry)}
+                            onClick={(e) => e.stopPropagation()}
                             className="accent-[var(--accent)]"
                           />
                         )}
@@ -248,13 +265,13 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
                           </span>
                         </div>
                       </td>
-                      <td className="font-telemetry py-1.5 text-right text-[11.5px] text-[var(--text-secondary)]">
+                      <td className="font-telemetry py-1.5 text-end text-[11.5px] text-[var(--text-secondary)]">
                         {entry.is_dir ? "--" : formatBytes(entry.compressed_size)}
                       </td>
-                      <td className="font-telemetry py-1.5 text-right text-[11.5px] text-[var(--text-primary)]">
+                      <td className="font-telemetry py-1.5 text-end text-[11.5px] text-[var(--text-primary)]">
                         {entry.is_dir ? "--" : formatBytes(entry.uncompressed_size)}
                       </td>
-                      <td className="font-telemetry py-1.5 text-right text-[11px] text-[var(--text-muted)]">
+                      <td className="font-telemetry py-1.5 text-end text-[11px] text-[var(--text-muted)]">
                         {entry.is_dir
                           ? "--"
                           : entry.crc32.toString(16).toUpperCase().padStart(8, "0")}
@@ -264,6 +281,7 @@ export const ZipPreviewModal: React.FC<ZipPreviewModalProps> = ({
                 })}
               </tbody>
             </table>
+            </>
           )}
         </div>
 

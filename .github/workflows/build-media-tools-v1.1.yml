@@ -9,8 +9,7 @@ on:
         default: ""
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build-media-tools:
@@ -20,13 +19,17 @@ jobs:
     env:
       FFMPEG_VERSION: "9.1"
       FFMPEG_URL: "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+      FFMPEG_SHA256: "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
       LAME_VERSION: "3.100"
       LAME_URL: "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
       LAME_SHA256: "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
       LIBVPX_VERSION: "v1.17.0"
+      LIBVPX_COMMIT: "6df3ec34557879fff673706f4a1d9fbd0f3a6f0e"
       DAV1D_VERSION: "1.5.5"
+      DAV1D_COMMIT: "6c7bee685677fd997a431302be4fea8ea4017606"
       QJS_VERSION: "v0.18.0"
       QJS_URL: "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe"
+      QJS_SHA256: "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7"
 
     steps:
       - name: Install cross-compilation dependencies
@@ -62,9 +65,11 @@ jobs:
       - name: Download upstream source tarballs and QuickJS-NG
         run: |
           curl -fsSL --retry 3 -o "work/out/ffmpeg-${FFMPEG_VERSION}.tar.xz" "${FFMPEG_URL}"
+          echo "${FFMPEG_SHA256}  work/out/ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha256sum -c -
           curl -fsSL --retry 3 -o "work/out/lame-${LAME_VERSION}.tar.gz" "${LAME_URL}"
           echo "${LAME_SHA256}  work/out/lame-${LAME_VERSION}.tar.gz" | sha256sum -c -
           curl -fsSL --retry 3 -o "work/out/qjs.exe" "${QJS_URL}"
+          echo "${QJS_SHA256}  work/out/qjs.exe" | sha256sum -c -
           ls -lh work/out/
 
       - name: Cross-compile static LGPL libmp3lame
@@ -86,7 +91,11 @@ jobs:
       - name: Cross-compile static BSD libvpx (VP8/VP9)
         run: |
           DEPS_PREFIX="$(realpath work/deps)"
-          git clone --depth 1 --branch "${LIBVPX_VERSION}" https://github.com/webmproject/libvpx.git work/src/libvpx
+          git init work/src/libvpx
+          git -C work/src/libvpx remote add origin https://github.com/webmproject/libvpx.git
+          git -C work/src/libvpx fetch --depth 1 origin "${LIBVPX_COMMIT}"
+          git -C work/src/libvpx checkout --detach FETCH_HEAD
+          [ "$(git -C work/src/libvpx rev-parse HEAD)" = "${LIBVPX_COMMIT}" ]
           cd work/src/libvpx
           # Force native Win32 threads (SRWLOCK/CONDITION_VARIABLE) instead of
           # winpthreads so libvpx links cleanly without -lpthread or libwinpthread-1.dll.
@@ -111,7 +120,11 @@ jobs:
       - name: Cross-compile static BSD dav1d (AV1)
         run: |
           DEPS_PREFIX="$(realpath work/deps)"
-          git clone --depth 1 --branch "${DAV1D_VERSION}" https://code.videolan.org/videolan/dav1d.git work/src/dav1d
+          git init work/src/dav1d
+          git -C work/src/dav1d remote add origin https://code.videolan.org/videolan/dav1d.git
+          git -C work/src/dav1d fetch --depth 1 origin "${DAV1D_COMMIT}"
+          git -C work/src/dav1d checkout --detach FETCH_HEAD
+          [ "$(git -C work/src/dav1d rev-parse HEAD)" = "${DAV1D_COMMIT}" ]
           cat > work/src/dav1d-mingw64.txt << 'EOF'
           [binaries]
           c = 'x86_64-w64-mingw32-gcc'
@@ -380,15 +393,34 @@ jobs:
           ls -lh work/out/
 
       - name: Upload media tools workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zing-media-tools-v1.1-win64
           path: work/out/*
           if-no-files-found: error
 
-      - name: Upload assets to GitHub release (optional)
-        if: ${{ inputs.release_tag != '' }}
+  upload-release:
+    name: Upload assets to GitHub release (optional)
+    needs: build-media-tools
+    if: ${{ inputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download media tools workflow artifact
+        uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
+        with:
+          name: zing-media-tools-v1.1-win64
+          path: work/out
+
+      - name: Upload assets to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          gh release upload "${{ inputs.release_tag }}" work/out/* --clobber
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release_tag format: expected semantic version tag like v1.1.0"
+            exit 1
+          fi
+          gh release upload "${RELEASE_TAG}" work/out/* --repo "${GH_REPO}" --clobber

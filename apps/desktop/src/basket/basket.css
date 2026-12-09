@@ -208,8 +208,8 @@ body,
 .basket-readout {
   min-width: 0;
   flex: 1;
-  padding-left: 8px;
-  text-align: right;
+  padding-inline-start: 8px;
+  text-align: end;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-variant-numeric: tabular-nums lining-nums;
   letter-spacing: -0.02em;

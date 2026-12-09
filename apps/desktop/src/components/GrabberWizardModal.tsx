@@ -185,8 +185,12 @@ export const GrabberWizardModal: React.FC<GrabberWizardModalProps> = ({
 
   const handleBrowse = async () => {
     if (!isTauriRuntime()) return;
-    const picked = await openDialog({ directory: true, multiple: false });
-    if (typeof picked === "string") setSaveDir(picked);
+    try {
+      const picked = await openDialog({ directory: true, multiple: false });
+      if (typeof picked === "string") setSaveDir(picked);
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const steps: Array<{ label: string; Icon: React.ComponentType<{ className?: string }> }> =

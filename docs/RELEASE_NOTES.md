@@ -1,3 +1,55 @@
+# Zing v1.2.21 (`v1.2.21`)
+
+Comprehensive security, stability, data-integrity, and UI polish release resolving 75 audit findings across the download engine, BitTorrent, media pipeline, browser extensions, IPC/CLI, Desktop UI, and Windows packaging.
+
+## What's New in v1.2.21
+
+### Security, Isolation & Auto-Updater
+- **Working & hardened in-app auto-updater**: Fixed GitHub Releases cross-origin `302` redirects in `fetch_checksum_manifest` and `download_and_verify_installer` with strict HTTPS GitHub asset host allowlisting, installer file-lock & SHA-256 re-verification, and optional Ed25519 `SHA256SUMS.txt.sig` verification.
+- **BitTorrent SOCKS5 real-IP & DNS leak closure**: When a SOCKS5 proxy is configured, DHT, UPnP, LPD, inbound TCP listeners, and `udp://` trackers are disabled/stripped, and per-download proxy mismatches fail closed instead of falling back to direct connections.
+- **End-to-end SSRF & secret hygiene**: Enforced SSRF validation across HTTP redirects, HLS/DASH manifests, AES-128 `#EXT-X-KEY` URIs, Site Grabber, and `ffprobe`; enforced owner-only DACLs and RAII zeroization on `yt-dlp` cookie temp files, `CredentialEntry`, and `PersistedDownload`; gated privileged Tauri commands to the `main` window and added protocol version checks & symmetric `bin\` peer verification on the Named Pipe IPC server.
+
+### Stability, Crash Safety & Data Integrity
+- **Panic & scheduler race fixes**: Fixed the deterministic 7-byte `ftp://` clipboard/drag-drop out-of-bounds slice panic, and fixed queue `pause`/`remove`/`move` races against `run_scheduler_loop` that could falsely trigger Shutdown/Hibernate/Sleep while flushing.
+- **Sparse I/O & overwrite safety**: Cleared the NTFS sparse attribute (`clear_sparse_flag`) on single-stream HTTP, HTTP `FallbackSingleStream`, single-stream FTP, and 0-byte completions; offloaded blocking `std::fs` checks from Tokio workers; prevented `ConflictPolicy::Overwrite` from colliding with active sibling `yt-dlp`/HLS/DASH downloads; and preserved torrent resume state across queue promotion without re-running category routing.
+- **Remote ZIP & filename parsing**: Replaced client-round-tripped ZIP64 `u64` byte offsets in `zip.extract` with server-cached preview tokens (`preview_token` + `entry_indices`), rejected Unicode BiDi control characters and trailing `\` directory issues in ZIP paths, and fixed RFC 5987 `filename*` apostrophe truncation and literal `%` preservation in plain `filename="..."`.
+
+### Networking, Media & Win32 Hygiene
+- **Faster CDN failover & cancellable tool installs**: Evicted cached DNS entries on retryable connect failures before backoff retries, switched `ToolsManager::install_tools` to fail-fast `try_lock()`, and propagated cancellation into ZIP extraction and tool verification subprocesses.
+- **Win32 & subprocess hardening**: Standardized subprocess working directories (`temp_dir`), Job Object assignment, STA COM initialization (`StaComGuard`) around `ShellExecuteW`, `\\?\` prefix stripping & quoted `DefaultIcon` with `SHChangeNotify`, `SWP_FRAMECHANGED` on the Drop Basket, and `bInitialOwner = 0` on `CreateMutexW`.
+
+### Browser Extension & CLI
+- **Firefox `onCreated` race & timeout alignment**: Paused Firefox `downloads.onCreated` HTTP/FTP candidates during handoff with fail-open `resume()`, raised active-handoff timeouts to `15s` (exceeding `zing-nmh` `12s` cold-start), classified cold-start timeout strings cleanly as `desktop_closed`, fixed subdomain un-bypass rule removal, synced Desktop `bypass_domains`/`capture_extensions`, fixed `.link-item` popup styling, required extension icons in `build.mjs`, and added multi-label public suffix handling in `hostsShareSite`.
+- **CLI edge-case hardening**: Added `u64` overflow checks on `--limit`, `allow_hyphen_values` support for `/f` filenames (e.g. `-report.pdf`), and bencode header verification for local `.torrent` detection.
+
+### Desktop UI, i18n & Windows Packaging
+- **UI & localization polish**: Fixed `ErrorBoundary` hover token (`--surface-row-hover`) and localization, added scrollable viewport bounds to `ContextMenu`, committed `InspectorDrawer` connection slider changes on release, wrapped async dialog/IPC handlers with error feedback, added an unmount cancellation guard in `handleEngineEvent`, annotated unsupported `enable_pex`/`sequential` BitTorrent controls across all 4 locales (`en`, `es`, `fr`, `ur`), and fixed MSIX `AppxManifest.xml` execution alias declarations for `zing-nmh.exe`, `zing.exe`, and `idmctl.exe`.
+
+## Downloads
+
+| File | For |
+| :--- | :--- |
+| **`Zing_1.2.21_x64-setup.exe`** | Per-user NSIS installer *(Recommended)* |
+| **`Zing_1.2.21_x64_en-US.msi`** | Windows Installer (`.msi`) |
+| **`Zing_1.2.21_x64.msix`** | Windows App Package (`.msix`) |
+| **`Zing-v1.2.21-windows-x64-portable.zip`** | Portable ZIP (`portable.marker`) |
+| **`Zing-Extension-v1.2.21-chrome.zip`** | Chrome / Edge / Brave MV3 extension |
+| **`Zing-Extension-v1.2.21-firefox.xpi`** | Firefox 140+ Mozilla-signed extension |
+| **`SHA256SUMS.txt`** | SHA-256 checksums |
+
+## Windows SmartScreen & SHA-256 Verification
+
+```powershell
+Get-FileHash .\Zing_1.2.21_x64-setup.exe -Algorithm SHA256
+```
+
+Match the output against `SHA256SUMS.txt`. If Windows SmartScreen prompts on an unsigned build, click **More info** -> **Run anyway**.
+
+---
+
+<details>
+<summary>Previous Release: Zing v1.2.20</summary>
+
 # Zing v1.2.20 (`v1.2.20`)
 
 Fixes downloads from open-ended HTTP `206` servers (such as SendGB), improves error reporting in the download table, and ships updated Windows packages.
@@ -19,6 +71,8 @@ Fixes downloads from open-ended HTTP `206` servers (such as SendGB), improves er
 | **`Zing-Extension-v1.2.20-chrome.zip`** | Chrome / Edge / Brave MV3 extension |
 | **`Zing-Extension-v1.2.20-firefox.xpi`** | Firefox 140+ signed extension *(v1.2.12 signed XPI)* |
 | **`SHA256SUMS.txt`** | SHA-256 checksums |
+
+</details>
 
 ---
 

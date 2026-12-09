@@ -145,7 +145,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         onClick();
         onClose();
       }}
-      className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+      className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-start text-[12px] transition-colors ${
         disabled
           ? "cursor-not-allowed opacity-40"
           : danger
@@ -180,7 +180,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           animate={{ opacity: 1, scale: 1 }}
           exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, transition: exit }}
           transition={silk}
-          className="zing-popover w-[224px] rounded-xl p-1.5"
+          className="zing-popover max-h-[calc(100vh-16px)] w-[224px] overflow-y-auto rounded-xl p-1.5"
         >
           {selectedCount > 1 && (
             <div className="mb-1 border-b border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
@@ -201,7 +201,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           {entry(t("context.openFile"), ExternalLink, onOpenFile, false, !isCompleted)}
           {entry(t("context.openFolder"), FolderOpen, onOpenFolder)}
           {!isTorrent && entry(t("context.zipPreview"), Archive, onZipPreview)}
-          {!isTorrent && entry(t("context.trackSync"), RefreshCw, onTrackSync)}
+          {!isTorrent && !item.ephemeral_session && entry(t("context.trackSync"), RefreshCw, onTrackSync)}
           {entry(t("context.properties"), Info, onInspect)}
 
           {/* Move to Queue submenu trigger */}
@@ -210,13 +210,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               ref={queueBtnRef}
               type="button"
               onClick={() => (showQueueSub ? setShowQueueSub(false) : openQueueSub())}
-              className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+              className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
             >
               <span className="flex items-center gap-2.5">
                 <ListOrdered className="h-3.5 w-3.5 opacity-80" strokeWidth={1.5} />
                 <span>{t("context.moveToQueue")}</span>
               </span>
-              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] rtl:rotate-180" />
             </button>
           </div>
 
@@ -234,7 +234,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             onMouseLeave={scheduleCloseQueueSub}
             style={{ top: queueSubTop }}
             className={`zing-popover absolute w-[176px] rounded-xl p-1.5 ${
-              flipSubLeft ? "right-full mr-1" : "left-full ml-1"
+              flipSubLeft ? "end-full me-1" : "start-full ms-1"
             }`}
           >
             {queues.map((q) => (
@@ -245,7 +245,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                   onMoveToQueue(q.id);
                   onClose();
                 }}
-                className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--accent-soft)] ${
+                className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-start text-[12px] hover:bg-[var(--accent-soft)] ${
                   q.id === item.queue_id
                     ? "font-semibold text-[var(--accent)]"
                     : "text-[var(--text-primary)]"

@@ -18,6 +18,8 @@ pub struct RelayConfig {
     pub desktop_exe_path: Option<PathBuf>,
     pub cold_start_timeout: Duration,
     pub default_client: ClientKind,
+    #[doc(hidden)]
+    pub trust_same_process_for_test: bool,
 }
 
 impl Default for RelayConfig {
@@ -27,6 +29,7 @@ impl Default for RelayConfig {
             desktop_exe_path: discover_desktop_binary(),
             cold_start_timeout: Duration::from_secs(8),
             default_client: ClientKind::NmhChrome,
+            trust_same_process_for_test: false,
         }
     }
 }
@@ -61,15 +64,21 @@ pub fn discover_desktop_binary() -> Option<PathBuf> {
 #[cfg(windows)]
 fn spawn_desktop_background(desktop_exe: &PathBuf) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let work_dir = desktop_exe
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
 
     std::process::Command::new(desktop_exe)
         .arg("--background")
+        .current_dir(work_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
     Ok(())
 }
@@ -238,6 +247,12 @@ fn rpc_total_timeout(method: &str, cold_start_timeout: Duration) -> Duration {
     }
 }
 
+fn rpc_pipe_read_timeout(method: &str, cold_start_timeout: Duration) -> Duration {
+    rpc_total_timeout(method, cold_start_timeout)
+        .saturating_sub(Duration::from_secs(2))
+        .max(Duration::from_secs(12))
+}
+
 /// Classifies browser Native Messaging client kind from host CLI arguments.
 pub fn detect_client_kind_from_args<I, S>(args: I) -> ClientKind
 where
@@ -275,7 +290,11 @@ where
     let media_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_MEDIA_PROBES_IN_FLIGHT));
     let fast_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_FAST_LANE_IN_FLIGHT));
     #[cfg(windows)]
-    let shared_client = PipeClient::new(cfg.pipe_name.clone());
+    let shared_client = if cfg.trust_same_process_for_test {
+        PipeClient::new_for_test(cfg.pipe_name.clone())
+    } else {
+        PipeClient::new(cfg.pipe_name.clone())
+    };
 
     loop {
         tokio::select! {
@@ -404,6 +423,7 @@ async fn dispatch_relay_rpc(
         let started_at = Instant::now();
         let may_cold_start = is_cold_start_allowed(&method) && desktop_exe_path.is_some();
         let total_timeout = rpc_total_timeout(&method, cold_start_timeout);
+        let pipe_read_timeout = rpc_pipe_read_timeout(&method, cold_start_timeout);
         let retry_params = if may_cold_start {
             Some(params.clone())
         } else {
@@ -412,11 +432,12 @@ async fn dispatch_relay_rpc(
 
         let first = match tokio::time::timeout(
             total_timeout,
-            client.call_fast_fail(
+            client.call_fast_fail_with_read_timeout(
                 client_kind,
                 method.clone(),
                 params,
                 Duration::from_millis(500),
+                pipe_read_timeout,
             ),
         )
         .await
@@ -527,11 +548,12 @@ async fn dispatch_relay_rpc(
 
                 let retry_res = tokio::time::timeout(
                     remaining_total,
-                    client.call_with_timeout(
+                    client.call_with_connect_and_read_timeout(
                         client_kind,
                         method,
                         retry_params.unwrap_or(Value::Null),
                         wait_budget.min(remaining_total),
+                        pipe_read_timeout.min(remaining_total),
                     ),
                 )
                 .await;
@@ -651,6 +673,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_probe_pipe_read_timeout_exceeds_server_budget_within_nmh_total() {
+        for method in [
+            "ext.report_media_stream",
+            "media.probe_manifest",
+            "media.probe_playlist",
+        ] {
+            let total = rpc_total_timeout(method, Duration::from_secs(6));
+            let pipe_read = rpc_pipe_read_timeout(method, Duration::from_secs(6));
+            assert_eq!(total, Duration::from_secs(45));
+            assert_eq!(pipe_read, Duration::from_secs(43));
+            assert!(pipe_read > Duration::from_secs(40));
+            assert!(pipe_read < total);
+        }
+    }
+
+    #[test]
     fn cold_start_restricted_to_active_handoff_rpcs() {
         assert!(is_cold_start_allowed("ext.intercept_download"));
         assert!(is_cold_start_allowed("ext.open_add_dialog"));
@@ -756,6 +794,7 @@ mod tests {
                     desktop_exe_path: None,
                     cold_start_timeout: Duration::from_secs(2),
                     default_client: ClientKind::NmhChrome,
+                    trust_same_process_for_test: true,
                 },
             )
             .await

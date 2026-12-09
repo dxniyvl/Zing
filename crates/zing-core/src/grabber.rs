@@ -95,8 +95,18 @@ pub struct RobotsRules {
 }
 
 impl RobotsRules {
+    /// Fail-closed rule set disallowing all paths (used on HTTP 5xx per RFC 9309 §2.3.1.4).
+    pub fn disallow_all() -> Self {
+        Self {
+            allow: Vec::new(),
+            disallow: vec!["/".to_string()],
+            crawl_delay_ms: None,
+        }
+    }
+
     /// Parses a `robots.txt` body, selecting rules matching `Zing` (if present) or `*`.
     pub fn parse(body: &str) -> Self {
+        let body = body.strip_prefix('\u{FEFF}').unwrap_or(body);
         let mut zing_rules = RobotsRules::default();
         let mut wildcard_rules = RobotsRules::default();
         let mut has_zing_group = false;
@@ -1736,30 +1746,62 @@ async fn get_or_fetch_robots(
     };
 
     cell.get_or_init(|| async move {
-        let robots_url = format!("{origin_key}/robots.txt");
-        match client.get(&robots_url).send().await {
-            Ok(mut resp) if resp.status().is_success() => {
-                let mut buf = Vec::with_capacity(
-                    resp.content_length()
-                        .map(|n| (n as usize).min(MAX_ROBOTS_BYTES))
-                        .unwrap_or(4096),
-                );
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    let remaining = MAX_ROBOTS_BYTES.saturating_sub(buf.len());
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = chunk.len().min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        break;
-                    }
+        let Ok(mut current_url) = Url::parse(&format!("{origin_key}/robots.txt")) else {
+            return RobotsRules::default();
+        };
+        let origin_is_local = current_url
+            .host_str()
+            .is_some_and(is_private_or_loopback_host);
+
+        for _hop in 0..=5 {
+            let Ok(mut resp) = client.get(current_url.clone()).send().await else {
+                return RobotsRules::default();
+            };
+            if resp.status().is_redirection() {
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return RobotsRules::default();
+                };
+                let Ok(next_url) = current_url.join(loc.trim()) else {
+                    return RobotsRules::default();
+                };
+                if !matches!(next_url.scheme(), "http" | "https")
+                    || (!origin_is_local && is_redirect_ssrf_blocked(&current_url, &next_url))
+                {
+                    return RobotsRules::disallow_all();
                 }
-                let body = String::from_utf8_lossy(&buf);
-                RobotsRules::parse(&body)
+                current_url = next_url;
+                continue;
             }
-            _ => RobotsRules::default(),
+            if resp.status().is_server_error() {
+                return RobotsRules::disallow_all();
+            }
+            if !resp.status().is_success() {
+                return RobotsRules::default();
+            }
+            let mut buf = Vec::with_capacity(
+                resp.content_length()
+                    .map(|n| (n as usize).min(MAX_ROBOTS_BYTES))
+                    .unwrap_or(4096),
+            );
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let remaining = MAX_ROBOTS_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            let body = String::from_utf8_lossy(&buf);
+            return RobotsRules::parse(&body);
         }
+        RobotsRules::default()
     })
     .await
     .clone()
@@ -1789,6 +1831,10 @@ pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 0x40;
+            let is_this_network = oct[0] == 0; // 0.0.0.0/8
+            let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0; // 192.0.0.0/24
+            let is_benchmark = oct[0] == 198 && (oct[1] & 0xFE) == 18; // 198.18.0.0/15
+            let is_reserved_future = oct[0] >= 240; // 240.0.0.0/4
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -1796,18 +1842,55 @@ pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || is_cgnat
+                || is_this_network
+                || is_ietf_protocol
+                || is_benchmark
+                || is_reserved_future
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                is_disallowed_ssrf_ip(IpAddr::V4(mapped))
-            } else {
-                let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
-                    || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                return is_disallowed_ssrf_ip(IpAddr::V4(mapped));
             }
+            let segs = v6.segments();
+            // IPv4-compatible ::/96 (deprecated, e.g. ::127.0.0.1)
+            if segs[..6] == [0; 6] {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4] {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_disallowed_ssrf_ip(IpAddr::V4(embedded));
+            }
+            // NAT64 local-use 64:ff9b:1::/48
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 2002::/16 -> inspect embedded IPv4 in segs[1..3]
+            if segs[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                return is_disallowed_ssrf_ip(IpAddr::V4(embedded));
+            }
+            // Teredo 2001::/32
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return true;
+            }
+            let seg0 = segs[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
         }
     }
 }
@@ -1817,6 +1900,7 @@ pub fn is_private_or_loopback_host(host: &str) -> bool {
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if clean == "localhost" || clean.ends_with(".localhost") {
         return true;
@@ -1833,7 +1917,38 @@ pub struct SsrfGuardedDnsResolver;
 
 impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        ProxyAwareSsrfDnsResolver::new(Vec::new()).resolve(name)
+    }
+}
+
+struct ProxyAwareSsrfDnsResolver {
+    allowed_proxy_hosts: Vec<String>,
+}
+
+impl ProxyAwareSsrfDnsResolver {
+    fn new(allowed_proxy_hosts: Vec<String>) -> Self {
+        Self {
+            allowed_proxy_hosts: allowed_proxy_hosts
+                .into_iter()
+                .map(|h| {
+                    h.trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase()
+                })
+                .filter(|h| !h.is_empty())
+                .collect(),
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for ProxyAwareSsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let is_allowed_proxy = self
+            .allowed_proxy_hosts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(host.trim_end_matches('.')));
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
@@ -1844,7 +1959,7 @@ impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
                     format!("DNS resolution returned no addresses for '{host}'"),
                 )) as Box<dyn std::error::Error + Send + Sync>);
             }
-            if addrs.iter().any(|a| is_disallowed_ssrf_ip(a.ip())) {
+            if !is_allowed_proxy && addrs.iter().any(|a| is_disallowed_ssrf_ip(a.ip())) {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("SSRF guard blocked private/loopback DNS resolution for '{host}'"),
@@ -1885,8 +2000,21 @@ pub fn build_grabber_http_client(
         .and_then(|u| u.host_str().map(is_private_or_loopback_host))
         .unwrap_or(false);
 
-    if start_is_local || proxy.is_some_and(|p| !matches!(p.kind, zing_ipc::ProxyKind::None | zing_ipc::ProxyKind::System)) {
+    if start_is_local {
         return crate::net::proxy::build_http_client_no_redirect_with_proxy(proxy);
+    }
+
+    if let Some(cfg) = proxy
+        && !matches!(cfg.kind, zing_ipc::ProxyKind::None | zing_ipc::ProxyKind::System)
+    {
+        let mut allowed = vec![cfg.host.clone()];
+        for fb in &cfg.fallback_proxies {
+            allowed.push(fb.host.clone());
+        }
+        return crate::net::proxy::build_http_client_no_redirect_with_proxy_and_dns(
+            proxy,
+            Some(Arc::new(ProxyAwareSsrfDnsResolver::new(allowed))),
+        );
     }
 
     let cache_key = serde_json::to_string(&proxy).ok().map(|raw| {
@@ -1904,10 +2032,22 @@ pub fn build_grabber_http_client(
         return Ok(client.clone());
     }
 
+    let mut allowed_proxy_hosts = Vec::new();
+    let system_rules = if is_system_proxy {
+        crate::net::proxy::detect_windows_system_proxy_rules()
+    } else {
+        None
+    };
+    if let Some(ref rules) = system_rules {
+        allowed_proxy_hosts = crate::net::proxy::windows_proxy_hosts(rules);
+    }
+
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SsrfGuardedDnsResolver))
+        .dns_resolver(Arc::new(ProxyAwareSsrfDnsResolver::new(allowed_proxy_hosts)))
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .user_agent(concat!("Zing/", env!("CARGO_PKG_VERSION")))
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(20))
         .http2_adaptive_window(true)
@@ -1919,6 +2059,8 @@ pub fn build_grabber_http_client(
 
     if proxy.is_some_and(|p| p.kind == zing_ipc::ProxyKind::None) {
         builder = builder.no_proxy();
+    } else if let Some(ref rules) = system_rules {
+        builder = crate::net::proxy::apply_windows_proxy_rules_to_builder(builder, rules)?;
     }
 
     let built = builder
@@ -2303,7 +2445,7 @@ async fn fetch_and_process_node(
     );
     let mut spilled_tmp: Option<(PathBuf, tokio::io::BufWriter<tokio::fs::File>)> = None;
     let mut actual_size = 0u64;
-    let max_file_bytes = project.max_file_bytes;
+    let max_file_bytes = Some(project.max_file_bytes.unwrap_or(512 * 1024 * 1024));
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk_res) = stream.next().await {
@@ -2880,5 +3022,107 @@ Crawl-delay: 0.5
         let cross_origin_root = Url::parse("https://cdn.other.test/assets").unwrap();
         let rel_cross = map_url_to_local_rel_path(&start, &cross_origin_root, Some("text/html"));
         assert_eq!(rel_cross, "_external/cdn.other.test/assets.html");
+    }
+
+    #[test]
+    fn grabber_client_supports_windows_proxy_rules_with_ssrf_resolver() {
+        let rules = crate::net::proxy::WindowsProxyRules {
+            http_proxy: Some(zing_ipc::ProxyConfig {
+                kind: zing_ipc::ProxyKind::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8888,
+                username: None,
+                password: None,
+                no_proxy: Vec::new(),
+                fallback_proxies: Vec::new(),
+                fallback_to_direct: false,
+            }),
+            bypass_local: true,
+            ..Default::default()
+        };
+        let builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SsrfGuardedDnsResolver))
+            .read_timeout(Duration::from_secs(30))
+            .user_agent(concat!("Zing/", env!("CARGO_PKG_VERSION")));
+        let client = crate::net::proxy::apply_windows_proxy_rules_to_builder(builder, &rules)
+            .expect("apply rules")
+            .build();
+        assert!(client.is_ok());
+
+        assert!(build_grabber_http_client(
+            "https://example.com/",
+            Some(&zing_ipc::ProxyConfig {
+                kind: zing_ipc::ProxyKind::System,
+                host: String::new(),
+                port: 0,
+                username: None,
+                password: None,
+                no_proxy: Vec::new(),
+                fallback_proxies: Vec::new(),
+                fallback_to_direct: false,
+            })
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn ssrf_filters_block_trailing_dot_special_ipv4_and_ipv6_tunnels() {
+        for blocked_host in [
+            "localhost.",
+            "api.localhost.",
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "2002:7f00:0001::",
+            "2001::1",
+        ] {
+            assert!(
+                is_private_or_loopback_host(blocked_host),
+                "expected SSRF filter to block '{blocked_host}'"
+            );
+        }
+
+        for allowed_host in [
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::1.1.1.1",
+            "2002:0101:0101::",
+            "cdn.example.com",
+        ] {
+            assert!(
+                !is_private_or_loopback_host(allowed_host),
+                "expected SSRF filter to allow public host '{allowed_host}'"
+            );
+        }
+    }
+
+    #[test]
+    fn robots_txt_strips_utf8_bom_and_disallow_all_blocks_root() {
+        let bom_robots = "\u{FEFF}User-agent: *\nDisallow: /private/\n";
+        let rules = RobotsRules::parse(bom_robots);
+        assert!(!rules.is_allowed("/private/secret.html"));
+        assert!(rules.is_allowed("/public/index.html"));
+
+        let strict = RobotsRules::disallow_all();
+        assert!(!strict.is_allowed("/"));
+        assert!(!strict.is_allowed("/anything"));
+    }
+
+    #[tokio::test]
+    async fn proxy_aware_ssrf_dns_resolver_allows_only_configured_proxy_host() {
+        use reqwest::dns::Resolve as _;
+        let resolver = ProxyAwareSsrfDnsResolver::new(vec!["localhost".to_string()]);
+        let ok_name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(resolver.resolve(ok_name).await.is_ok());
+
+        let blocked_name: reqwest::dns::Name = "127.0.0.1".parse().unwrap();
+        let plain = ProxyAwareSsrfDnsResolver::new(vec!["proxy.example.com".to_string()]);
+        assert!(plain.resolve(blocked_name).await.is_err());
     }
 }

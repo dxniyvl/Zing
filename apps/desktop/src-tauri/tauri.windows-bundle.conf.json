@@ -10,6 +10,7 @@
       "bundle-stage/bin/zing.exe": "bin/zing.exe",
       "bundle-stage/bin/idmctl.exe": "bin/idmctl.exe",
       "bundle-stage/bin/zing-nmh.exe": "bin/zing-nmh.exe",
+      "bundle-stage/LICENSE": "LICENSE",
       "bundle-stage/NOTICE.txt": "NOTICE.txt",
       "resources/tools/": "tools/",
       "bundle-stage/extension/chrome": "extension/chrome",
